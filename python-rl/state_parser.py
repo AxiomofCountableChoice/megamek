@@ -639,6 +639,9 @@ class StateParser:
                         meta=(-1, tv, -1, -1),
                         f0=phase_norm,
                     )
+                    twist_mask["unit_node_idx"] = u_node_idx
+                    twist_mask["end_node_idx"] = end_node_idx
+                    twist_mask["children"] = [{"type": "END", "node_idx": end_node_idx}]
                     twist_lookup[tv] = (twist_node_idx, target_lookup, end_node_idx)
 
                 # Reconstruct teacher-forcing trajectory y_sequence if target_action matches this unit

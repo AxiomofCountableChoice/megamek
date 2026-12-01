@@ -1,0 +1,284 @@
+{
+  "schema_version": "2.0",
+  "description": "Canonical shared StateGraph, Canonical Weapon-Ordered ActionTree, and 3025 IntroTech ruleset contract shared across rust-sim, python-rl, and MegaMek Java.",
+  "mek_location_order": [
+    { "index": 0, "code": "HD", "name": "Head", "has_rear_armor": false },
+    { "index": 1, "code": "CT", "name": "Center Torso", "has_rear_armor": true },
+    { "index": 2, "code": "RT", "name": "Right Torso", "has_rear_armor": true },
+    { "index": 3, "code": "LT", "name": "Left Torso", "has_rear_armor": true },
+    { "index": 4, "code": "RA", "name": "Right Arm", "has_rear_armor": false },
+    { "index": 5, "code": "LA", "name": "Left Arm", "has_rear_armor": false },
+    { "index": 6, "code": "RL", "name": "Right Leg", "has_rear_armor": false },
+    { "index": 7, "code": "LL", "name": "Left Leg", "has_rear_armor": false }
+  ],
+  "nodes": {
+    "hex": {
+      "dim": 16,
+      "features": [
+        { "index": 0, "name": "x_norm", "formula": "x / max(W - 1, 1)" },
+        { "index": 1, "name": "y_norm", "formula": "y / max(H - 1, 1)" },
+        { "index": 2, "name": "min_edge_x_phys", "formula": "min(x, W - 1 - x) / 16.0" },
+        { "index": 3, "name": "min_edge_y_phys", "formula": "min(y, H - 1 - y) / 17.0" },
+        { "index": 4, "name": "elevation", "formula": "elevation / 10.0" },
+        { "index": 5, "name": "light_woods", "formula": "1.0 if woods_level == 1 else 0.0" },
+        { "index": 6, "name": "heavy_woods", "formula": "1.0 if woods_level >= 2 else 0.0" },
+        { "index": 7, "name": "water_depth", "formula": "water_depth / 4.0" },
+        { "index": 8, "name": "rough", "formula": "1.0 if has_rough else 0.0" },
+        { "index": 9, "name": "pavement", "formula": "1.0 if has_pavement else 0.0" },
+        { "index": 10, "name": "road", "formula": "1.0 if has_road else 0.0" },
+        { "index": 11, "name": "fire_smoke", "formula": "0.0 in v1 (1.0 if fire/smoke)" },
+        { "index": 12, "name": "building_cf", "formula": "building_cf / 100.0 (0.0 in v1)" },
+        { "index": 13, "name": "objective_vp", "formula": "objective_vp / 10.0" },
+        { "index": 14, "name": "is_extraction_zone", "formula": "1.0 if extraction_zone else 0.0" },
+        { "index": 15, "name": "elev_above_mean", "formula": "(elevation - mean_board_elevation) / 10.0" }
+      ]
+    },
+    "unit": {
+      "dim": 56,
+      "features": [
+        { "index": 0, "name": "is_friendly", "formula": "1.0 if friendly else 0.0" },
+        { "index": 1, "name": "x_norm", "formula": "x / max(W - 1, 1)" },
+        { "index": 2, "name": "y_norm", "formula": "y / max(H - 1, 1)" },
+        { "index": 3, "name": "sin_facing", "formula": "sin(facing * pi / 3.0)" },
+        { "index": 4, "name": "cos_facing", "formula": "cos(facing * pi / 3.0)" },
+        { "index": 5, "name": "sin_secondary_facing", "formula": "sin(secondary_facing * pi / 3.0)" },
+        { "index": 6, "name": "cos_secondary_facing", "formula": "cos(secondary_facing * pi / 3.0)" },
+        { "index": 7, "name": "heat", "formula": "heat / 30.0" },
+        { "index": 8, "name": "heat_capacity", "formula": "heat_capacity / 30.0" },
+        { "index": 9, "name": "armor_ratio", "formula": "total_armor / max(initial_armor, 1)" },
+        { "index": 10, "name": "internal_ratio", "formula": "total_internal / max(initial_internal, 1)" },
+        { "index": 11, "name": "tmm", "formula": "tmm / 5.0" },
+        { "index": 12, "name": "speed_mode", "formula": "speed_mode / 3.0 (0=none, 1=walk, 2=run, 3=jump)" },
+        { "index": 13, "name": "gunnery", "formula": "gunnery / 8.0" },
+        { "index": 14, "name": "piloting", "formula": "piloting / 8.0" },
+        { "index": 15, "name": "walk_mp", "formula": "walk_mp / 10.0" },
+        { "index": 16, "name": "run_mp", "formula": "run_mp / 15.0" },
+        { "index": 17, "name": "jump_mp", "formula": "jump_mp / 10.0" },
+        { "index": 18, "name": "weight", "formula": "weight / 100.0" },
+        { "index": 19, "name": "is_prone", "formula": "1.0 if prone else 0.0" },
+        { "index": 20, "name": "is_destroyed", "formula": "1.0 if destroyed else 0.0" },
+        { "index": 21, "name": "is_immobile", "formula": "1.0 if immobile else 0.0" },
+        { "index": 22, "name": "is_shutdown", "formula": "1.0 if shutdown else 0.0" },
+        { "index": 23, "name": "pilot_unconscious", "formula": "1.0 if unconscious else 0.0" },
+        { "index": 24, "name": "gyro_hits", "formula": "gyro_hits / 2.0" },
+        { "index": 25, "name": "engine_hits", "formula": "engine_hits / 3.0" },
+        { "index": 26, "name": "sensor_hits", "formula": "sensor_hits / 2.0" },
+        { "index": 27, "name": "la_actuator_penalty", "formula": "la_actuator_penalty / 4.0" },
+        { "index": 28, "name": "ra_actuator_penalty", "formula": "ra_actuator_penalty / 4.0" },
+        { "index": 29, "name": "leg_actuator_hits", "formula": "leg_actuator_hits / 8.0" },
+        { "index": 30, "name": "is_done_this_phase", "formula": "1.0 if done_this_phase else 0.0" },
+        { "index": 31, "name": "class_biped_mek", "formula": "1.0 if biped_mek else 0.0" },
+        { "index": 32, "name": "class_vehicle", "formula": "1.0 if vehicle else 0.0" },
+        { "index": 33, "name": "class_infantry", "formula": "1.0 if infantry else 0.0" },
+        { "index": 34, "name": "class_other", "formula": "1.0 if other else 0.0" },
+        { "index": 35, "name": "height", "formula": "height / 3.0" },
+        { "index": 36, "name": "armor_hd_ratio", "formula": "armor[HD] / max(o_armor[HD], 1)" },
+        { "index": 37, "name": "armor_ct_ratio", "formula": "armor[CT] / max(o_armor[CT], 1)" },
+        { "index": 38, "name": "armor_rt_ratio", "formula": "armor[RT] / max(o_armor[RT], 1)" },
+        { "index": 39, "name": "armor_lt_ratio", "formula": "armor[LT] / max(o_armor[LT], 1)" },
+        { "index": 40, "name": "armor_ra_ratio", "formula": "armor[RA] / max(o_armor[RA], 1)" },
+        { "index": 41, "name": "armor_la_ratio", "formula": "armor[LA] / max(o_armor[LA], 1)" },
+        { "index": 42, "name": "armor_rl_ratio", "formula": "armor[RL] / max(o_armor[RL], 1)" },
+        { "index": 43, "name": "armor_ll_ratio", "formula": "armor[LL] / max(o_armor[LL], 1)" },
+        { "index": 44, "name": "rear_armor_ct_ratio", "formula": "rear_armor[CT] / max(o_rear_armor[CT], 1)" },
+        { "index": 45, "name": "rear_armor_rt_ratio", "formula": "rear_armor[RT] / max(o_rear_armor[RT], 1)" },
+        { "index": 46, "name": "rear_armor_lt_ratio", "formula": "rear_armor[LT] / max(o_rear_armor[LT], 1)" },
+        { "index": 47, "name": "internal_hd_ratio", "formula": "internal[HD] / max(o_internal[HD], 1)" },
+        { "index": 48, "name": "internal_ct_ratio", "formula": "internal[CT] / max(o_internal[CT], 1)" },
+        { "index": 49, "name": "internal_rt_ratio", "formula": "internal[RT] / max(o_internal[RT], 1)" },
+        { "index": 50, "name": "internal_lt_ratio", "formula": "internal[LT] / max(o_internal[LT], 1)" },
+        { "index": 51, "name": "internal_ra_ratio", "formula": "internal[RA] / max(o_internal[RA], 1)" },
+        { "index": 52, "name": "internal_la_ratio", "formula": "internal[LA] / max(o_internal[LA], 1)" },
+        { "index": 53, "name": "internal_rl_ratio", "formula": "internal[RL] / max(o_internal[RL], 1)" },
+        { "index": 54, "name": "internal_ll_ratio", "formula": "internal[LL] / max(o_internal[LL], 1)" },
+        { "index": 55, "name": "initial_bv_norm", "formula": "initial_bv / 3000.0" }
+      ]
+    },
+    "weapon": {
+      "dim": 12,
+      "features": [
+        { "index": 0, "name": "min_range", "formula": "min_range / 24.0" },
+        { "index": 1, "name": "short_range", "formula": "short_range / 24.0" },
+        { "index": 2, "name": "medium_range", "formula": "medium_range / 24.0" },
+        { "index": 3, "name": "long_range", "formula": "long_range / 24.0" },
+        { "index": 4, "name": "max_damage", "formula": "max_damage / 20.0" },
+        { "index": 5, "name": "is_operable", "formula": "1.0 if operable else 0.0" },
+        { "index": 6, "name": "is_cluster", "formula": "1.0 if cluster else 0.0" },
+        { "index": 7, "name": "rack_size", "formula": "rack_size / 20.0" },
+        { "index": 8, "name": "ammo_ratio", "formula": "1.0 if no_ammo else min(shots_left, 20) / 20.0" },
+        { "index": 9, "name": "heat", "formula": "heat / 15.0" },
+        { "index": 10, "name": "is_heat_weapon", "formula": "1.0 if flamer else 0.0" },
+        { "index": 11, "name": "location_idx", "formula": "location_idx / 7.0" }
+      ]
+    }
+  },
+  "global_context": {
+    "dim": 14,
+    "features": [
+      { "index": 0, "name": "turn_norm", "formula": "turn_number / 50.0" },
+      { "index": 1, "name": "round_norm", "formula": "round_number / 30.0" },
+      { "index": 2, "name": "phase_id_norm", "formula": "phase_id / 2.0 (0=Movement, 1=Weapon, 2=Physical)" },
+      { "index": 3, "name": "is_initiative_winner", "formula": "1.0 if active_player_won_initiative else 0.0" },
+      { "index": 4, "name": "my_activations_left", "formula": "my_activations_left / 12.0" },
+      { "index": 5, "name": "enemy_activations_left", "formula": "enemy_activations_left / 12.0" },
+      { "index": 6, "name": "bv1_norm", "formula": "bv1 / max(initial_bv1 + initial_bv2, 1.0)" },
+      { "index": 7, "name": "bv2_norm", "formula": "bv2 / max(initial_bv1 + initial_bv2, 1.0)" },
+      { "index": 8, "name": "vp1", "formula": "zero_sum_vp_friendly" },
+      { "index": 9, "name": "vp2", "formula": "zero_sum_vp_enemy" },
+      { "index": 10, "name": "tp1_norm", "formula": "tp1 / 10.0" },
+      { "index": 11, "name": "tp2_norm", "formula": "tp2 / 10.0" },
+      { "index": 12, "name": "board_width_norm", "formula": "board_width / 32.0" },
+      { "index": 13, "name": "board_height_norm", "formula": "board_height / 34.0" }
+    ]
+  },
+  "edge_types": [
+    ["hex", "hexAdj_0", "hex"],
+    ["hex", "hexAdj_1", "hex"],
+    ["hex", "hexAdj_2", "hex"],
+    ["hex", "hexAdj_3", "hex"],
+    ["hex", "hexAdj_4", "hex"],
+    ["hex", "hexAdj_5", "hex"],
+    ["unit", "occupies", "hex"],
+    ["hex", "occupied_by", "unit"],
+    ["weapon", "equips", "unit"],
+    ["unit", "equipped_with", "weapon"],
+    ["weapon", "targeted", "unit"],
+    ["unit", "moveTypeTMM_0", "hex"],
+    ["unit", "moveTypeTMM_1", "hex"],
+    ["unit", "moveTypeTMM_2", "hex"],
+    ["unit", "moveTypeTMM_3", "hex"],
+    ["unit", "moveTypeTMM_4", "hex"],
+    ["hex", "reachableTMM_0", "unit"],
+    ["hex", "reachableTMM_1", "unit"],
+    ["hex", "reachableTMM_2", "unit"],
+    ["hex", "reachableTMM_3", "unit"],
+    ["hex", "reachableTMM_4", "unit"],
+    ["unit", "movementThreat", "hex"],
+    ["hex", "threatenedByMove", "unit"],
+    ["unit", "LOSThreat", "hex"],
+    ["hex", "threatenedByLOS", "unit"],
+    ["unit", "LOSTarget", "unit"],
+    ["unit", "partialCover", "hex"],
+    ["hex", "providesCoverAgainst", "unit"]
+  ],
+  "action_tree": {
+    "feature_dim": 16,
+    "one_hot_dim": 10,
+    "continuous_dim": 6,
+    "dynamic_step_heat_dim": 2,
+    "dynamic_step_heat_features": [
+      "committed_heat / 30.0",
+      "(unit_current_heat + committed_heat - unit_heat_capacity) / 30.0"
+    ],
+    "node_binding_slots": ["source_unit_idx", "target_node_idx (hex or unit)", "target_weapon_idx"],
+    "bijection_guard": {
+      "enabled": true,
+      "rule": "For each SELECT_PRIMARY_TARGET(t*) branch, precompute last_primary_capable_slot; if zero weapons have fired at t* upon reaching that slot, mask out WEAPON_SKIP and secondary targets so primary target always receives >= 1 shot."
+    },
+    "sub_action_types": [
+      {
+        "id": 0,
+        "name": "SELECT_UNIT",
+        "parent": "root (-1)",
+        "next_parent": "self",
+        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0"]
+      },
+      {
+        "id": 1,
+        "name": "MOVE_HEX",
+        "parent": "SELECT_UNIT",
+        "next_parent": "self",
+        "continuous_features": ["dist / 15.0", "dest_elev / 10.0", "has_woods", "has_water", "cover_flag", "best_tmm / 5.0"]
+      },
+      {
+        "id": 2,
+        "name": "MOVE_PATH",
+        "parent": "MOVE_HEX",
+        "next_parent": "terminal (-2)",
+        "continuous_features": ["mp / 15.0", "sin_facing", "cos_facing", "mode / 3.0", "tmm / 5.0", "psr_risk"]
+      },
+      {
+        "id": 3,
+        "name": "TORSO_TWIST",
+        "parent": "SELECT_UNIT",
+        "next_parent": "self",
+        "continuous_features": ["twist (-1.0, 0.0, 1.0)", "0", "0", "0", "0", "0"]
+      },
+      {
+        "id": 4,
+        "name": "SELECT_PRIMARY_TARGET",
+        "parent": "TORSO_TWIST",
+        "next_parent": "weapon_slot_0_group",
+        "continuous_features": ["num_eligible_weapons / 10.0", "max_exp_dmg / 40.0", "target_dist / 24.0", "target_armor_ratio", "0", "0"]
+      },
+      {
+        "id": 5,
+        "name": "WEAPON_ASSIGN_TARGET",
+        "parent": "weapon_slot_i_group",
+        "next_parent": "weapon_slot_{i+1}_group or terminal (-2)",
+        "continuous_features": ["P(2d6 >= to_hit)", "is_primary", "exp_dmg / 20.0", "weapon_heat / 15.0", "ammo_ratio", "is_rear_arc"]
+      },
+      {
+        "id": 6,
+        "name": "WEAPON_SKIP",
+        "parent": "weapon_slot_i_group",
+        "next_parent": "weapon_slot_{i+1}_group or terminal (-2)",
+        "continuous_features": ["0", "0", "0", "0", "0", "0"]
+      },
+      {
+        "id": 7,
+        "name": "SELECT_PHYSICAL_TARGET",
+        "parent": "SELECT_UNIT",
+        "next_parent": "self",
+        "continuous_features": ["target_armor_ratio", "target_is_prone", "0", "0", "0", "0"]
+      },
+      {
+        "id": 8,
+        "name": "PHYSICAL_ATTACK",
+        "parent": "SELECT_PHYSICAL_TARGET",
+        "next_parent": "terminal (-2)",
+        "continuous_features": ["P(2d6 >= to_hit)", "atk_type / 3.0", "exp_dmg / 20.0", "self_psr_risk", "0", "0"]
+      },
+      {
+        "id": 9,
+        "name": "END_OR_HOLD_FIRE",
+        "parent": "TORSO_TWIST or SELECT_UNIT",
+        "next_parent": "terminal (-2)",
+        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0"]
+      }
+    ]
+  },
+  "introtech_v1_scope": {
+    "mtf_filter": {
+      "rules_level": 1,
+      "config": "Biped",
+      "techbase": "Inner Sphere",
+      "excluded_weapons": ["SRT 6"]
+    },
+    "clean_board_filter": {
+      "preferred_size": [16, 17],
+      "allowed_terrains": ["woods", "foliage_elev", "water", "rough", "pavement", "road"],
+      "excluded_terrains": ["building", "bldg_cf", "bldg_elev", "bldg_basement_type", "volcano", "lunar", "mars", "ice", "swamp", "magma", "bridge"]
+    },
+    "max_round_adjudication": 30,
+    "weapons": [
+      { "id": 0,  "name": "Small Laser",  "heat": 1,  "damage": 3,  "min": 0, "short": 1, "medium": 2,  "long": 3,  "cluster": false, "rack_size": 1,  "ammo_per_ton": 0,   "is_heat_weapon": false },
+      { "id": 1,  "name": "Medium Laser", "heat": 3,  "damage": 5,  "min": 0, "short": 3, "medium": 6,  "long": 9,  "cluster": false, "rack_size": 1,  "ammo_per_ton": 0,   "is_heat_weapon": false },
+      { "id": 2,  "name": "Large Laser",  "heat": 8,  "damage": 8,  "min": 0, "short": 5, "medium": 10, "long": 15, "cluster": false, "rack_size": 1,  "ammo_per_ton": 0,   "is_heat_weapon": false },
+      { "id": 3,  "name": "PPC",          "heat": 10, "damage": 10, "min": 3, "short": 6, "medium": 12, "long": 18, "cluster": false, "rack_size": 1,  "ammo_per_ton": 0,   "is_heat_weapon": false },
+      { "id": 4,  "name": "Flamer",       "heat": 3,  "damage": 2,  "min": 0, "short": 1, "medium": 2,  "long": 3,  "cluster": false, "rack_size": 1,  "ammo_per_ton": 0,   "is_heat_weapon": true  },
+      { "id": 5,  "name": "Machine Gun",  "heat": 0,  "damage": 2,  "min": 0, "short": 1, "medium": 2,  "long": 3,  "cluster": false, "rack_size": 1,  "ammo_per_ton": 200, "is_heat_weapon": false },
+      { "id": 6,  "name": "AC/2",         "heat": 1,  "damage": 2,  "min": 4, "short": 8, "medium": 16, "long": 24, "cluster": false, "rack_size": 1,  "ammo_per_ton": 45,  "is_heat_weapon": false },
+      { "id": 7,  "name": "AC/5",         "heat": 1,  "damage": 5,  "min": 3, "short": 6, "medium": 12, "long": 18, "cluster": false, "rack_size": 1,  "ammo_per_ton": 20,  "is_heat_weapon": false },
+      { "id": 8,  "name": "AC/10",        "heat": 3,  "damage": 10, "min": 0, "short": 5, "medium": 10, "long": 15, "cluster": false, "rack_size": 1,  "ammo_per_ton": 10,  "is_heat_weapon": false },
+      { "id": 9,  "name": "AC/20",        "heat": 7,  "damage": 20, "min": 0, "short": 3, "medium": 6,  "long": 9,  "cluster": false, "rack_size": 1,  "ammo_per_ton": 5,   "is_heat_weapon": false },
+      { "id": 10, "name": "LRM 5",        "heat": 2,  "damage": 5,  "min": 6, "short": 7, "medium": 14, "long": 21, "cluster": true,  "rack_size": 5,  "ammo_per_ton": 24,  "is_heat_weapon": false },
+      { "id": 11, "name": "LRM 10",       "heat": 4,  "damage": 10, "min": 6, "short": 7, "medium": 14, "long": 21, "cluster": true,  "rack_size": 10, "ammo_per_ton": 12,  "is_heat_weapon": false },
+      { "id": 12, "name": "LRM 15",       "heat": 5,  "damage": 15, "min": 6, "short": 7, "medium": 14, "long": 21, "cluster": true,  "rack_size": 15, "ammo_per_ton": 8,   "is_heat_weapon": false },
+      { "id": 13, "name": "LRM 20",       "heat": 6,  "damage": 20, "min": 6, "short": 7, "medium": 14, "long": 21, "cluster": true,  "rack_size": 20, "ammo_per_ton": 6,   "is_heat_weapon": false },
+      { "id": 14, "name": "SRM 2",        "heat": 2,  "damage": 4,  "min": 0, "short": 3, "medium": 6,  "long": 9,  "cluster": true,  "rack_size": 2,  "ammo_per_ton": 50,  "is_heat_weapon": false },
+      { "id": 15, "name": "SRM 4",        "heat": 3,  "damage": 8,  "min": 0, "short": 3, "medium": 6,  "long": 9,  "cluster": true,  "rack_size": 4,  "ammo_per_ton": 25,  "is_heat_weapon": false },
+      { "id": 16, "name": "SRM 6",        "heat": 4,  "damage": 12, "min": 0, "short": 3, "medium": 6,  "long": 9,  "cluster": true,  "rack_size": 6,  "ammo_per_ton": 15,  "is_heat_weapon": false }
+    ]
+  }
+}

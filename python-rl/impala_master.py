@@ -199,6 +199,18 @@ class ExpertReplayBuffer:
         if hasattr(self, "refresh_thread") and self.refresh_thread.is_alive():
             self.refresh_thread.join(timeout=1.0)
 
+    @staticmethod
+    def _is_valid_expert_graph(g) -> bool:
+        if getattr(g, "y_sequence", None) is None or g.y_sequence.numel() == 0:
+            return False
+        if "action" not in g.node_types or g["action"].x is None or g["action"].x.dim() != 2 or g["action"].x.size(1) != 12:
+            return False
+        if ("hex", "occupied_by", "unit") not in g.edge_types:
+            return False
+        if getattr(g, "global_context", None) is None or g.global_context.size(-1) != 12:
+            return False
+        return True
+
     def _load_initial(self):
         if not self.files:
             return
@@ -216,7 +228,7 @@ class ExpertReplayBuffer:
                     else (data if isinstance(data, list) else [])
                 )
                 for g in trajs:
-                    if getattr(g, "y_sequence", None) is not None and g.y_sequence.numel() > 0:
+                    if self._is_valid_expert_graph(g):
                         self.graphs.append(g)
                         loaded += 1
                         if loaded >= sync_target:
@@ -242,11 +254,7 @@ class ExpertReplayBuffer:
                         if isinstance(data, dict)
                         else (data if isinstance(data, list) else [])
                     )
-                    new_g = [
-                        g
-                        for g in trajs
-                        if getattr(g, "y_sequence", None) is not None and g.y_sequence.numel() > 0
-                    ]
+                    new_g = [g for g in trajs if self._is_valid_expert_graph(g)]
                     if new_g:
                         with self.lock:
                             self.graphs.extend(new_g)
@@ -275,7 +283,7 @@ class ExpertReplayBuffer:
                         else (data if isinstance(data, list) else [])
                     )
                     for g in trajs:
-                        if getattr(g, "y_sequence", None) is not None and g.y_sequence.numel() > 0:
+                        if self._is_valid_expert_graph(g):
                             new_graphs.append(g)
                 except Exception:
                     pass
@@ -325,9 +333,6 @@ class ImpalaLearner:
         self.optimizer = Adam(self.agent.parameters(), lr=1e-4)
         self.writer = SummaryWriter(log_dir="runs/impala_master")
 
-        self.buffer = ImpalaReplayBuffer(dataset_dirs=dataset_dirs) if dataset_dirs else ImpalaReplayBuffer()
-        self.expert_buffer = ExpertReplayBuffer(expert_dir=expert_dir)
-
         self.global_step = 0
         self.lambda_bc_initial = lambda_bc_initial
         self.lambda_bc_final = lambda_bc_final
@@ -351,32 +356,49 @@ class ImpalaLearner:
 
         if not force_bootstrap and os.path.exists(self.latest_model_path):
             logger.info(f"Resuming from {self.latest_model_path}")
-            checkpoint = torch.load(self.latest_model_path, map_location=device)
-            if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-                self.agent.load_state_dict(checkpoint["model_state_dict"], strict=False)
-                if "optimizer_state_dict" in checkpoint:
-                    try:
-                        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-                        logger.info("Restored Adam optimizer state from checkpoint.")
-                    except Exception as oe:
-                        logger.warning(f"Could not restore optimizer state: {oe}")
-                self.global_step = checkpoint.get("global_step", 0)
-                if "lambda_bc" in checkpoint:
-                    self.lambda_bc = checkpoint["lambda_bc"]
-                if "lam_epistemic" in checkpoint:
-                    self.lam_epistemic = checkpoint["lam_epistemic"]
-            else:
-                self.agent.load_state_dict(checkpoint, strict=False)
+            try:
+                checkpoint = torch.load(self.latest_model_path, map_location=device)
+                if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+                    self.agent.load_state_dict(checkpoint["model_state_dict"], strict=False)
+                    if "optimizer_state_dict" in checkpoint:
+                        try:
+                            self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+                            logger.info("Restored Adam optimizer state from checkpoint.")
+                        except Exception as oe:
+                            logger.warning(f"Could not restore optimizer state: {oe}")
+                    self.global_step = checkpoint.get("global_step", 0)
+                    if "lambda_bc" in checkpoint:
+                        self.lambda_bc = checkpoint["lambda_bc"]
+                    if "lam_epistemic" in checkpoint:
+                        self.lam_epistemic = checkpoint["lam_epistemic"]
+                else:
+                    self.agent.load_state_dict(checkpoint, strict=False)
+            except Exception as e:
+                logger.warning(
+                    f"Existing checkpoint {self.latest_model_path} has incompatible architecture shapes ({e}). "
+                    "Initializing fresh Unified Architecture weights."
+                )
+                self.save_checkpoint()
         elif os.path.exists(bc_model_path):
             logger.info(f"Bootstrapping Learner from BC weights: {bc_model_path}")
-            checkpoint = torch.load(bc_model_path, map_location=device)
-            if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-                self.agent.load_state_dict(checkpoint["model_state_dict"], strict=False)
-            else:
-                self.agent.load_state_dict(checkpoint, strict=False)
+            try:
+                checkpoint = torch.load(bc_model_path, map_location=device)
+                if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+                    self.agent.load_state_dict(checkpoint["model_state_dict"], strict=False)
+                else:
+                    self.agent.load_state_dict(checkpoint, strict=False)
+            except Exception as e:
+                logger.warning(
+                    f"BC checkpoint {bc_model_path} has incompatible architecture shapes ({e}). "
+                    "Starting with fresh Unified Architecture weights."
+                )
             self.save_checkpoint()
         else:
             logger.info("No existing weights found. Starting from scratch.")
+            self.save_checkpoint()
+
+        self.buffer = ImpalaReplayBuffer(dataset_dirs=dataset_dirs) if dataset_dirs else ImpalaReplayBuffer()
+        self.expert_buffer = ExpertReplayBuffer(expert_dir=expert_dir)
 
         # Offline parser environment
         self.env = MegaMekEnvironment(port=0, device=self.device, connect_on_init=False)
@@ -696,7 +718,7 @@ class ImpalaLearner:
                 )
 
                 if self.learn_step(batch_size=self.batch_size):
-                    if self.global_step % 10 == 0:
+                    if self.global_step == 1 or self.global_step % 10 == 0:
                         self.save_checkpoint()
                         logger.info(
                             f"Step {self.global_step}: Saved checkpoint (lambda_bc={self.lambda_bc:.4f}, lam_epistemic={self.lam_epistemic:.4f})."

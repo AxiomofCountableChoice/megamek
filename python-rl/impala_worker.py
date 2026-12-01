@@ -39,7 +39,8 @@ class ImpalaWorker:
                     self.agent.load_state_dict(checkpoint, strict=False)
                 self.logger.debug(f"Synced latest weights from {self.latest_model_path}")
             except Exception as e:
-                self.logger.error(f"Failed to load weights: {e}")
+                first_line = str(e).splitlines()[0] if str(e) else "unknown error"
+                self.logger.warning(f"Skipping weight sync from {self.latest_model_path} ({first_line})")
 
     def save_trajectory_chunk(self, trajectory, topology_payload, ep, win_status, gamelog_html="", is_done=False, episode_reward=0.0):
         traj_data = {
@@ -59,7 +60,7 @@ class ImpalaWorker:
         self.logger.info(f"Saved trajectory chunk of length {len(trajectory)} to {traj_file} with win={win_status}")
         return traj_file
 
-    def run(self, max_episodes=1000, max_steps_per_episode=500, max_turns=0):
+    def run(self, max_episodes=1000, max_steps_per_episode=500, max_turns=0, chunk_size=50):
         self.logger.info("Starting rollout loop...")
         
         state_graph, mask, current_payload = None, None, None
@@ -121,6 +122,7 @@ class ImpalaWorker:
                             "action_mask": mask,
                             "action_dict": action_dict,
                             "mu_log_prob": mu_log_prob,
+                            "value_pred": float(v_mean.item()) if torch.is_tensor(v_mean) else float(v_mean),
                             "reward": reward,
                             "env_reward": env_reward,
                             "reward_bv": reward_bv,
@@ -134,7 +136,7 @@ class ImpalaWorker:
                     else:
                         state_graph, mask, done, current_payload = self.env.step(action_dict)
 
-                    if len(trajectory) >= 50:
+                    if len(trajectory) >= chunk_size:
                         self.save_trajectory_chunk(trajectory, topology_payload, ep, win_status=False, is_done=False, episode_reward=episode_reward)
                         trajectory = trajectory[-1:] # Retain the last step for V-trace bootstrapping!
                         self.sync_weights()
@@ -209,6 +211,7 @@ if __name__ == "__main__":
     parser.add_argument("--max_episodes", type=int, default=1000, help="Max episodes to run (0 for infinite)")
     parser.add_argument("--device", type=str, default="cpu", help="Device to run inference on")
     parser.add_argument("--worker_id", type=str, default=None, help="Explicit worker ID for directory organization")
+    parser.add_argument("--chunk_size", type=int, default=50, help="Number of steps per saved trajectory chunk")
     args = parser.parse_args()
 
     worker = None
@@ -239,11 +242,16 @@ if __name__ == "__main__":
     # Try to bootstrap from BC initially if impala_latest doesn't exist
     bc_model_path = os.path.join("model_objects", "bc_agent.pt")
     if not os.path.exists(os.path.join("model_objects", "impala_agent_latest.pt")) and os.path.exists(bc_model_path):
-        temp_logger.info(f"Bootstrapping worker from BC weights: {bc_model_path}")
-        agent.load_state_dict(torch.load(bc_model_path, map_location=device), strict=False)
+        try:
+            temp_logger.info(f"Bootstrapping worker from BC weights: {bc_model_path}")
+            ckpt = torch.load(bc_model_path, map_location=device)
+            sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+            agent.load_state_dict(sd, strict=False)
+        except Exception as e:
+            temp_logger.warning(f"Could not bootstrap from {bc_model_path} ({e}); starting with fresh weights.")
         
     worker = ImpalaWorker(agent, worker_id=args.worker_id, port=args.port, device=device, dataset_dir=args.dataset_dir)
     if args.test:
-        worker.run(max_episodes=1, max_steps_per_episode=15)
+        worker.run(max_episodes=1, max_steps_per_episode=15, chunk_size=args.chunk_size)
     else:
-        worker.run(max_turns=args.max_turns, max_episodes=args.max_episodes)
+        worker.run(max_turns=args.max_turns, max_episodes=args.max_episodes, chunk_size=args.chunk_size)

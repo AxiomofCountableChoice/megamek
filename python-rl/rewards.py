@@ -55,7 +55,8 @@ class RewardCalculator:
             total_initial_bv = self.initial_bv1 + self.initial_bv2
             reward_bv = self.beta_bv * 2.0 * (delta_bv1 - delta_bv2) / total_initial_bv
             reward_vp = self.beta_vp * delta_vp1
-            reward_tp = self.beta_tp * (tp1 - tp2)
+            # Zero-sum tertiary penalties: enemy penalties reward P1, friendly penalties penalize P1
+            reward_tp = self.beta_tp * (tp2 - tp1)
             
             # Fallback if game_over payload has win flag but delta_vp1 was 0
             if payload.get("game_over") and delta_vp1 == 0.0 and "win" in payload:

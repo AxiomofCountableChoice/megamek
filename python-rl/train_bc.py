@@ -96,7 +96,7 @@ class BCIterableDataset(IterableDataset):
                     r_p0 = (
                         beta_bv * 2.0 * (delta_bv_p0 - delta_bv_p1) / total_initial_bv
                         + beta_vp * delta_vp_p0
-                        + beta_tp * (tp_p0 - tp_p1)
+                        + beta_tp * (tp_p1 - tp_p0)
                     )
                     step_rewards_p0.append(r_p0)
                     step_players.append(player_id)

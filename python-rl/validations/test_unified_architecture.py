@@ -203,11 +203,47 @@ def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon
             pi_lp, ent, _, _, v_preds, _, steps = agent.evaluate_actions(g_eval)
 
         diff = abs(float(pi_lp.item()) - float(mu_log_prob))
-        print(f"  [{name}] mu_log_prob={mu_log_prob:.6f}, pi_log_prob={pi_lp.item():.6f}, diff={diff:.2e}, steps={int(steps.item())}, action={action_dict}")
-        assert diff < 1e-5, f"{name} log_prob mismatch! mu={mu_log_prob}, pi={pi_lp.item()}"
+        print(f"  [{name} stochastic] mu_log_prob={mu_log_prob:.6f}, pi_log_prob={pi_lp.item():.6f}, diff={diff:.2e}, steps={int(steps.item())}, action={action_dict}")
+        assert diff < 1e-5, f"{name} stochastic log_prob mismatch! mu={mu_log_prob}, pi={pi_lp.item()}"
+
+        # Verify deterministic=True (Beam Search) exact log_prob equivalence and monotonicity
+        with torch.no_grad():
+            det_action, _, _, det_lp = agent.get_action(g_inf, mask_inf, deterministic=True, beam_width=3)
+            greedy_action, _, _, greedy_lp = agent.get_action(g_inf, mask_inf, deterministic=True, beam_width=1)
+
+        det_eval_payload = dict(inf_payload, target_action=det_action)
+        g_det_eval, _ = parser.parse_to_heterodata(det_eval_payload)
+        assert g_det_eval.y_sequence.numel() > 0, f"{name} deterministic: Re-parsed y_sequence was empty for {det_action}"
+        with torch.no_grad():
+            det_pi_lp, _, _, _, _, _, _ = agent.evaluate_actions(g_det_eval)
+        det_diff = abs(float(det_pi_lp.item()) - float(det_lp))
+        print(f"  [{name} beam_search] det_lp={det_lp:.6f}, pi_lp={det_pi_lp.item():.6f}, greedy_lp={greedy_lp:.6f}, diff={det_diff:.2e}, action={det_action}")
+        assert det_diff < 1e-5, f"{name} beam_search log_prob mismatch! det={det_lp}, pi={det_pi_lp.item()}"
+        assert det_lp >= greedy_lp - 1e-5, f"{name} beam_width=3 ({det_lp}) scored lower than greedy beam_width=1 ({greedy_lp})!"
 
         reconstructed_graphs.append(g_eval)
         sampled_log_probs.append(float(mu_log_prob))
+
+    # Also test multi-step beam search on single-unit WEAPON tree (forcing deep expansion through twists & weapons)
+    deep_weap_payload = {
+        "context": "WEAPON_INFERENCE",
+        "state": weapon_payload["state"],
+        "mask": {
+            "selectable_entities": [0],
+            "valid_twists": weapon_payload["mask"]["valid_twists"],
+        },
+        "rewards": weapon_payload["rewards"],
+    }
+    g_deep, m_deep = parser.parse_to_heterodata(deep_weap_payload)
+    with torch.no_grad():
+        deep_action, _, _, deep_lp = agent.get_action(g_deep, m_deep, deterministic=True, beam_width=4)
+        deep_greedy_action, _, _, deep_greedy_lp = agent.get_action(g_deep, m_deep, deterministic=True, beam_width=1)
+    g_deep_eval, _ = parser.parse_to_heterodata(dict(deep_weap_payload, target_action=deep_action))
+    with torch.no_grad():
+        deep_pi_lp, _, _, _, _, _, deep_steps = agent.evaluate_actions(g_deep_eval)
+    assert abs(float(deep_pi_lp.item()) - float(deep_lp)) < 1e-5, f"Deep beam search log_prob mismatch! {deep_lp} vs {deep_pi_lp.item()}"
+    assert deep_lp >= deep_greedy_lp - 1e-5, f"Deep beam_width=4 ({deep_lp}) < greedy ({deep_greedy_lp})"
+    print(f"  [DEEP WEAPON beam_search] steps={int(deep_steps.item())}, beam4_lp={deep_lp:.6f}, greedy_lp={deep_greedy_lp:.6f}, action={deep_action}")
 
     # Also verify batched evaluation across heterogeneous phases (validates ptr offset in compute_action_embeddings)
     batched = Batch.from_data_list(reconstructed_graphs)
@@ -414,6 +450,61 @@ def test_inspection_ui_and_lifecycle(parser, move_payload, weapon_payload, phys_
     print("  [PASS] UI action probabilities, partial weapon scoring, inspect_gamelog, and HTML report rendering verified.")
 
 
+def test_phase1_bugfixes_and_v2_schema(g_move):
+    print("=== Test 7: Phase 1 Bug-Fix Regressions (TP Sign, 12-dim ExpertFilter) & v2_schema.json Integrity ===")
+    import json
+    from impala_master import ExpertReplayBuffer
+    from models.encoder import DEFAULT_METADATA
+
+    # 1. Verify RewardCalculator tertiary penalty zero-sum sign
+    rc_tp = RewardCalculator(beta_bv=0.0, beta_vp=0.0, beta_tp=0.05)
+    r_p1_pen = rc_tp.compute_reward({"rewards": {"bv1": 1000, "bv2": 1000, "vp1": 0, "tp1": 2, "tp2": 0}})
+    assert abs(r_p1_pen - (-0.10)) < 1e-6, f"Expected friendly TP penalty -0.10, got {r_p1_pen}"
+    r_p2_pen = rc_tp.compute_reward({"rewards": {"bv1": 1000, "bv2": 1000, "vp1": 0, "tp1": 0, "tp2": 3}})
+    assert abs(r_p2_pen - 0.15) < 1e-6, f"Expected enemy TP reward +0.15, got {r_p2_pen}"
+    r_sym = rc_tp.compute_reward({"rewards": {"bv1": 1000, "bv2": 1000, "vp1": 0, "tp1": 2, "tp2": 2}})
+    assert abs(r_sym) < 1e-6, f"Expected symmetric TP reward 0.0, got {r_sym}"
+
+    # 2. Verify ExpertReplayBuffer._is_valid_expert_graph accepts 12-dim global_context and rejects legacy schemas
+    assert ExpertReplayBuffer._is_valid_expert_graph(g_move), "Expected valid 12-dim global_context graph to be accepted!"
+    g_bad_ctx = g_move.clone()
+    g_bad_ctx.global_context = torch.zeros((1, 10), dtype=torch.float32)
+    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_ctx), "Expected 10-dim global_context graph to be rejected!"
+    g_bad_act = g_move.clone()
+    g_bad_act["action"].x = torch.zeros((g_move["action"].x.size(0), 8), dtype=torch.float32)
+    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_act), "Expected legacy 8-dim action graph to be rejected!"
+
+    # 3. Verify schema/v2_schema.json structural integrity
+    schema_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "schema", "v2_schema.json"))
+    assert os.path.exists(schema_path), f"Missing schema file: {schema_path}"
+    with open(schema_path, "r", encoding="utf-8") as f:
+        schema = json.load(f)
+
+    assert schema["schema_version"] == "2.0"
+    for node_name, expected_dim in [("hex", 16), ("unit", 56), ("weapon", 12)]:
+        node_spec = schema["nodes"][node_name]
+        assert node_spec["dim"] == expected_dim
+        feats = node_spec["features"]
+        assert len(feats) == expected_dim, f"{node_name}: expected {expected_dim} features, got {len(feats)}"
+        assert [feat["index"] for feat in feats] == list(range(expected_dim)), f"{node_name}: non-contiguous indices"
+
+    gc_spec = schema["global_context"]
+    assert gc_spec["dim"] == 14 and len(gc_spec["features"]) == 14
+    assert [feat["index"] for feat in gc_spec["features"]] == list(range(14))
+
+    edge_tuples = [tuple(e) for e in schema["edge_types"]]
+    assert len(edge_tuples) == 28 and set(edge_tuples) == set(DEFAULT_METADATA[1]), "v2_schema edge types diverge from DEFAULT_METADATA!"
+
+    act_spec = schema["action_tree"]
+    assert act_spec["feature_dim"] == 16 and act_spec["one_hot_dim"] == 10 and act_spec["continuous_dim"] == 6
+    assert act_spec["dynamic_step_heat_dim"] == 2 and len(act_spec["node_binding_slots"]) == 3
+    assert [sa["id"] for sa in act_spec["sub_action_types"]] == list(range(10))
+
+    weapons = schema["introtech_v1_scope"]["weapons"]
+    assert len(weapons) == 17 and [w["id"] for w in weapons] == list(range(17))
+    print("  [PASS] TP sign fix, 12-dim ExpertReplayBuffer filter, and schema/v2_schema.json integrity verified.")
+
+
 if __name__ == "__main__":
     parser, g_move, g_weap, g_phys, move_p, weap_p, phys_p = test_bc_and_inference_parsing()
     test_get_action_vs_evaluate_actions_equivalence(parser, move_p, weap_p, phys_p)
@@ -421,4 +512,5 @@ if __name__ == "__main__":
     test_annealing_and_psi_rewards()
     test_full_impala_learn_step(move_p, weap_p, phys_p, g_move, g_weap)
     test_inspection_ui_and_lifecycle(parser, move_p, weap_p, phys_p)
+    test_phase1_bugfixes_and_v2_schema(g_move)
     print("\nALL UNIFIED ARCHITECTURE VALIDATION TESTS PASSED!")

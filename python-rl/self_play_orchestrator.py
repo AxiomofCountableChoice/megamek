@@ -16,7 +16,7 @@ logger = setup_logger("Orchestrator")
 
 # Set up relative bounds for meks
 MEKFILES_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "mm-data", "data", "mekfiles", "meks"))
-java_home = os.environ.get("JAVA_HOME", os.path.expanduser("~/jdk-21.0.2"))
+java_home = os.environ.get("JAVA_HOME", os.path.expanduser("~/jdk-21"))
 
 def is_process_alive(pid):
     try:
@@ -142,7 +142,8 @@ def megamek_runner(port, mode, all_meks, shutdown_event, scenario=None, scenario
                 current_scenario = random.choice(scenarios)
         
         # Check PSI (Perturbed State Initialization)
-        midgame_saves = glob.glob(os.path.join(abs_midgame_dir, "*.sav")) + glob.glob(os.path.join(abs_midgame_dir, "*.sav.gz"))
+        raw_saves = glob.glob(os.path.join(abs_midgame_dir, "*.sav")) + glob.glob(os.path.join(abs_midgame_dir, "*.sav.gz"))
+        midgame_saves = [s for s in raw_saves if os.path.exists(s) and os.path.getsize(s) > 1024]
         use_psi = (random.random() < p_psi) and (len(midgame_saves) > 0)
         
         if use_psi:
@@ -208,7 +209,7 @@ def megamek_runner(port, mode, all_meks, shutdown_event, scenario=None, scenario
             logger.error(f"Failed to start MegaMek server on port {port}: {e}")
             time.sleep(5)
 
-def python_worker_runner(port, dataset_dir, shutdown_event, device="cpu", worker_id="default_worker"):
+def python_worker_runner(port, dataset_dir, shutdown_event, device="cpu", worker_id="default_worker", chunk_size=50):
     """Continuously runs the ImpalaWorker process."""
     cmd = [
         os.path.abspath(os.path.join(os.path.dirname(__file__), "venv", "bin", "python")), 
@@ -217,6 +218,7 @@ def python_worker_runner(port, dataset_dir, shutdown_event, device="cpu", worker
         "--dataset_dir", dataset_dir,
         "--device", device,
         "--worker_id", worker_id,
+        "--chunk_size", str(chunk_size),
     ]
     
     cwd = os.path.dirname(__file__)
@@ -264,6 +266,7 @@ def master_runner(
     lam_epistemic=0.5,
     lam_epistemic_final=0.0,
     epistemic_decay_steps=10000,
+    batch_size=4,
 ):
     """Runs the Impala Master trainer."""
     cmd = [
@@ -271,6 +274,7 @@ def master_runner(
         "impala_master.py",
         "--device", device,
         "--dataset-dir", dataset_dir,
+        "--batch-size", str(batch_size),
         "--lambda-bc", str(lambda_bc),
         "--lambda-bc-final", str(lambda_bc_final),
         "--bc-warmup-steps", str(bc_warmup_steps),
@@ -371,6 +375,9 @@ def main():
     parser.add_argument("--lam-epistemic", type=float, default=0.5, help="Initial weight for epistemic exploration bonus")
     parser.add_argument("--lam-epistemic-final", type=float, default=0.0, help="Final weight for epistemic exploration bonus")
     parser.add_argument("--epistemic-decay-steps", type=int, default=10000, help="Decay steps for lam_epistemic")
+    parser.add_argument("--batch-size", type=int, default=4, help="RL batch size for ImpalaMaster")
+    parser.add_argument("--chunk-size", type=int, default=50, help="Trajectory chunk size for ImpalaWorker")
+    parser.add_argument("--dataset-dir", type=str, default=None, help="Explicit dataset directory override")
     parser.add_argument("--max-hours", type=float, default=0.0, help="Optional maximum runtime in hours before graceful shutdown (0 = unlimited)")
     parser.add_argument("--cleanup-orphans", action="store_true", help="Cleanly terminate any lingering MegaMek/IMPALA processes and exit")
     args = parser.parse_args()
@@ -398,7 +405,7 @@ def main():
             
     use_bv_balancer = not args.no_bv_balancer
     
-    dataset_dir = "data/rl_selfplay_trajectories" if args.mode == "selfplay" else "data/rl_princess_trajectories"
+    dataset_dir = args.dataset_dir or ("data/rl_selfplay_trajectories" if args.mode == "selfplay" else "data/rl_princess_trajectories")
     os.makedirs(dataset_dir, exist_ok=True)
     
     logger.info("Pre-fetching all valid MTF Mek files...")
@@ -435,6 +442,7 @@ def main():
                 args.lam_epistemic,
                 args.lam_epistemic_final,
                 args.epistemic_decay_steps,
+                args.batch_size,
             ),
         )
         t_master.start()
@@ -486,7 +494,7 @@ def main():
         # Start Python Worker Thread(s)
         t_w1 = threading.Thread(
             target=python_worker_runner,
-            args=(worker1_port, dataset_dir, worker_shutdown_event, args.device, worker_id),
+            args=(worker1_port, dataset_dir, worker_shutdown_event, args.device, worker_id, args.chunk_size),
         )
         t_w1.start()
         worker_threads.append(t_w1)
@@ -494,7 +502,7 @@ def main():
         if args.mode == "selfplay":
             t_w2 = threading.Thread(
                 target=python_worker_runner,
-                args=(worker2_port, dataset_dir, worker_shutdown_event, args.device, worker_id),
+                args=(worker2_port, dataset_dir, worker_shutdown_event, args.device, worker_id, args.chunk_size),
             )
             t_w2.start()
             worker_threads.append(t_w2)
