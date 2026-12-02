@@ -1,0 +1,1318 @@
+//! Frozen v2 `StateGraph` (hex:16, unit:56, weapon:12, global_context:14, 28 bidirectional HGT
+//! edge types) and Canonical Weapon-Ordered `ActionTree` (`action.x: 16`, 3-slot node bindings,
+//! `last_primary_capable_slot` bijection guard, dynamic heat metadata) matching `schema/v2_schema.json`.
+
+use std::collections::HashMap;
+use std::f32::consts::PI;
+
+use serde::{Deserialize, Serialize};
+
+use crate::board::{coords_distance, coords_translate, is_in_arc, Board, FiringArc};
+use crate::combat::calc_weapon_to_hit;
+use crate::los::calculate_los;
+use crate::movement::LegalMove;
+use crate::physical::{calc_physical_to_hit, kick_damage, punch_damage};
+use crate::state::{GameState, MacroAction};
+use crate::types::{
+    cluster_hits, prob_2d6_gte, target_movement_modifier, Coords, Facing, Location, MoveMode, Phase,
+    PhysicalKind, SystemCrit,
+};
+use crate::unit::Unit;
+
+pub const HEX_FEAT_DIM: usize = 16;
+pub const UNIT_FEAT_DIM: usize = 56;
+pub const WEAPON_FEAT_DIM: usize = 12;
+pub const GLOBAL_CTX_DIM: usize = 14;
+pub const ACTION_FEAT_DIM: usize = 16;
+pub const NUM_EDGE_TYPES: usize = 28;
+
+/// Canonical 28 bidirectional HGT edge names matching `schema/v2_schema.json:134-163`.
+pub const EDGE_TYPE_NAMES: [&str; NUM_EDGE_TYPES] = [
+    "hex__hexAdj_0__hex",
+    "hex__hexAdj_1__hex",
+    "hex__hexAdj_2__hex",
+    "hex__hexAdj_3__hex",
+    "hex__hexAdj_4__hex",
+    "hex__hexAdj_5__hex",
+    "unit__occupies__hex",
+    "hex__occupied_by__unit",
+    "weapon__equips__unit",
+    "unit__equipped_with__weapon",
+    "weapon__targeted__unit",
+    "unit__moveTypeTMM_0__hex",
+    "unit__moveTypeTMM_1__hex",
+    "unit__moveTypeTMM_2__hex",
+    "unit__moveTypeTMM_3__hex",
+    "unit__moveTypeTMM_4__hex",
+    "hex__reachableTMM_0__unit",
+    "hex__reachableTMM_1__unit",
+    "hex__reachableTMM_2__unit",
+    "hex__reachableTMM_3__unit",
+    "hex__reachableTMM_4__unit",
+    "unit__movementThreat__hex",
+    "hex__threatenedByMove__unit",
+    "unit__LOSThreat__hex",
+    "hex__threatenedByLOS__unit",
+    "unit__LOSTarget__unit",
+    "unit__partialCover__hex",
+    "hex__providesCoverAgainst__unit",
+];
+
+/// Sub-action type IDs (`0..=9`) matching `schema/v2_schema.json:178-249`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SubActionType {
+    SelectUnit = 0,
+    MoveHex = 1,
+    MovePath = 2,
+    TorsoTwist = 3,
+    SelectPrimaryTarget = 4,
+    WeaponAssignTarget = 5,
+    WeaponSkip = 6,
+    SelectPhysicalTarget = 7,
+    PhysicalAttack = 8,
+    EndOrHoldFire = 9,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionPayload {
+    SelectUnit {
+        unit_id: u32,
+    },
+    MoveHex {
+        unit_id: u32,
+        dest: Coords,
+    },
+    MovePath {
+        unit_id: u32,
+        dest: Coords,
+        final_facing: Facing,
+        mp_used: u8,
+        hexes_moved: u8,
+        mode: MoveMode,
+        ends_prone: bool,
+        psr_risk: bool,
+    },
+    TorsoTwist {
+        unit_id: u32,
+        twist: i8,
+    },
+    SelectPrimaryTarget {
+        unit_id: u32,
+        twist: i8,
+        target_id: u32,
+    },
+    WeaponAssignTarget {
+        unit_id: u32,
+        weapon_idx: usize,
+        target_id: u32,
+    },
+    WeaponSkip {
+        unit_id: u32,
+        weapon_idx: usize,
+    },
+    SelectPhysicalTarget {
+        unit_id: u32,
+        target_id: u32,
+    },
+    PhysicalAttack {
+        unit_id: u32,
+        target_id: u32,
+        kind: PhysicalKind,
+    },
+    EndOrHoldFire {
+        unit_id: u32,
+    },
+}
+
+/// Flat row-major v2 heterogeneous `StateGraph` ready for zero-copy NumPy/PyTorch transfer.
+#[derive(Debug, Clone)]
+pub struct StateGraph {
+    pub num_hexes: usize,
+    pub num_units: usize,
+    pub num_weapons: usize,
+    /// Flattened `[num_hexes * 16]`
+    pub hex_x: Vec<f32>,
+    /// Flattened `[num_units * 56]`
+    pub unit_x: Vec<f32>,
+    /// Flattened `[num_weapons * 12]`
+    pub weapon_x: Vec<f32>,
+    /// `[14]`
+    pub global_context: [f32; GLOBAL_CTX_DIM],
+    /// For each of the 28 edge types: `(src_indices, dst_indices)`
+    pub edges: [EdgeList; NUM_EDGE_TYPES],
+    /// Mapping `(unit_idx, local_weapon_idx) -> global weapon node index`
+    pub weapon_node_offset: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeList {
+    pub src: Vec<i64>,
+    pub dst: Vec<i64>,
+}
+
+impl EdgeList {
+    #[inline]
+    pub fn push(&mut self, s: usize, d: usize) {
+        self.src.push(s as i64);
+        self.dst.push(d as i64);
+    }
+}
+
+/// Canonical Weapon-Ordered `ActionTree` with linear firing slot groups and exact bijection guard.
+#[derive(Debug, Clone)]
+pub struct ActionTree {
+    pub num_nodes: usize,
+    /// Flattened `[num_nodes * 16]` (`10` one-hot type + `6` continuous)
+    pub action_x: Vec<f32>,
+    pub action_type: Vec<u8>,
+    /// Group ID of parent (`-1` = root). Matches `next_parent` of previous step.
+    pub parent_idx: Vec<i32>,
+    /// Group ID to transition to if selected (`-2` = terminal macro action).
+    pub next_parent: Vec<i32>,
+    /// 3-slot node bindings (`schema/v2_schema.json:173`)
+    pub source_unit_idx: Vec<i32>,
+    pub target_node_idx: Vec<i32>,
+    /// `0=none, 1=hex, 2=unit`
+    pub target_node_kind: Vec<u8>,
+    pub target_weapon_idx: Vec<i32>,
+    /// Heat added if this sub-action is selected (for dynamic step-heat tracking in actor.py)
+    pub weapon_heat_delta: Vec<f32>,
+    /// Primary target unit index (`-1` outside firing weapon assignment)
+    pub primary_target_unit_idx: Vec<i32>,
+    /// True iff this node is in the `last_primary_capable_slot` of its primary-target branch
+    pub is_last_primary_slot: Vec<bool>,
+    /// True iff picking this node counts as a shot on the primary target `t*`
+    pub hits_primary_target: Vec<bool>,
+    /// Rust-side decoded payloads for exact macro-action reconstruction
+    pub payloads: Vec<ActionPayload>,
+}
+
+impl ActionTree {
+    pub fn new() -> Self {
+        Self {
+            num_nodes: 0,
+            action_x: Vec::new(),
+            action_type: Vec::new(),
+            parent_idx: Vec::new(),
+            next_parent: Vec::new(),
+            source_unit_idx: Vec::new(),
+            target_node_idx: Vec::new(),
+            target_node_kind: Vec::new(),
+            target_weapon_idx: Vec::new(),
+            weapon_heat_delta: Vec::new(),
+            primary_target_unit_idx: Vec::new(),
+            is_last_primary_slot: Vec::new(),
+            hits_primary_target: Vec::new(),
+            payloads: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_node(
+        &mut self,
+        atype: SubActionType,
+        cont: [f32; 6],
+        parent_idx: i32,
+        next_parent: i32,
+        source_unit_idx: i32,
+        target_node_idx: i32,
+        target_node_kind: u8,
+        target_weapon_idx: i32,
+        weapon_heat_delta: f32,
+        primary_target_unit_idx: i32,
+        is_last_primary_slot: bool,
+        hits_primary_target: bool,
+        payload: ActionPayload,
+    ) -> i32 {
+        let idx = self.num_nodes as i32;
+        self.num_nodes += 1;
+        let mut feat = [0.0f32; ACTION_FEAT_DIM];
+        feat[atype as usize] = 1.0;
+        feat[10..16].copy_from_slice(&cont);
+        self.action_x.extend_from_slice(&feat);
+        self.action_type.push(atype as u8);
+        self.parent_idx.push(parent_idx);
+        self.next_parent.push(next_parent);
+        self.source_unit_idx.push(source_unit_idx);
+        self.target_node_idx.push(target_node_idx);
+        self.target_node_kind.push(target_node_kind);
+        self.target_weapon_idx.push(target_weapon_idx);
+        self.weapon_heat_delta.push(weapon_heat_delta);
+        self.primary_target_unit_idx.push(primary_target_unit_idx);
+        self.is_last_primary_slot.push(is_last_primary_slot);
+        self.hits_primary_target.push(hits_primary_target);
+        self.payloads.push(payload);
+        idx
+    }
+
+    /// Return the valid child node indices given `cur_group` and `shots_on_primary`
+    /// (enforcing the `last_primary_capable_slot` bijection guard).
+    pub fn valid_children(&self, cur_group: i32, shots_on_primary: u32) -> Vec<usize> {
+        let mut out = Vec::new();
+        for i in 0..self.num_nodes {
+            if self.parent_idx[i] != cur_group {
+                continue;
+            }
+            if shots_on_primary == 0
+                && self.is_last_primary_slot[i]
+                && !self.hits_primary_target[i]
+            {
+                continue;
+            }
+            out.push(i);
+        }
+        out
+    }
+
+    /// Reconstruct the committed `MacroAction` from a sequence of chosen tree node indices.
+    pub fn decode_path(&self, path: &[usize]) -> Result<MacroAction, String> {
+        if path.is_empty() {
+            return Err("Empty action path".to_string());
+        }
+        let mut unit_id: Option<u32> = None;
+        let mut twist: i8 = 0;
+        let mut primary_target: Option<u32> = None;
+        let mut weapon_targets: Vec<(usize, u32)> = Vec::new();
+        let mut is_firing = false;
+
+        for &idx in path {
+            if idx >= self.num_nodes {
+                return Err(format!("Action node index {idx} out of bounds"));
+            }
+            match &self.payloads[idx] {
+                ActionPayload::SelectUnit { unit_id: uid } => {
+                    unit_id = Some(*uid);
+                }
+                ActionPayload::MoveHex { .. } => {}
+                ActionPayload::MovePath {
+                    unit_id: uid,
+                    dest,
+                    final_facing,
+                    mp_used,
+                    hexes_moved,
+                    mode,
+                    ends_prone,
+                    psr_risk,
+                } => {
+                    return Ok(MacroAction::Move {
+                        unit_id: *uid,
+                        dest: *dest,
+                        final_facing: *final_facing,
+                        mp_used: *mp_used,
+                        hexes_moved: *hexes_moved,
+                        mode: *mode,
+                        ends_prone: *ends_prone,
+                        psr_risk: *psr_risk,
+                    });
+                }
+                ActionPayload::TorsoTwist { unit_id: uid, twist: tw } => {
+                    unit_id = Some(*uid);
+                    twist = *tw;
+                    is_firing = true;
+                }
+                ActionPayload::SelectPrimaryTarget {
+                    unit_id: uid,
+                    twist: tw,
+                    target_id,
+                } => {
+                    unit_id = Some(*uid);
+                    twist = *tw;
+                    primary_target = Some(*target_id);
+                    is_firing = true;
+                }
+                ActionPayload::WeaponAssignTarget {
+                    unit_id: uid,
+                    weapon_idx,
+                    target_id,
+                } => {
+                    unit_id = Some(*uid);
+                    weapon_targets.push((*weapon_idx, *target_id));
+                    is_firing = true;
+                }
+                ActionPayload::WeaponSkip { unit_id: uid, .. } => {
+                    unit_id = Some(*uid);
+                    is_firing = true;
+                }
+                ActionPayload::SelectPhysicalTarget { .. } => {}
+                ActionPayload::PhysicalAttack {
+                    unit_id: uid,
+                    target_id,
+                    kind,
+                } => {
+                    return Ok(MacroAction::Physical {
+                        unit_id: *uid,
+                        target_id: Some(*target_id),
+                        kind: Some(*kind),
+                    });
+                }
+                ActionPayload::EndOrHoldFire { unit_id: uid } => {
+                    return Ok(MacroAction::Pass { unit_id: *uid });
+                }
+            }
+        }
+
+        if is_firing {
+            let uid = unit_id.ok_or("Missing unit_id in Firing path")?;
+            return Ok(MacroAction::Fire {
+                unit_id: uid,
+                torso_twist: twist,
+                flip_arms: false,
+                primary_target,
+                weapon_targets,
+            });
+        }
+
+        let uid = unit_id.ok_or("Incomplete action path (no terminal node)")?;
+        Ok(MacroAction::Pass { unit_id: uid })
+    }
+}
+
+impl Default for ActionTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Precomputed static board topology & hex features (computed once per board load for speed).
+#[derive(Debug, Clone)]
+pub struct CachedBoardGraph {
+    pub num_hexes: usize,
+    pub hex_x: Vec<f32>,
+    pub hex_adj: [EdgeList; 6],
+}
+
+impl CachedBoardGraph {
+    pub fn from_board(board: &Board) -> Self {
+        let w = board.width as usize;
+        let h = board.height as usize;
+        let num_hexes = w * h;
+        let mean_elev = if num_hexes > 0 {
+            board.hexes.iter().map(|hx| hx.elev as f32).sum::<f32>() / (num_hexes as f32)
+        } else {
+            0.0
+        };
+        let w_denom = (w.saturating_sub(1)).max(1) as f32;
+        let h_denom = (h.saturating_sub(1)).max(1) as f32;
+
+        let mut hex_x = Vec::with_capacity(num_hexes * HEX_FEAT_DIM);
+        let mut hex_adj: [EdgeList; 6] = std::array::from_fn(|_| EdgeList::default());
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let hx = &board.hexes[idx];
+                let min_ex = x.min(w - 1 - x) as f32 / 16.0;
+                let min_ey = y.min(h - 1 - y) as f32 / 17.0;
+                hex_x.extend_from_slice(&[
+                    x as f32 / w_denom,                        // 0: x_norm
+                    y as f32 / h_denom,                        // 1: y_norm
+                    min_ex,                                    // 2: min_edge_x_phys
+                    min_ey,                                    // 3: min_edge_y_phys
+                    hx.elev as f32 / 10.0,                     // 4: elevation
+                    if hx.woods == 1 { 1.0 } else { 0.0 },     // 5: light_woods
+                    if hx.woods >= 2 { 1.0 } else { 0.0 },     // 6: heavy_woods
+                    hx.water as f32 / 4.0,                     // 7: water_depth
+                    if hx.rough { 1.0 } else { 0.0 },          // 8: rough
+                    if hx.pavement { 1.0 } else { 0.0 },       // 9: pavement
+                    if hx.road { 1.0 } else { 0.0 },           // 10: road
+                    0.0,                                       // 11: fire_smoke (0 in v1)
+                    0.0,                                       // 12: building_cf (0 in v1)
+                    0.0,                                       // 13: objective_vp
+                    0.0,                                       // 14: is_extraction_zone
+                    (hx.elev as f32 - mean_elev) / 10.0,       // 15: elev_above_mean
+                ]);
+
+                let c = Coords::new(x as i16, y as i16);
+                for dir in 0..6u8 {
+                    let nb = coords_translate(c, dir, 1);
+                    if let Some(nb_idx) = board.index_of(nb) {
+                        hex_adj[dir as usize].push(idx, nb_idx.0 as usize);
+                    }
+                }
+            }
+        }
+
+        Self {
+            num_hexes,
+            hex_x,
+            hex_adj,
+        }
+    }
+}
+
+/// Build both the frozen v2 `StateGraph` and Canonical Weapon-Ordered `ActionTree` in one pass
+/// (sharing `compute_legal_moves` results across graph reachability edges & movement tree!).
+pub fn build_graph_and_action_tree(
+    state: &GameState,
+    cached_board: &CachedBoardGraph,
+    perspective_player: u8,
+) -> (StateGraph, ActionTree) {
+    let w = state.board.width as usize;
+    let h = state.board.height as usize;
+    let w_denom = (w.saturating_sub(1)).max(1) as f32;
+    let h_denom = (h.saturating_sub(1)).max(1) as f32;
+
+    let num_units = state.units.len();
+    let mut unit_x = Vec::with_capacity(num_units * UNIT_FEAT_DIM);
+    let mut weapon_x = Vec::new();
+    let mut weapon_node_offset = Vec::with_capacity(num_units);
+    let mut edges: [EdgeList; NUM_EDGE_TYPES] = std::array::from_fn(|_| EdgeList::default());
+
+    // 0..6: hexAdj_0..5 (copied from precomputed board cache)
+    for d in 0..6 {
+        edges[d] = cached_board.hex_adj[d].clone();
+    }
+
+    // Populate unit_x (56 dims) and weapon_x (12 dims) + occupies / equips edges
+    let mut total_weapons = 0usize;
+    for (ui, u) in state.units.iter().enumerate() {
+        weapon_node_offset.push(total_weapons);
+        let f_rad = (u.facing.as_u8() as f32) * PI / 3.0;
+        let sf_rad = (u.secondary_facing.as_u8() as f32) * PI / 3.0;
+        let tmm = if u.is_immobile() {
+            0
+        } else {
+            target_movement_modifier(u.hexes_moved, u.moved_this_round == MoveMode::Jump)
+        };
+        let done_phase = match state.phase {
+            Phase::Movement => u.has_moved_phase,
+            Phase::Firing => u.has_fired_phase,
+            Phase::Physical => u.has_physical_phase,
+            _ => true,
+        };
+        let la_pen = arm_actuator_penalty(u, Location::LeftArm);
+        let ra_pen = arm_actuator_penalty(u, Location::RightArm);
+        let leg_hits = leg_actuator_hits(u);
+
+        let mut ufeat = [0.0f32; UNIT_FEAT_DIM];
+        ufeat[0] = if u.player == perspective_player { 1.0 } else { 0.0 };
+        ufeat[1] = u.pos.x as f32 / w_denom;
+        ufeat[2] = u.pos.y as f32 / h_denom;
+        ufeat[3] = f_rad.sin();
+        ufeat[4] = f_rad.cos();
+        ufeat[5] = sf_rad.sin();
+        ufeat[6] = sf_rad.cos();
+        ufeat[7] = u.heat as f32 / 30.0;
+        ufeat[8] = u.heat_capacity() as f32 / 30.0;
+        ufeat[9] = u.total_armor() as f32 / u.max_total_armor().max(1) as f32;
+        ufeat[10] = u.total_internal() as f32 / u.max_total_internal().max(1) as f32;
+        ufeat[11] = tmm as f32 / 5.0;
+        ufeat[12] = (u.moved_this_round as u8) as f32 / 3.0;
+        ufeat[13] = u.gunnery as f32 / 8.0;
+        ufeat[14] = u.piloting as f32 / 8.0;
+        ufeat[15] = u.effective_walk_mp() as f32 / 10.0;
+        ufeat[16] = u.effective_run_mp() as f32 / 15.0;
+        ufeat[17] = u.effective_jump_mp() as f32 / 10.0;
+        ufeat[18] = u.weight as f32 / 100.0;
+        ufeat[19] = if u.prone { 1.0 } else { 0.0 };
+        ufeat[20] = if !u.is_alive() { 1.0 } else { 0.0 };
+        ufeat[21] = if u.is_immobile() { 1.0 } else { 0.0 };
+        ufeat[22] = if u.shutdown { 1.0 } else { 0.0 };
+        ufeat[23] = if u.pilot_unconscious { 1.0 } else { 0.0 };
+        ufeat[24] = u.gyro_hits() as f32 / 2.0;
+        ufeat[25] = u.engine_hits() as f32 / 3.0;
+        ufeat[26] = u.sensor_hits() as f32 / 2.0;
+        ufeat[27] = la_pen as f32 / 4.0;
+        ufeat[28] = ra_pen as f32 / 4.0;
+        ufeat[29] = leg_hits as f32 / 8.0;
+        ufeat[30] = if done_phase { 1.0 } else { 0.0 };
+        ufeat[31] = 1.0; // class_biped_mek
+        ufeat[32] = 0.0; // class_vehicle
+        ufeat[33] = 0.0; // class_infantry
+        ufeat[34] = 0.0; // class_other
+        ufeat[35] = u.height() as f32 / 3.0;
+        for loc in 0..8 {
+            ufeat[36 + loc] = u.armor_front[loc].max(0) as f32 / u.max_armor_front[loc].max(1) as f32;
+        }
+        for r in 0..3 {
+            ufeat[44 + r] = u.armor_rear[r].max(0) as f32 / u.max_armor_rear[r].max(1) as f32;
+        }
+        for loc in 0..8 {
+            ufeat[47 + loc] = u.internal[loc].max(0) as f32 / u.max_internal[loc].max(1) as f32;
+        }
+        ufeat[55] = u.initial_bv as f32 / 3000.0;
+        unit_x.extend_from_slice(&ufeat);
+
+        if u.is_alive() {
+            if let Some(hidx) = state.board.index_of(u.pos) {
+                edges[6].push(ui, hidx.0 as usize); // unit occupies hex
+                edges[7].push(hidx.0 as usize, ui); // hex occupied_by unit
+            }
+        }
+
+        for (wi, wm) in u.weapons.iter().enumerate() {
+            let spec = wm.kind.spec();
+            let ammo_ratio = if !spec.uses_ammo() {
+                1.0
+            } else {
+                (u.ammo_shots_for(wm.kind).min(20) as f32) / 20.0
+            };
+            let max_dmg = if spec.is_lrm() {
+                spec.rack_size as f32
+            } else if spec.is_srm() {
+                (spec.rack_size as f32) * 2.0
+            } else {
+                spec.damage as f32
+            };
+            let wnode = total_weapons;
+            total_weapons += 1;
+            weapon_x.extend_from_slice(&[
+                spec.min_range as f32 / 24.0,
+                spec.short_range as f32 / 24.0,
+                spec.med_range as f32 / 24.0,
+                spec.long_range as f32 / 24.0,
+                max_dmg / 20.0,
+                if u.weapon_ready(wi) { 1.0 } else { 0.0 },
+                if spec.is_cluster { 1.0 } else { 0.0 },
+                spec.rack_size as f32 / 20.0,
+                ammo_ratio,
+                spec.heat as f32 / 15.0,
+                if spec.is_heat_weapon { 1.0 } else { 0.0 },
+                wm.location.idx() as f32 / 7.0,
+            ]);
+            edges[8].push(wnode, ui); // weapon equips unit
+            edges[9].push(ui, wnode); // unit equipped_with weapon
+        }
+    }
+
+    // 10: weapon -> targeted -> unit (already-declared attacks this firing phase)
+    for atk in &state.pending_weapon_attacks {
+        if let (Some(ai), Some(ti)) = (
+            state.unit_index(atk.attacker_id),
+            state.unit_index(atk.target_id),
+        ) {
+            let wnode = weapon_node_offset[ai] + atk.weapon_idx;
+            edges[10].push(wnode, ti);
+        }
+    }
+
+    // Precompute legal moves for alive non-immobile units (shared by reachability edges + Movement tree!)
+    let mut unit_moves: Vec<Vec<LegalMove>> = vec![Vec::new(); num_units];
+    for (ui, u) in state.units.iter().enumerate() {
+        if !u.is_alive() || u.is_immobile() {
+            continue;
+        }
+        let moves = state.legal_moves_for_unit(ui);
+        // Best TMM per destination hex (bucketed 0..=4)
+        let mut best_tmm_by_hex: HashMap<u16, u8> = HashMap::new();
+        for mv in &moves {
+            if let Some(hidx) = state.board.index_of(mv.dest) {
+                let bucket = mv.tmm.clamp(0, 4) as u8;
+                let entry = best_tmm_by_hex.entry(hidx.0).or_insert(0);
+                if bucket > *entry {
+                    *entry = bucket;
+                }
+            }
+        }
+        for (&hidx, &bucket) in &best_tmm_by_hex {
+            let b = bucket as usize;
+            edges[11 + b].push(ui, hidx as usize); // moveTypeTMM_b
+            edges[16 + b].push(hidx as usize, ui); // reachableTMM_b
+        }
+        // 21/22: movementThreat / threatenedByMove (hexes adjacent to reachable positions for enemies)
+        if u.player != perspective_player {
+            let mut threat_hexes: Vec<u16> = Vec::new();
+            for &hidx in best_tmm_by_hex.keys() {
+                let c = state.board.coords_of(crate::types::HexIdx(hidx));
+                for d in 0..6u8 {
+                    let nb = coords_translate(c, d, 1);
+                    if let Some(nidx) = state.board.index_of(nb) {
+                        threat_hexes.push(nidx.0);
+                    }
+                }
+            }
+            threat_hexes.sort_unstable();
+            threat_hexes.dedup();
+            for hidx in threat_hexes {
+                edges[21].push(ui, hidx as usize);
+                edges[22].push(hidx as usize, ui);
+            }
+        }
+        unit_moves[ui] = moves;
+    }
+
+    // 25: LOSTarget (unit -> enemy unit with LOS) + 23/24 LOSThreat + 26/27 partialCover
+    for (ui, u) in state.units.iter().enumerate() {
+        if !u.is_alive() {
+            continue;
+        }
+        for (ti, t) in state.units.iter().enumerate() {
+            if !t.is_alive() || u.team == t.team {
+                continue;
+            }
+            let los = calculate_los(&state.board, u.pos, u.elevation, u.prone, t.pos, t.elevation, t.prone);
+            if los.can_see {
+                edges[25].push(ui, ti);
+            }
+        }
+        // Compute LOSThreat / partialCover against candidate reachable hexes of opposing units
+        if u.player != perspective_player {
+            let max_r = u
+                .weapons
+                .iter()
+                .filter(|w| !w.destroyed)
+                .map(|w| w.kind.spec().long_range as u16)
+                .max()
+                .unwrap_or(0);
+            if max_r > 0 {
+                let mut seen_hexes: Vec<u16> = Vec::new();
+                for (fi, f) in state.units.iter().enumerate() {
+                    if f.player == perspective_player && f.is_alive() {
+                        if let Some(hi) = state.board.index_of(f.pos) {
+                            seen_hexes.push(hi.0);
+                        }
+                        for mv in &unit_moves[fi] {
+                            if let Some(hi) = state.board.index_of(mv.dest) {
+                                seen_hexes.push(hi.0);
+                            }
+                        }
+                    }
+                }
+                seen_hexes.sort_unstable();
+                seen_hexes.dedup();
+                for hidx in seen_hexes {
+                    let hc = state.board.coords_of(crate::types::HexIdx(hidx));
+                    let d = coords_distance(u.pos, hc);
+                    if d == 0 || d > max_r {
+                        continue;
+                    }
+                    let h_elev = state
+                        .board
+                        .get(hc)
+                        .map(|hx| if hx.water > 0 { -(hx.water as i32) } else { 0 })
+                        .unwrap_or(0);
+                    let los = calculate_los(&state.board, u.pos, u.elevation, u.prone, hc, h_elev, false);
+                    if los.can_see {
+                        edges[23].push(ui, hidx as usize); // LOSThreat
+                        edges[24].push(hidx as usize, ui); // threatenedByLOS
+                        if los.target_cover != 0 {
+                            edges[26].push(ui, hidx as usize); // partialCover
+                            edges[27].push(hidx as usize, ui); // providesCoverAgainst
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Global context (14 dims, schema/v2_schema.json:116-132)
+    let cur_bv = state.team_surviving_bv();
+    let total_init_bv = (state.initial_team_bv[0] + state.initial_team_bv[1]).max(1.0);
+    let my_idx = (perspective_player as usize).min(1);
+    let en_idx = 1 - my_idx;
+    let phase_id = match state.phase {
+        Phase::Movement => 0.0,
+        Phase::Firing => 1.0,
+        Phase::Physical => 2.0,
+        _ => 2.0,
+    };
+    let my_left = state.eligible_unit_indices(perspective_player).len() as f32;
+    let en_left = state.eligible_unit_indices(1 - perspective_player).len() as f32;
+    let global_context = [
+        state.turn_counter as f32 / 50.0,                           // 0: turn_norm
+        state.round as f32 / 30.0,                                  // 1: round_norm
+        phase_id / 2.0,                                             // 2: phase_id_norm
+        if state.initiative_winner == perspective_player { 1.0 } else { 0.0 }, // 3: is_init_winner
+        my_left / 12.0,                                             // 4: my_activations_left
+        en_left / 12.0,                                             // 5: enemy_activations_left
+        cur_bv[my_idx] / total_init_bv,                             // 6: bv1_norm
+        cur_bv[en_idx] / total_init_bv,                             // 7: bv2_norm
+        0.0,                                                        // 8: vp1
+        0.0,                                                        // 9: vp2
+        0.0,                                                        // 10: tp1_norm
+        0.0,                                                        // 11: tp2_norm
+        w as f32 / 32.0,                                            // 12: board_width_norm
+        h as f32 / 34.0,                                            // 13: board_height_norm
+    ];
+
+    let graph = StateGraph {
+        num_hexes: cached_board.num_hexes,
+        num_units,
+        num_weapons: total_weapons,
+        hex_x: cached_board.hex_x.clone(),
+        unit_x,
+        weapon_x,
+        global_context,
+        edges,
+        weapon_node_offset: weapon_node_offset.clone(),
+    };
+
+    // -----------------------------------------------------------------------
+    // Build Canonical Weapon-Ordered ActionTree for `state.active_player`
+    // -----------------------------------------------------------------------
+    let tree = build_action_tree_internal(state, &unit_moves, &weapon_node_offset);
+    (graph, tree)
+}
+
+fn build_action_tree_internal(
+    state: &GameState,
+    unit_moves: &[Vec<LegalMove>],
+    weapon_node_offset: &[usize],
+) -> ActionTree {
+    let mut tree = ActionTree::new();
+    if state.done {
+        return tree;
+    }
+
+    let eligible = state.eligible_unit_indices(state.active_player);
+    let phase_norm = match state.phase {
+        Phase::Movement => 0.0,
+        Phase::Firing => 0.5,
+        Phase::Physical => 1.0,
+        _ => 1.0,
+    };
+
+    // Virtual group IDs start at 1_000_000 so they never collide with node indices `0..num_nodes`
+    let mut next_group_id: i32 = 1_000_000;
+
+    for &ui in &eligible {
+        let u = &state.units[ui];
+        let u_node = tree.push_node(
+            SubActionType::SelectUnit,
+            [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+            -1,
+            -1, // patched to self right below
+            ui as i32,
+            -1,
+            0,
+            -1,
+            0.0,
+            -1,
+            false,
+            false,
+            ActionPayload::SelectUnit { unit_id: u.id },
+        );
+        tree.next_parent[u_node as usize] = u_node;
+
+        match state.phase {
+            Phase::Movement => {
+                // Group legal moves by destination hex
+                let mut by_hex: HashMap<u16, Vec<&LegalMove>> = HashMap::new();
+                for mv in &unit_moves[ui] {
+                    if let Some(hidx) = state.board.index_of(mv.dest) {
+                        by_hex.entry(hidx.0).or_default().push(mv);
+                    }
+                }
+                if by_hex.is_empty() {
+                    // Fallback pass if immobilized unexpectedly
+                    tree.push_node(
+                        SubActionType::EndOrHoldFire,
+                        [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        u_node,
+                        -2,
+                        ui as i32,
+                        -1,
+                        0,
+                        -1,
+                        0.0,
+                        -1,
+                        false,
+                        false,
+                        ActionPayload::EndOrHoldFire { unit_id: u.id },
+                    );
+                } else {
+                    let mut hex_keys: Vec<u16> = by_hex.keys().copied().collect();
+                    hex_keys.sort_unstable();
+                    for hidx in hex_keys {
+                        let dest = state.board.coords_of(crate::types::HexIdx(hidx));
+                        let hx = &state.board.hexes[hidx as usize];
+                        let mvs = &by_hex[&hidx];
+                        let dist = coords_distance(u.pos, dest) as f32 / 15.0;
+                        let best_tmm = mvs.iter().map(|m| m.tmm).max().unwrap_or(0) as f32 / 5.0;
+                        let mh_node = tree.push_node(
+                            SubActionType::MoveHex,
+                            [
+                                dist,
+                                hx.elev as f32 / 10.0,
+                                if hx.woods > 0 { 1.0 } else { 0.0 },
+                                if hx.water > 0 { 1.0 } else { 0.0 },
+                                if hx.woods > 0 || hx.water == 1 { 1.0 } else { 0.0 },
+                                best_tmm,
+                            ],
+                            u_node,
+                            -1,
+                            ui as i32,
+                            hidx as i32,
+                            1,
+                            -1,
+                            0.0,
+                            -1,
+                            false,
+                            false,
+                            ActionPayload::MoveHex { unit_id: u.id, dest },
+                        );
+                        tree.next_parent[mh_node as usize] = mh_node;
+
+                        for mv in mvs {
+                            let fr = (mv.final_facing.as_u8() as f32) * PI / 3.0;
+                            tree.push_node(
+                                SubActionType::MovePath,
+                                [
+                                    mv.mp_used as f32 / 15.0,
+                                    fr.sin(),
+                                    fr.cos(),
+                                    (mv.mode as u8) as f32 / 3.0,
+                                    mv.tmm as f32 / 5.0,
+                                    if mv.psr_risk { 1.0 } else { 0.0 },
+                                ],
+                                mh_node,
+                                -2,
+                                ui as i32,
+                                hidx as i32,
+                                1,
+                                -1,
+                                0.0,
+                                -1,
+                                false,
+                                false,
+                                ActionPayload::MovePath {
+                                    unit_id: u.id,
+                                    dest: mv.dest,
+                                    final_facing: mv.final_facing,
+                                    mp_used: mv.mp_used,
+                                    hexes_moved: mv.hexes_moved,
+                                    mode: mv.mode,
+                                    ends_prone: mv.ends_prone,
+                                    psr_risk: mv.psr_risk,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            Phase::Firing => {
+                // Canonical single Hold Fire node directly under SELECT_UNIT (unique path!)
+                tree.push_node(
+                    SubActionType::EndOrHoldFire,
+                    [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    u_node,
+                    -2,
+                    ui as i32,
+                    -1,
+                    0,
+                    -1,
+                    0.0,
+                    -1,
+                    false,
+                    false,
+                    ActionPayload::EndOrHoldFire { unit_id: u.id },
+                );
+
+                let twists: &[i8] = if u.prone { &[0] } else { &[-1, 0, 1] };
+                let enemy_indices: Vec<usize> = state
+                    .units
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.is_alive() && t.team != u.team)
+                    .map(|(i, _)| i)
+                    .collect();
+
+                for &tw in twists {
+                    // Temporarily compute unit with twisted secondary facing
+                    let mut twisted = u.clone();
+                    twisted.secondary_facing = u.facing.rotate(tw);
+
+                    // Precompute valid to-hit table for every (weapon_idx, enemy_idx) as primary AND secondary
+                    // Only create TORSO_TWIST branch if at least 1 primary target has >= 1 valid weapon!
+                    let mut primary_capable: Vec<(usize, Vec<usize>, f32)> = Vec::new();
+                    for &ei in &enemy_indices {
+                        let enemy = &state.units[ei];
+                        let mut valid_ws = Vec::new();
+                        let mut max_edmg = 0.0f32;
+                        for wi in 0..u.weapons.len() {
+                            if !u.weapon_ready(wi) {
+                                continue;
+                            }
+                            let th = calc_weapon_to_hit(&state.board, &twisted, enemy, wi, false, false);
+                            if th.is_valid() && th.value <= 12 {
+                                valid_ws.push(wi);
+                                max_edmg += expected_weapon_damage(u.weapons[wi].kind, th.value);
+                            }
+                        }
+                        if !valid_ws.is_empty() {
+                            primary_capable.push((ei, valid_ws, max_edmg));
+                        }
+                    }
+
+                    if primary_capable.is_empty() {
+                        continue;
+                    }
+
+                    let tw_node = tree.push_node(
+                        SubActionType::TorsoTwist,
+                        [tw as f32, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        u_node,
+                        -1,
+                        ui as i32,
+                        -1,
+                        0,
+                        -1,
+                        0.0,
+                        -1,
+                        false,
+                        false,
+                        ActionPayload::TorsoTwist {
+                            unit_id: u.id,
+                            twist: tw,
+                        },
+                    );
+                    tree.next_parent[tw_node as usize] = tw_node;
+
+                    // All weapons of `u` that can hit AT LEAST ONE enemy under this twist (canonical ascending order)
+                    let mut all_usable_weapons: Vec<usize> = Vec::new();
+                    for wi in 0..u.weapons.len() {
+                        if !u.weapon_ready(wi) {
+                            continue;
+                        }
+                        let can_hit_any = enemy_indices.iter().any(|&ei| {
+                            let th = calc_weapon_to_hit(
+                                &state.board,
+                                &twisted,
+                                &state.units[ei],
+                                wi,
+                                false,
+                                false,
+                            );
+                            th.is_valid() && th.value <= 12
+                        });
+                        if can_hit_any {
+                            all_usable_weapons.push(wi);
+                        }
+                    }
+
+                    for (p_ei, _p_ws, max_edmg) in primary_capable {
+                        let p_enemy = &state.units[p_ei];
+                        // Collect weapon slots eligible under this primary target `p_ei`
+                        // (including weapons that can shoot secondary targets at secondary penalty!)
+                        let mut slot_weapons: Vec<(usize, Vec<(usize, i32, bool)>)> = Vec::new();
+                        for &wi in &all_usable_weapons {
+                            let mut targets_for_w = Vec::new();
+                            for &ei in &enemy_indices {
+                                let is_sec = ei != p_ei;
+                                let th = calc_weapon_to_hit(
+                                    &state.board,
+                                    &twisted,
+                                    &state.units[ei],
+                                    wi,
+                                    is_sec,
+                                    false,
+                                );
+                                if th.is_valid() && th.value <= 12 {
+                                    targets_for_w.push((ei, th.value, is_sec));
+                                }
+                            }
+                            if !targets_for_w.is_empty() {
+                                slot_weapons.push((wi, targets_for_w));
+                            }
+                        }
+
+                        // Find `last_primary_capable_slot` for the bijection guard!
+                        let Some(last_primary_slot) = slot_weapons
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, (_, tlist))| tlist.iter().any(|&(ei, _, _)| ei == p_ei))
+                            .map(|(s, _)| s)
+                        else {
+                            continue;
+                        };
+
+                        let num_slots = slot_weapons.len();
+                        let slot_groups: Vec<i32> = (0..num_slots)
+                            .map(|_| {
+                                let g = next_group_id;
+                                next_group_id += 1;
+                                g
+                            })
+                            .collect();
+
+                        let dist = coords_distance(u.pos, p_enemy.pos) as f32 / 24.0;
+                        let p_armor =
+                            p_enemy.total_armor() as f32 / p_enemy.max_total_armor().max(1) as f32;
+                        let n_prim_w = slot_weapons
+                            .iter()
+                            .filter(|(_, tl)| tl.iter().any(|&(ei, _, _)| ei == p_ei))
+                            .count() as f32;
+
+                        tree.push_node(
+                            SubActionType::SelectPrimaryTarget,
+                            [n_prim_w / 10.0, max_edmg / 40.0, dist, p_armor, 0.0, 0.0],
+                            tw_node,
+                            slot_groups[0],
+                            ui as i32,
+                            p_ei as i32,
+                            2,
+                            -1,
+                            0.0,
+                            p_ei as i32,
+                            false,
+                            false,
+                            ActionPayload::SelectPrimaryTarget {
+                                unit_id: u.id,
+                                twist: tw,
+                                target_id: p_enemy.id,
+                            },
+                        );
+
+                        for (s, (wi, targets_for_w)) in slot_weapons.into_iter().enumerate() {
+                            let cur_g = slot_groups[s];
+                            let nxt_g = if s + 1 < num_slots {
+                                slot_groups[s + 1]
+                            } else {
+                                -2
+                            };
+                            let is_last_p = s == last_primary_slot;
+                            let w_global_idx = (weapon_node_offset[ui] + wi) as i32;
+                            let wm = &u.weapons[wi];
+                            let spec = wm.kind.spec();
+                            let ammo_ratio = if !spec.uses_ammo() {
+                                1.0
+                            } else {
+                                (u.ammo_shots_for(wm.kind).min(20) as f32) / 20.0
+                            };
+
+                            // Weapon assign options (primary + secondary targets)
+                            for (ei, tn, is_sec) in targets_for_w {
+                                let enemy = &state.units[ei];
+                                let p_hit = prob_2d6_gte(tn);
+                                let edmg = expected_weapon_damage(wm.kind, tn);
+                                let is_rear_arc = !is_in_arc(
+                                    u.pos,
+                                    twisted.secondary_facing,
+                                    enemy.pos,
+                                    FiringArc::Forward,
+                                );
+                                tree.push_node(
+                                    SubActionType::WeaponAssignTarget,
+                                    [
+                                        p_hit,
+                                        if !is_sec { 1.0 } else { 0.0 },
+                                        edmg / 20.0,
+                                        spec.heat as f32 / 15.0,
+                                        ammo_ratio,
+                                        if is_rear_arc { 1.0 } else { 0.0 },
+                                    ],
+                                    cur_g,
+                                    nxt_g,
+                                    ui as i32,
+                                    ei as i32,
+                                    2,
+                                    w_global_idx,
+                                    spec.heat as f32,
+                                    p_ei as i32,
+                                    is_last_p,
+                                    !is_sec,
+                                    ActionPayload::WeaponAssignTarget {
+                                        unit_id: u.id,
+                                        weapon_idx: wi,
+                                        target_id: enemy.id,
+                                    },
+                                );
+                            }
+
+                            // Weapon skip option (masked out by bijection guard if `is_last_p && shots_on_primary == 0`)
+                            tree.push_node(
+                                SubActionType::WeaponSkip,
+                                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                                cur_g,
+                                nxt_g,
+                                ui as i32,
+                                -1,
+                                0,
+                                w_global_idx,
+                                0.0,
+                                p_ei as i32,
+                                is_last_p,
+                                false,
+                                ActionPayload::WeaponSkip {
+                                    unit_id: u.id,
+                                    weapon_idx: wi,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            Phase::Physical => {
+                tree.push_node(
+                    SubActionType::EndOrHoldFire,
+                    [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    u_node,
+                    -2,
+                    ui as i32,
+                    -1,
+                    0,
+                    -1,
+                    0.0,
+                    -1,
+                    false,
+                    false,
+                    ActionPayload::EndOrHoldFire { unit_id: u.id },
+                );
+
+                for (ei, enemy) in state.units.iter().enumerate() {
+                    if !enemy.is_alive() || enemy.team == u.team {
+                        continue;
+                    }
+                    if coords_distance(u.pos, enemy.pos) != 1 {
+                        continue;
+                    }
+                    let mut valid_atks: Vec<(PhysicalKind, i32, f32)> = Vec::new();
+                    for kind in [
+                        PhysicalKind::PunchLeft,
+                        PhysicalKind::PunchRight,
+                        PhysicalKind::KickLeft,
+                        PhysicalKind::KickRight,
+                        PhysicalKind::Push,
+                    ] {
+                        let th = calc_physical_to_hit(&state.board, u, enemy, kind);
+                        if th.is_valid() && th.value <= 12 {
+                            let base_dmg = match kind {
+                                PhysicalKind::PunchLeft => {
+                                    punch_damage(&state.board, u, Location::LeftArm)
+                                }
+                                PhysicalKind::PunchRight => {
+                                    punch_damage(&state.board, u, Location::RightArm)
+                                }
+                                PhysicalKind::KickLeft => {
+                                    kick_damage(&state.board, u, Location::LeftLeg)
+                                }
+                                PhysicalKind::KickRight => {
+                                    kick_damage(&state.board, u, Location::RightLeg)
+                                }
+                                PhysicalKind::Push => 0,
+                            };
+                            let edmg = prob_2d6_gte(th.value) * (base_dmg as f32);
+                            valid_atks.push((kind, th.value, edmg));
+                        }
+                    }
+                    if valid_atks.is_empty() {
+                        continue;
+                    }
+
+                    let armor_r =
+                        enemy.total_armor() as f32 / enemy.max_total_armor().max(1) as f32;
+                    let pt_node = tree.push_node(
+                        SubActionType::SelectPhysicalTarget,
+                        [armor_r, if enemy.prone { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0],
+                        u_node,
+                        -1,
+                        ui as i32,
+                        ei as i32,
+                        2,
+                        -1,
+                        0.0,
+                        -1,
+                        false,
+                        false,
+                        ActionPayload::SelectPhysicalTarget {
+                            unit_id: u.id,
+                            target_id: enemy.id,
+                        },
+                    );
+                    tree.next_parent[pt_node as usize] = pt_node;
+
+                    for (kind, tn, edmg) in valid_atks {
+                        let atk_type_norm = match kind {
+                            PhysicalKind::PunchLeft | PhysicalKind::PunchRight => 0.0,
+                            PhysicalKind::KickLeft | PhysicalKind::KickRight => 1.0 / 3.0,
+                            PhysicalKind::Push => 2.0 / 3.0,
+                        };
+                        let self_psr = matches!(
+                            kind,
+                            PhysicalKind::KickLeft | PhysicalKind::KickRight
+                        );
+                        tree.push_node(
+                            SubActionType::PhysicalAttack,
+                            [
+                                prob_2d6_gte(tn),
+                                atk_type_norm,
+                                edmg / 20.0,
+                                if self_psr { 1.0 } else { 0.0 },
+                                0.0,
+                                0.0,
+                            ],
+                            pt_node,
+                            -2,
+                            ui as i32,
+                            ei as i32,
+                            2,
+                            -1,
+                            0.0,
+                            -1,
+                            false,
+                            false,
+                            ActionPayload::PhysicalAttack {
+                                unit_id: u.id,
+                                target_id: enemy.id,
+                                kind,
+                            },
+                        );
+                    }
+                }
+            }
+
+            Phase::Heat | Phase::Victory => {}
+        }
+    }
+
+    tree
+}
+
+fn arm_actuator_penalty(u: &Unit, arm: Location) -> u8 {
+    if u.location_destroyed[arm.idx()] {
+        return 4;
+    }
+    if u.bad_system_crits(SystemCrit::Shoulder, arm) > 0 {
+        return 4;
+    }
+    let mut pen = 0u8;
+    if u.bad_system_crits(SystemCrit::UpperArm, arm) > 0 {
+        pen += 1;
+    }
+    if u.bad_system_crits(SystemCrit::LowerArm, arm) > 0 {
+        pen += 1;
+    }
+    pen
+}
+
+fn leg_actuator_hits(u: &Unit) -> u8 {
+    let mut hits = 0u8;
+    for leg in [Location::LeftLeg, Location::RightLeg] {
+        for sys in [
+            SystemCrit::Hip,
+            SystemCrit::UpperLeg,
+            SystemCrit::LowerLeg,
+            SystemCrit::Foot,
+        ] {
+            hits += u.bad_system_crits(sys, leg);
+        }
+    }
+    hits.min(8)
+}
+
+pub fn expected_weapon_damage(kind: crate::types::WeaponKind, to_hit: i32) -> f32 {
+    let p = prob_2d6_gte(to_hit);
+    let spec = kind.spec();
+    let dmg_on_hit = if spec.is_lrm() {
+        // Expected cluster hits on 2d6 (exact weighted mean over 2..=12)
+        expected_cluster_hits(spec.rack_size)
+    } else if spec.is_srm() {
+        expected_cluster_hits(spec.rack_size) * 2.0
+    } else {
+        spec.damage as f32
+    };
+    p * dmg_on_hit
+}
+
+fn expected_cluster_hits(rack: u8) -> f32 {
+    const WEIGHTS: [f32; 11] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+    let mut acc = 0.0f32;
+    for (i, &w) in WEIGHTS.iter().enumerate() {
+        acc += w * (cluster_hits(rack, (i + 2) as u8) as f32);
+    }
+    acc / 36.0
+}

@@ -813,10 +813,380 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
         
     print(f"Interactive HTML saved to {output_path}")
 
+
+def generate_rust_replay_html(replay_source, output_path="rust_replay.html"):
+    """Render a `rust_sim.BattleTechEnv.export_replay_json()` episode into a standalone
+    interactive SVG hex-grid HTML battle viewer (terrain, elevation, woods, water, facing +
+    torso-twist arrows, hit/miss weapon arcs, per-location armor/internal bars, heat, and
+    full combat log with keyboard scrubbing)."""
+    if isinstance(replay_source, dict):
+        data = replay_source
+    elif isinstance(replay_source, str) and replay_source.lstrip().startswith("{"):
+        data = json.loads(replay_source)
+    else:
+        with open(replay_source, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+    # Escape </script> defensively in embedded JSON
+    safe_json = json.dumps(data).replace("</", "<\\/")
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>rust-sim BattleTech Interactive Replay Viewer</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{ font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; height: 100vh; margin: 0; background: #14161a; color: #e2e6ee; }}
+    #header {{ background: #1e222a; padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #303644; gap: 12px; }}
+    #controls {{ display: flex; align-items: center; gap: 8px; }}
+    #scrubber {{ width: 220px; accent-color: #4f8ff7; }}
+    button {{ background: #2c3342; color: #e2e6ee; border: 1px solid #3f485c; border-radius: 4px; padding: 5px 12px; cursor: pointer; font-size: 13px; }}
+    button:hover:not(:disabled) {{ background: #3b4459; }}
+    button:disabled {{ opacity: 0.4; cursor: not-allowed; }}
+    #main {{ display: flex; flex: 1; overflow: hidden; }}
+    #map-container {{ flex: 1; overflow: auto; background: #181b20; padding: 16px; display: flex; justify-content: center; align-items: flex-start; }}
+    #sidebar {{ width: 410px; background: #1c2028; border-left: 1px solid #303644; display: flex; flex-direction: column; overflow: hidden; }}
+    .panel {{ padding: 10px 14px; border-bottom: 1px solid #2c3240; }}
+    .panel-title {{ font-weight: 700; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: #93a3bd; margin-bottom: 6px; }}
+    #units-panel {{ max-height: 44%; overflow-y: auto; }}
+    #reports-panel {{ flex: 1; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }}
+    .unit-card {{ background: #232833; border: 1px solid #323949; border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; cursor: pointer; }}
+    .unit-card.selected {{ border-color: #ffd452; }}
+    .unit-card.dead {{ opacity: 0.48; }}
+    .unit-hdr {{ display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 13px; margin-bottom: 4px; }}
+    .badge {{ display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 11px; font-weight: 600; margin-left: 4px; }}
+    .badge-p0 {{ background: #2563eb; color: #fff; }}
+    .badge-p1 {{ background: #dc2626; color: #fff; }}
+    .badge-warn {{ background: #d97706; color: #fff; }}
+    .badge-dead {{ background: #4b5563; color: #fff; }}
+    .bar-row {{ display: flex; align-items: center; gap: 6px; font-size: 11px; margin: 2px 0; }}
+    .bar-bg {{ flex: 1; height: 7px; background: #14171d; border-radius: 3px; overflow: hidden; }}
+    .bar-armor {{ height: 100%; background: #38bdf8; }}
+    .bar-int {{ height: 100%; background: #f59e0b; }}
+    .bar-heat {{ height: 100%; background: #ef4444; }}
+    .loc-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; margin-top: 5px; font-size: 10px; font-family: monospace; }}
+    .loc-cell {{ background: #191d25; padding: 2px 4px; border-radius: 3px; text-align: center; }}
+    .report-line {{ padding: 3px 0; border-bottom: 1px solid #262b36; white-space: pre-wrap; }}
+    .report-hit {{ color: #fbbf24; }}
+    .report-kill {{ color: #f87171; font-weight: 700; }}
+    svg {{ background: #12151a; border: 1px solid #2d3340; border-radius: 6px; }}
+    .hex {{ stroke: #2c3340; stroke-width: 1; }}
+    .hex-coord {{ fill: #6b7689; font-size: 8px; text-anchor: middle; pointer-events: none; }}
+    .hex-elev {{ fill: #d0d7e2; font-size: 9px; font-weight: 700; text-anchor: middle; pointer-events: none; }}
+    .hex-tag {{ fill: #9ad18b; font-size: 8px; text-anchor: middle; pointer-events: none; }}
+    .facing-line {{ stroke: #fde047; stroke-width: 2.5; stroke-linecap: round; pointer-events: none; }}
+    .torso-line {{ stroke: #38bdf8; stroke-width: 2; stroke-dasharray: 3,2; stroke-linecap: round; pointer-events: none; }}
+    .atk-hit {{ stroke: #fb923c; stroke-width: 2.5; opacity: 0.9; }}
+    .atk-miss {{ stroke: #94a3b8; stroke-width: 1.5; stroke-dasharray: 4,4; opacity: 0.65; }}
+  </style>
+</head>
+<body>
+  <div id="header">
+    <div>
+      <strong>rust-sim BattleTech Replay</strong>
+      <span id="meta-banner" style="margin-left: 12px; color: #93a3bd; font-size: 13px;"></span>
+    </div>
+    <div id="controls">
+      <button id="btn-first">&#171;</button>
+      <button id="btn-prev">&#9664; Prev</button>
+      <button id="btn-play">&#9654; Play</button>
+      <button id="btn-next">Next &#9654;</button>
+      <button id="btn-last">&#187;</button>
+      <input id="scrubber" type="range" min="0" max="0" value="0" />
+      <span id="step-label" style="min-width: 90px; text-align: right; font-family: monospace; font-size: 13px;"></span>
+    </div>
+  </div>
+  <div id="main">
+    <div id="map-container"><svg id="board-svg"></svg></div>
+    <div id="sidebar">
+      <div class="panel">
+        <div class="panel-title">Action</div>
+        <div id="action-summary" style="font-size: 13px; color: #f8fafc;"></div>
+      </div>
+      <div id="units-panel" class="panel">
+        <div class="panel-title">Units (Click to highlight)</div>
+        <div id="units-list"></div>
+      </div>
+      <div id="reports-panel">
+        <div class="panel-title">Combat Log</div>
+        <div id="reports-list"></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const DATA = {safe_json};
+    const W = DATA.width, H = DATA.height;
+    const HEXES = DATA.hexes || [];
+    const FRAMES = DATA.frames || [];
+    const HEX_R = 24;
+    const HEX_W = HEX_R * 2;
+    const HEX_H = Math.sqrt(3) * HEX_R;
+    const PAD = 34;
+    const LOC_ABBR = ["HD", "CT", "RT", "LT", "RA", "LA", "RL", "LL"];
+
+    let cur = 0;
+    let selectedId = null;
+    let playTimer = null;
+
+    const svg = document.getElementById("board-svg");
+    const scrubber = document.getElementById("scrubber");
+    scrubber.max = Math.max(0, FRAMES.length - 1);
+
+    function pxpy(x, y) {{
+      const px = PAD + x * HEX_W * 0.75;
+      const py = PAD + y * HEX_H + ((x & 1) ? HEX_H / 2 : 0);
+      return [px, py];
+    }}
+
+    function hexFill(hx) {{
+      if (hx.water >= 2) return "#103a5c";
+      if (hx.water === 1) return "#1b5682";
+      if (hx.woods >= 2) return "#1e4620";
+      if (hx.woods === 1) return "#2f6331";
+      if (hx.road || hx.pavement) return "#555963";
+      if (hx.rough) return "#5b4c3a";
+      const base = 46 + Math.max(-2, Math.min(4, hx.elev)) * 11;
+      return `rgb(${{base}},${{base + 3}},${{base - 2}})`;
+    }}
+
+    function hexPoints(cx, cy) {{
+      const pts = [];
+      for (let i = 0; i < 6; i++) {{
+        const a = Math.PI / 3 * i;
+        pts.push(`${{(cx + HEX_R * Math.cos(a)).toFixed(1)}},${{(cy + HEX_R * Math.sin(a)).toFixed(1)}}`);
+      }}
+      return pts.join(" ");
+    }}
+
+    function facingVec(f, len) {{
+      const rad = f * Math.PI / 3;
+      return [Math.sin(rad) * len, -Math.cos(rad) * len];
+    }}
+
+    function initSvg() {{
+      const sw = PAD * 2 + (W - 1) * HEX_W * 0.75 + HEX_W;
+      const sh = PAD * 2 + H * HEX_H + HEX_H * 0.5;
+      svg.setAttribute("width", sw);
+      svg.setAttribute("height", sh);
+    }}
+
+    function renderFrame() {{
+      if (!FRAMES.length) return;
+      const fr = FRAMES[cur];
+      scrubber.value = cur;
+      document.getElementById("step-label").textContent = `${{cur}} / ${{FRAMES.length - 1}}`;
+      document.getElementById("meta-banner").textContent =
+        `Round ${{fr.round}} | ${{fr.phase}} | Active: P${{fr.active_player}} | Board: ${{W}}x${{H}}` +
+        (DATA.winner !== null && DATA.winner !== undefined ? ` | Winner: ${{DATA.winner === 2 ? "Draw" : "P" + DATA.winner}}` : "");
+      document.getElementById("action-summary").textContent = fr.action_summary || "(none)";
+      document.getElementById("btn-prev").disabled = cur === 0;
+      document.getElementById("btn-first").disabled = cur === 0;
+      document.getElementById("btn-next").disabled = cur === FRAMES.length - 1;
+      document.getElementById("btn-last").disabled = cur === FRAMES.length - 1;
+
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+      const ns = "http://www.w3.org/2000/svg";
+
+      // 1. Hex terrain layer
+      for (let y = 0; y < H; y++) {{
+        for (let x = 0; x < W; x++) {{
+          const hx = HEXES[y * W + x];
+          if (!hx) continue;
+          const [cx, cy] = pxpy(x, y);
+          const poly = document.createElementNS(ns, "polygon");
+          poly.setAttribute("points", hexPoints(cx, cy));
+          poly.setAttribute("fill", hexFill(hx));
+          poly.setAttribute("class", "hex");
+          svg.appendChild(poly);
+
+          const coord = document.createElementNS(ns, "text");
+          coord.setAttribute("x", cx);
+          coord.setAttribute("y", cy - 11);
+          coord.setAttribute("class", "hex-coord");
+          coord.textContent = `${{String(x + 1).padStart(2, "0")}}${{String(y + 1).padStart(2, "0")}}`;
+          svg.appendChild(coord);
+
+          if (hx.elev !== 0) {{
+            const el = document.createElementNS(ns, "text");
+            el.setAttribute("x", cx);
+            el.setAttribute("y", cy + 16);
+            el.setAttribute("class", "hex-elev");
+            el.textContent = `L${{hx.elev}}`;
+            svg.appendChild(el);
+          }}
+          let tag = "";
+          if (hx.woods === 1) tag = "LW";
+          else if (hx.woods >= 2) tag = "HW";
+          else if (hx.water > 0) tag = `W${{hx.water}}`;
+          else if (hx.rough) tag = "RGH";
+          if (tag) {{
+            const t = document.createElementNS(ns, "text");
+            t.setAttribute("x", cx);
+            t.setAttribute("y", cy + 4);
+            t.setAttribute("class", "hex-tag");
+            t.textContent = tag;
+            svg.appendChild(t);
+          }}
+        }}
+      }}
+
+      // Map unit id -> snapshot
+      const byId = {{}};
+      (fr.units || []).forEach(u => {{ byId[u.id] = u; }});
+
+      // 2. Attack arcs
+      (fr.attacks || []).forEach(atk => {{
+        const a = byId[atk.attacker_id], t = byId[atk.target_id];
+        if (!a || !t) return;
+        const [x1, y1] = pxpy(a.x, a.y);
+        const [x2, y2] = pxpy(t.x, t.y);
+        const line = document.createElementNS(ns, "line");
+        line.setAttribute("x1", x1); line.setAttribute("y1", y1);
+        line.setAttribute("x2", x2); line.setAttribute("y2", y2);
+        line.setAttribute("class", atk.hit ? "atk-hit" : "atk-miss");
+        svg.appendChild(line);
+      }});
+
+      // 3. Units
+      (fr.units || []).forEach(u => {{
+        if (u.destroyed) return;
+        const [cx, cy] = pxpy(u.x, u.y);
+        const g = document.createElementNS(ns, "g");
+        g.style.cursor = "pointer";
+        g.onclick = () => {{ selectedId = (selectedId === u.id ? null : u.id); renderFrame(); }};
+
+        const [fx, fy] = facingVec(u.facing, 21);
+        const fline = document.createElementNS(ns, "line");
+        fline.setAttribute("x1", cx); fline.setAttribute("y1", cy);
+        fline.setAttribute("x2", cx + fx); fline.setAttribute("y2", cy + fy);
+        fline.setAttribute("class", "facing-line");
+        g.appendChild(fline);
+
+        if (u.secondary_facing !== u.facing) {{
+          const [sx, sy] = facingVec(u.secondary_facing, 20);
+          const sline = document.createElementNS(ns, "line");
+          sline.setAttribute("x1", cx); sline.setAttribute("y1", cy);
+          sline.setAttribute("x2", cx + sx); sline.setAttribute("y2", cy + sy);
+          sline.setAttribute("class", "torso-line");
+          g.appendChild(sline);
+        }}
+
+        const c = document.createElementNS(ns, "circle");
+        c.setAttribute("cx", cx); c.setAttribute("cy", cy); c.setAttribute("r", 13);
+        c.setAttribute("fill", u.player === 0 ? "#2563eb" : "#dc2626");
+        c.setAttribute("stroke", selectedId === u.id ? "#ffd452" : (u.shutdown ? "#94a3b8" : "#ffffff"));
+        c.setAttribute("stroke-width", selectedId === u.id ? 3 : 1.5);
+        g.appendChild(c);
+
+        const lbl = document.createElementNS(ns, "text");
+        lbl.setAttribute("x", cx); lbl.setAttribute("y", cy + 4);
+        lbl.setAttribute("text-anchor", "middle");
+        lbl.setAttribute("fill", "#fff");
+        lbl.setAttribute("font-size", "10");
+        lbl.setAttribute("font-weight", "700");
+        lbl.textContent = u.prone ? `${{u.id}}P` : `${{u.id}}`;
+        g.appendChild(lbl);
+
+        svg.appendChild(g);
+      }});
+
+      // 4. Units sidebar
+      const uList = document.getElementById("units-list");
+      uList.innerHTML = "";
+      (fr.units || []).forEach(u => {{
+        const totA = u.armor_front.reduce((a,b)=>a+b,0) + u.armor_rear.reduce((a,b)=>a+b,0);
+        const maxA = Math.max(1, u.max_armor_front.reduce((a,b)=>a+b,0) + u.max_armor_rear.reduce((a,b)=>a+b,0));
+        const totI = u.internal.reduce((a,b)=>a+b,0);
+        const maxI = Math.max(1, u.max_internal.reduce((a,b)=>a+b,0));
+        const card = document.createElement("div");
+        card.className = "unit-card" + (selectedId === u.id ? " selected" : "") + (u.destroyed ? " dead" : "");
+        card.onclick = () => {{ selectedId = (selectedId === u.id ? null : u.id); renderFrame(); }};
+        const locHtml = LOC_ABBR.map((ab, idx) =>
+          `<div class="loc-cell">${{ab}} ${{u.armor_front[idx]}}/${{u.internal[idx]}}</div>`
+        ).join("");
+        card.innerHTML = `
+          <div class="unit-hdr">
+            <span>#${{u.id}} ${{u.name}}</span>
+            <span>
+              <span class="badge ${{u.player === 0 ? "badge-p0" : "badge-p1"}}">P${{u.player}}</span>
+              ${{u.prone ? '<span class="badge badge-warn">PRONE</span>' : ''}}
+              ${{u.shutdown ? '<span class="badge badge-warn">SHUTDOWN</span>' : ''}}
+              ${{u.destroyed ? '<span class="badge badge-dead">DEAD</span>' : ''}}
+            </span>
+          </div>
+          <div style="font-size: 11px; color: #94a3b8; margin-bottom: 4px;">
+            Pos (${{u.x}},${{u.y}}) F=${{u.facing}} SF=${{u.secondary_facing}} | ${{u.moved}} (${{u.hexes_moved}}) | BV ${{u.bv.toFixed(0)}}
+          </div>
+          <div class="bar-row"><span style="width:42px;">Armor</span><div class="bar-bg"><div class="bar-armor" style="width:${{(100*totA/maxA).toFixed(1)}}%"></div></div><span>${{totA}}/${{maxA}}</span></div>
+          <div class="bar-row"><span style="width:42px;">Struct</span><div class="bar-bg"><div class="bar-int" style="width:${{(100*totI/maxI).toFixed(1)}}%"></div></div><span>${{totI}}/${{maxI}}</span></div>
+          <div class="bar-row"><span style="width:42px;">Heat</span><div class="bar-bg"><div class="bar-heat" style="width:${{Math.min(100, 100*u.heat/30).toFixed(1)}}%"></div></div><span>${{u.heat}} (cap ${{u.heat_capacity}})</span></div>
+          <div class="loc-grid">${{locHtml}}</div>
+        `;
+        uList.appendChild(card);
+      }});
+
+      // 5. Combat log
+      const rList = document.getElementById("reports-list");
+      rList.innerHTML = "";
+      (fr.reports || []).forEach(line => {{
+        const div = document.createElement("div");
+        div.className = "report-line" +
+          (line.includes("DESTROYED") || line.includes("BOOM") || line.includes("VICTORY") ? " report-kill"
+            : (line.includes("HIT!") || line.includes("critical") ? " report-hit" : ""));
+        div.textContent = line;
+        rList.appendChild(div);
+      }});
+    }}
+
+    function stopPlay() {{
+      if (playTimer) {{ clearInterval(playTimer); playTimer = null; }}
+      document.getElementById("btn-play").textContent = "\u25b6 Play";
+    }}
+
+    document.getElementById("btn-first").onclick = () => {{ stopPlay(); cur = 0; renderFrame(); }};
+    document.getElementById("btn-prev").onclick = () => {{ stopPlay(); if (cur > 0) {{ cur--; renderFrame(); }} }};
+    document.getElementById("btn-next").onclick = () => {{ stopPlay(); if (cur < FRAMES.length - 1) {{ cur++; renderFrame(); }} }};
+    document.getElementById("btn-last").onclick = () => {{ stopPlay(); cur = FRAMES.length - 1; renderFrame(); }};
+    document.getElementById("btn-play").onclick = () => {{
+      if (playTimer) {{ stopPlay(); return; }}
+      document.getElementById("btn-play").textContent = "\u23f8 Pause";
+      playTimer = setInterval(() => {{
+        if (cur < FRAMES.length - 1) {{ cur++; renderFrame(); }} else {{ stopPlay(); }}
+      }}, 350);
+    }};
+    scrubber.oninput = (e) => {{ stopPlay(); cur = parseInt(e.target.value, 10); renderFrame(); }};
+    window.addEventListener("keydown", (e) => {{
+      if (e.key === "ArrowRight" && cur < FRAMES.length - 1) {{ stopPlay(); cur++; renderFrame(); }}
+      if (e.key === "ArrowLeft" && cur > 0) {{ stopPlay(); cur--; renderFrame(); }}
+      if (e.key === " ") {{ e.preventDefault(); document.getElementById("btn-play").click(); }}
+    }});
+
+    initSvg();
+    renderFrame();
+  </script>
+</body>
+</html>
+"""
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(html)
+    print(f"Rust interactive HTML replay saved to {output_path} ({len(data.get('frames', []))} frames)")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: python render_game_state.py <traj1.pt> [traj2.pt ...] [output.html]")
+        print("Usage:")
+        print("  python render_game_state.py <traj1.pt> [traj2.pt ...] [output.html]")
+        print("  python render_game_state.py --rust <replay.json> [output.html]")
         sys.exit(1)
+
+    if sys.argv[1] == "--rust":
+        if len(sys.argv) < 3:
+            print("Usage: python render_game_state.py --rust <replay.json> [output.html]")
+            sys.exit(1)
+        out = sys.argv[3] if len(sys.argv) >= 4 else "rust_replay.html"
+        generate_rust_replay_html(sys.argv[2], out)
+        sys.exit(0)
         
     # If the last argument ends in .html, it's the output path. Otherwise, default to render.html
     if sys.argv[-1].endswith(".html"):

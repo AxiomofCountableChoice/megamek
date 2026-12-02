@@ -1,0 +1,933 @@
+//! Complete 3025 IntroTech Classic BattleTech `GameState` state machine:
+//! Initiative -> Movement -> Simultaneous Firing -> Simultaneous Physical -> Heat -> End/Victory,
+//! with zero-sum BV/VP rewards, structured combat log, and HTML replay frame recording.
+
+use serde::{Deserialize, Serialize};
+
+use crate::board::{coords_distance, Board};
+use crate::combat::{calc_weapon_to_hit, resolve_firing_batch, roll_psr, WeaponAttackRequest};
+use crate::heat::resolve_heat_phase;
+use crate::movement::{compute_legal_moves, LegalMove};
+use crate::mtf::MechTemplate;
+use crate::physical::{calc_physical_to_hit, resolve_physical_batch, PhysicalAttackRequest};
+use crate::rng::RngSource;
+use crate::types::{Coords, Facing, Location, MoveMode, Phase, PhysicalKind};
+use crate::unit::Unit;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWeaponAttack {
+    pub attacker_id: u32,
+    pub target_id: u32,
+    pub weapon_idx: usize,
+    pub is_secondary: bool,
+    pub other_arm_fired_while_prone: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPhysicalAttack {
+    pub attacker_id: u32,
+    pub target_id: u32,
+    pub kind: PhysicalKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MacroAction {
+    Move {
+        unit_id: u32,
+        dest: Coords,
+        final_facing: Facing,
+        mp_used: u8,
+        hexes_moved: u8,
+        mode: MoveMode,
+        ends_prone: bool,
+        psr_risk: bool,
+    },
+    Fire {
+        unit_id: u32,
+        torso_twist: i8,
+        flip_arms: bool,
+        primary_target: Option<u32>,
+        /// `(weapon_idx, target_id)` in ascending weapon_idx order
+        weapon_targets: Vec<(usize, u32)>,
+    },
+    Physical {
+        unit_id: u32,
+        target_id: Option<u32>,
+        kind: Option<PhysicalKind>,
+    },
+    Pass {
+        unit_id: u32,
+    },
+}
+
+/// Compact per-step snapshot for the interactive HTML replay viewer (`render_game_state.py`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayUnitSnapshot {
+    pub id: u32,
+    pub player: u8,
+    pub team: u8,
+    pub name: String,
+    pub x: i16,
+    pub y: i16,
+    pub facing: u8,
+    pub secondary_facing: u8,
+    pub prone: bool,
+    pub shutdown: bool,
+    pub destroyed: bool,
+    pub heat: i32,
+    pub heat_capacity: i32,
+    pub moved: String,
+    pub hexes_moved: u8,
+    pub armor_front: [i32; 8],
+    pub max_armor_front: [i32; 8],
+    pub armor_rear: [i32; 3],
+    pub max_armor_rear: [i32; 3],
+    pub internal: [i32; 8],
+    pub max_internal: [i32; 8],
+    pub bv: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayAttackArc {
+    pub attacker_id: u32,
+    pub target_id: u32,
+    pub label: String,
+    pub hit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayFrame {
+    pub step: u32,
+    pub round: u16,
+    pub phase: String,
+    pub active_player: u8,
+    pub action_summary: String,
+    pub units: Vec<ReplayUnitSnapshot>,
+    pub attacks: Vec<ReplayAttackArc>,
+    pub reports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepOutcome {
+    /// Zero-sum rewards `[player0_reward, player1_reward]` (`r0 + r1 == 0.0`).
+    pub rewards: [f32; 2],
+    pub done: bool,
+    pub winner: Option<u8>,
+    pub reports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameState {
+    pub board: Board,
+    pub board_path: String,
+    pub units: Vec<Unit>,
+    pub round: u16,
+    pub max_rounds: u16,
+    pub turn_counter: u32,
+    pub phase: Phase,
+    pub initiative_winner: u8,
+    pub initiative_rolls: [u8; 2],
+    pub turn_queue: Vec<u8>,
+    pub turn_cursor: usize,
+    pub active_player: u8,
+    pub pending_weapon_attacks: Vec<PendingWeaponAttack>,
+    pub pending_physical_attacks: Vec<PendingPhysicalAttack>,
+    pub initial_team_bv: [f32; 2],
+    pub prev_team_bv: [f32; 2],
+    pub winner: Option<u8>,
+    pub done: bool,
+    pub record_replay: bool,
+    pub replay_frames: Vec<ReplayFrame>,
+    pub last_step_attacks: Vec<ReplayAttackArc>,
+}
+
+impl GameState {
+    /// Create a new match from a `Board` and explicit unit roster, then roll Round 1 initiative.
+    pub fn new(
+        board: Board,
+        board_path: String,
+        mut units: Vec<Unit>,
+        max_rounds: u16,
+        record_replay: bool,
+        rng: &mut impl RngSource,
+    ) -> Self {
+        units.sort_by_key(|u| u.id);
+        let mut init_bv = [0.0f32; 2];
+        for u in &units {
+            if u.player < 2 {
+                init_bv[u.player as usize] += u.initial_bv as f32;
+            }
+        }
+        let mut gs = Self {
+            board,
+            board_path,
+            units,
+            round: 1,
+            max_rounds: max_rounds.max(1),
+            turn_counter: 0,
+            phase: Phase::Movement,
+            initiative_winner: 0,
+            initiative_rolls: [0, 0],
+            turn_queue: Vec::new(),
+            turn_cursor: 0,
+            active_player: 0,
+            pending_weapon_attacks: Vec::new(),
+            pending_physical_attacks: Vec::new(),
+            initial_team_bv: init_bv,
+            prev_team_bv: init_bv,
+            winner: None,
+            done: false,
+            record_replay,
+            replay_frames: Vec::new(),
+            last_step_attacks: Vec::new(),
+        };
+        let mut boot_reports = Vec::new();
+        gs.start_round(rng, &mut boot_reports);
+        if gs.record_replay {
+            gs.push_replay_frame("Game Start".to_string(), boot_reports);
+        }
+        gs
+    }
+
+    /// Convenience builder deploying two lists of `(MechTemplate, mtf_path)` on opposite edges
+    /// (West edge for Player 0 facing East/NE, East edge for Player 1 facing West/SW).
+    pub fn new_skirmish(
+        board: Board,
+        board_path: String,
+        team0: &[(MechTemplate, String)],
+        team1: &[(MechTemplate, String)],
+        max_rounds: u16,
+        record_replay: bool,
+        rng: &mut impl RngSource,
+    ) -> Self {
+        let mut units = Vec::with_capacity(team0.len() + team1.len());
+        let w = board.width as i16;
+        let h = board.height as i16;
+        let mut next_id = 1u32;
+
+        for (i, (tpl, path)) in team0.iter().enumerate() {
+            let y = ((h as usize * (i + 1)) / (team0.len() + 1)).min((h - 1) as usize) as i16;
+            let pos = find_deploy_hex(&board, Coords::new(1.min(w - 1), y), &units);
+            let mut u = Unit::from_template(
+                next_id,
+                0,
+                1,
+                tpl,
+                path.clone(),
+                pos,
+                Facing::new(1),
+                Some(&board),
+            );
+            u.gunnery = 4;
+            u.piloting = 5;
+            units.push(u);
+            next_id += 1;
+        }
+        for (i, (tpl, path)) in team1.iter().enumerate() {
+            let y = ((h as usize * (i + 1)) / (team1.len() + 1)).min((h - 1) as usize) as i16;
+            let pos = find_deploy_hex(&board, Coords::new((w - 2).max(0), y), &units);
+            let mut u = Unit::from_template(
+                next_id,
+                1,
+                2,
+                tpl,
+                path.clone(),
+                pos,
+                Facing::new(4),
+                Some(&board),
+            );
+            u.gunnery = 4;
+            u.piloting = 5;
+            units.push(u);
+            next_id += 1;
+        }
+
+        Self::new(board, board_path, units, max_rounds, record_replay, rng)
+    }
+
+    pub fn unit_index(&self, unit_id: u32) -> Option<usize> {
+        self.units.iter().position(|u| u.id == unit_id)
+    }
+
+    pub fn unit_by_id(&self, unit_id: u32) -> Option<&Unit> {
+        self.units.iter().find(|u| u.id == unit_id)
+    }
+
+    pub fn team_surviving_bv(&self) -> [f32; 2] {
+        let mut bv = [0.0f32; 2];
+        for u in &self.units {
+            if u.player < 2 {
+                bv[u.player as usize] += u.surviving_bv();
+            }
+        }
+        bv
+    }
+
+    pub fn alive_count(&self, player: u8) -> usize {
+        self.units
+            .iter()
+            .filter(|u| u.player == player && u.is_alive())
+            .count()
+    }
+
+    /// Units belonging to `player` that still need to act in the current phase.
+    pub fn eligible_unit_indices(&self, player: u8) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (idx, u) in self.units.iter().enumerate() {
+            if u.player != player || !u.is_alive() {
+                continue;
+            }
+            match self.phase {
+                Phase::Movement => {
+                    if !u.has_moved_phase && !u.is_immobile() {
+                        out.push(idx);
+                    }
+                }
+                Phase::Firing => {
+                    if !u.has_fired_phase && !u.is_immobile() {
+                        out.push(idx);
+                    }
+                }
+                Phase::Physical => {
+                    if !u.has_physical_phase && !u.is_immobile() && self.unit_has_any_physical(idx)
+                    {
+                        out.push(idx);
+                    }
+                }
+                Phase::Heat | Phase::Victory => {}
+            }
+        }
+        out
+    }
+
+    pub fn unit_has_any_physical(&self, attacker_idx: usize) -> bool {
+        let a = &self.units[attacker_idx];
+        if !a.is_alive() || a.is_immobile() || a.prone {
+            return false;
+        }
+        for t in &self.units {
+            if !t.is_alive() || t.team == a.team {
+                continue;
+            }
+            if coords_distance(a.pos, t.pos) != 1 {
+                continue;
+            }
+            for kind in [
+                PhysicalKind::PunchLeft,
+                PhysicalKind::PunchRight,
+                PhysicalKind::KickLeft,
+                PhysicalKind::KickRight,
+                PhysicalKind::Push,
+            ] {
+                if calc_physical_to_hit(&self.board, a, t, kind).is_valid() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Legal moves for `units[unit_idx]` in the current board occupancy state.
+    pub fn legal_moves_for_unit(&self, unit_idx: usize) -> Vec<LegalMove> {
+        let u = &self.units[unit_idx];
+        if !u.is_alive() || u.is_immobile() {
+            return Vec::new();
+        }
+        let mut enemies = Vec::new();
+        let mut friendlies = Vec::new();
+        for other in &self.units {
+            if other.id == u.id || !other.is_alive() {
+                continue;
+            }
+            if other.team == u.team {
+                friendlies.push(other.pos);
+            } else {
+                enemies.push(other.pos);
+            }
+        }
+        compute_legal_moves(
+            &self.board,
+            u.pos,
+            u.facing,
+            u.prone,
+            u.effective_walk_mp(),
+            u.effective_run_mp(),
+            u.effective_jump_mp(),
+            u.effective_torso_jump_mp(),
+            &enemies,
+            &friendlies,
+            false,
+        )
+    }
+
+    /// Build exact Classic BattleTech alternating turn queue (TW p. 16 ratio interleaving).
+    /// Initiative loser goes first.
+    fn build_turn_queue(&self, counts: [usize; 2]) -> Vec<u8> {
+        let mut rem = counts;
+        let loser = 1 - self.initiative_winner;
+        let winner = self.initiative_winner;
+        let mut queue = Vec::with_capacity(rem[0] + rem[1]);
+        let mut cur = loser;
+
+        while rem[0] > 0 || rem[1] > 0 {
+            if rem[cur as usize] == 0 {
+                cur = 1 - cur;
+                continue;
+            }
+            let other = 1 - cur;
+            let my_r = rem[cur as usize];
+            let ot_r = rem[other as usize];
+            let chunk = if ot_r == 0 {
+                my_r
+            } else if my_r >= ot_r {
+                (my_r / ot_r).max(1)
+            } else {
+                1
+            };
+            // On the very first turn of the phase, loser moves 1 if equal or floor(n_loser/n_winner)
+            let take = if cur == winner && rem[loser as usize] > 0 && my_r == ot_r {
+                1
+            } else {
+                chunk.min(my_r)
+            };
+            for _ in 0..take {
+                queue.push(cur);
+                rem[cur as usize] -= 1;
+            }
+            cur = other;
+        }
+        queue
+    }
+
+    fn start_round(&mut self, rng: &mut impl RngSource, reports: &mut Vec<String>) {
+        // Check if victory already triggered before rolling initiative
+        if self.check_victory(reports) {
+            return;
+        }
+        // Roll 2d6 initiative (reroll ties)
+        loop {
+            let r0 = rng.d6_2();
+            let r1 = rng.d6_2();
+            if r0 != r1 {
+                self.initiative_rolls = [r0, r1];
+                self.initiative_winner = if r0 > r1 { 0 } else { 1 };
+                break;
+            }
+        }
+        reports.push(format!(
+            "=== Round {} === Initiative: P0 rolled {}, P1 rolled {} -> Player {} wins initiative.",
+            self.round, self.initiative_rolls[0], self.initiative_rolls[1], self.initiative_winner
+        ));
+
+        self.pending_weapon_attacks.clear();
+        self.pending_physical_attacks.clear();
+        self.enter_phase(Phase::Movement, rng, reports);
+    }
+
+    fn enter_phase(&mut self, phase: Phase, rng: &mut impl RngSource, reports: &mut Vec<String>) {
+        self.phase = phase;
+        if self.check_victory(reports) {
+            return;
+        }
+
+        match phase {
+            Phase::Movement | Phase::Firing | Phase::Physical => {
+                let c0 = self.eligible_unit_indices(0).len();
+                let c1 = self.eligible_unit_indices(1).len();
+                self.turn_queue = self.build_turn_queue([c0, c1]);
+                self.turn_cursor = 0;
+                if self.turn_queue.is_empty() {
+                    // Nobody eligible in this phase -> advance automatically!
+                    self.finish_current_phase(rng, reports);
+                } else {
+                    self.active_player = self.turn_queue[0];
+                }
+            }
+            Phase::Heat => {
+                reports.push("--- Heat Phase ---".to_string());
+                resolve_heat_phase(&self.board, &mut self.units, rng, reports);
+                if self.check_victory(reports) {
+                    return;
+                }
+                if self.round >= self.max_rounds {
+                    self.adjudicate_max_rounds(reports);
+                    return;
+                }
+                self.round += 1;
+                for u in &mut self.units {
+                    if u.is_alive() {
+                        u.reset_round_flags();
+                    }
+                }
+                self.start_round(rng, reports);
+            }
+            Phase::Victory => {
+                self.done = true;
+            }
+        }
+    }
+
+    fn finish_current_phase(&mut self, rng: &mut impl RngSource, reports: &mut Vec<String>) {
+        match self.phase {
+            Phase::Movement => {
+                self.enter_phase(Phase::Firing, rng, reports);
+            }
+            Phase::Firing => {
+                // Resolve all queued weapon attacks simultaneously (exact 2-pass MegaMek semantics)!
+                let attacks = std::mem::take(&mut self.pending_weapon_attacks);
+                if !attacks.is_empty() {
+                    reports.push("--- Resolving Weapon Fire ---".to_string());
+                }
+                let reqs: Vec<WeaponAttackRequest> = attacks
+                    .iter()
+                    .map(|atk| WeaponAttackRequest {
+                        attacker_id: atk.attacker_id,
+                        target_id: atk.target_id,
+                        weapon_idx: atk.weapon_idx,
+                        is_secondary: atk.is_secondary,
+                        other_arm_fired_while_prone: atk.other_arm_fired_while_prone,
+                        torso_twist: None,
+                        aimed_location: None,
+                    })
+                    .collect();
+                let outcomes =
+                    resolve_firing_batch(&self.board, &mut self.units, &reqs, rng, reports);
+                if self.record_replay {
+                    for (aid, tid, widx, hit) in outcomes {
+                        let w_name = self
+                            .unit_index(aid)
+                            .and_then(|ai| self.units[ai].weapons.get(widx))
+                            .map(|w| w.kind.spec().name.to_string())
+                            .unwrap_or_default();
+                        self.last_step_attacks.push(ReplayAttackArc {
+                            attacker_id: aid,
+                            target_id: tid,
+                            label: w_name,
+                            hit,
+                        });
+                    }
+                }
+                self.enter_phase(Phase::Physical, rng, reports);
+            }
+            Phase::Physical => {
+                let attacks = std::mem::take(&mut self.pending_physical_attacks);
+                if !attacks.is_empty() {
+                    reports.push("--- Resolving Physical Attacks ---".to_string());
+                }
+                let reqs: Vec<PhysicalAttackRequest> = attacks
+                    .iter()
+                    .map(|atk| PhysicalAttackRequest {
+                        attacker_id: atk.attacker_id,
+                        target_id: atk.target_id,
+                        kind: atk.kind,
+                    })
+                    .collect();
+                let outcomes =
+                    resolve_physical_batch(&self.board, &mut self.units, &reqs, rng, reports);
+                if self.record_replay {
+                    for (aid, tid, kind, hit) in outcomes {
+                        self.last_step_attacks.push(ReplayAttackArc {
+                            attacker_id: aid,
+                            target_id: tid,
+                            label: format!("{:?}", kind),
+                            hit,
+                        });
+                    }
+                }
+                self.enter_phase(Phase::Heat, rng, reports);
+            }
+            Phase::Heat | Phase::Victory => {}
+        }
+    }
+
+    fn check_victory(&mut self, reports: &mut Vec<String>) -> bool {
+        let a0 = self.alive_count(0);
+        let a1 = self.alive_count(1);
+        if a0 == 0 && a1 == 0 {
+            self.winner = Some(2);
+            self.done = true;
+            self.phase = Phase::Victory;
+            reports.push("MATCH DRAW: All units on both teams destroyed!".to_string());
+            return true;
+        } else if a1 == 0 {
+            self.winner = Some(0);
+            self.done = true;
+            self.phase = Phase::Victory;
+            reports.push("VICTORY: Player 0 eliminates Player 1!".to_string());
+            return true;
+        } else if a0 == 0 {
+            self.winner = Some(1);
+            self.done = true;
+            self.phase = Phase::Victory;
+            reports.push("VICTORY: Player 1 eliminates Player 0!".to_string());
+            return true;
+        }
+        false
+    }
+
+    fn adjudicate_max_rounds(&mut self, reports: &mut Vec<String>) {
+        let bv = self.team_surviving_bv();
+        let r0 = bv[0] / self.initial_team_bv[0].max(1.0);
+        let r1 = bv[1] / self.initial_team_bv[1].max(1.0);
+        self.winner = if (r0 - r1).abs() < 1e-4 {
+            Some(2)
+        } else if r0 > r1 {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        self.done = true;
+        self.phase = Phase::Victory;
+        reports.push(format!(
+            "MAX ROUNDS ({}) REACHED: BV ratio P0={:.3} vs P1={:.3} -> winner={:?}.",
+            self.max_rounds, r0, r1, self.winner
+        ));
+    }
+
+    /// Execute one committed `MacroAction` for `self.active_player`, advance turn/phase,
+    /// and return strict zero-sum rewards `[r0, r1]`.
+    pub fn apply_macro_action(
+        &mut self,
+        action: MacroAction,
+        rng: &mut impl RngSource,
+    ) -> Result<StepOutcome, String> {
+        if self.done {
+            return Err("Game is already finished".to_string());
+        }
+
+        let mut reports = Vec::new();
+        self.last_step_attacks.clear();
+        let action_summary: String;
+
+        match action {
+            MacroAction::Move {
+                unit_id,
+                dest,
+                final_facing,
+                mp_used,
+                hexes_moved,
+                mode,
+                ends_prone,
+                psr_risk,
+            } => {
+                if self.phase != Phase::Movement {
+                    return Err("Move action outside Movement phase".to_string());
+                }
+                let ui = self
+                    .unit_index(unit_id)
+                    .ok_or_else(|| format!("Unknown unit_id {unit_id}"))?;
+                if self.units[ui].player != self.active_player {
+                    return Err("Unit does not belong to active player".to_string());
+                }
+                if self.units[ui].has_moved_phase {
+                    return Err("Unit already moved this phase".to_string());
+                }
+
+                let was_prone = self.units[ui].prone;
+                let dest_hex = self
+                    .board
+                    .get(dest)
+                    .ok_or_else(|| format!("Destination hex ({},{}) off board", dest.x, dest.y))?;
+                let dest_water = dest_hex.water;
+                let dest_woods = dest_hex.woods;
+
+                let unit = &mut self.units[ui];
+                unit.has_moved_phase = true;
+                unit.moved_this_round = mode;
+                unit.mp_used = mp_used;
+
+                // If standing up from prone, roll stand-up PSR first!
+                let mut fell_standing = false;
+                if was_prone && !ends_prone {
+                    unit.prone = false;
+                    let stood = roll_psr(&self.board, unit, 0, "standing up", rng, &mut reports);
+                    if !stood {
+                        fell_standing = true;
+                        unit.hexes_moved = 0;
+                    }
+                }
+
+                if !fell_standing {
+                    unit.pos = dest;
+                    unit.facing = final_facing;
+                    unit.secondary_facing = final_facing;
+                    unit.elevation = if dest_water > 0 {
+                        -(dest_water as i32)
+                    } else {
+                        0
+                    };
+                    unit.prone = ends_prone;
+                    unit.hexes_moved = hexes_moved;
+
+                    // Terrain PSR checks (entering water or jumping into heavy woods)
+                    if psr_risk && !unit.prone && unit.is_alive() {
+                        if dest_water == 1 {
+                            roll_psr(&self.board, unit, -1, "entering depth-1 water", rng, &mut reports);
+                        } else if dest_water >= 2 {
+                            roll_psr(&self.board, unit, 0, "entering depth-2 water", rng, &mut reports);
+                        } else if mode == MoveMode::Jump && dest_woods >= 2 {
+                            roll_psr(&self.board, unit, 0, "jumping into heavy woods", rng, &mut reports);
+                        }
+                    }
+                }
+
+                action_summary = format!(
+                    "{} {:?} -> ({},{}) f={} (hexes={})",
+                    self.units[ui].short_name,
+                    mode,
+                    self.units[ui].pos.x,
+                    self.units[ui].pos.y,
+                    self.units[ui].facing.as_u8(),
+                    self.units[ui].hexes_moved
+                );
+                reports.push(action_summary.clone());
+            }
+
+            MacroAction::Fire {
+                unit_id,
+                torso_twist,
+                flip_arms,
+                primary_target,
+                weapon_targets,
+            } => {
+                if self.phase != Phase::Firing {
+                    return Err("Fire action outside Firing phase".to_string());
+                }
+                let ui = self
+                    .unit_index(unit_id)
+                    .ok_or_else(|| format!("Unknown unit_id {unit_id}"))?;
+                if self.units[ui].player != self.active_player {
+                    return Err("Unit does not belong to active player".to_string());
+                }
+                if self.units[ui].has_fired_phase {
+                    return Err("Unit already declared firing this phase".to_string());
+                }
+
+                let clamped_twist = if self.units[ui].prone {
+                    0
+                } else {
+                    torso_twist.clamp(-1, 1)
+                };
+                self.units[ui].secondary_facing = self.units[ui].facing.rotate(clamped_twist);
+                if flip_arms && self.units[ui].can_flip_arms() {
+                    self.units[ui].arms_flipped = true;
+                }
+                self.units[ui].has_fired_phase = true;
+
+                // Track prone arm-propping constraint across weapons declared by this unit
+                let mut fired_la_prone = false;
+                let mut fired_ra_prone = false;
+                let mut declared = 0usize;
+
+                for (w_idx, tid) in &weapon_targets {
+                    if *w_idx >= self.units[ui].weapons.len() {
+                        continue;
+                    }
+                    let Some(ti) = self.unit_index(*tid) else {
+                        continue;
+                    };
+                    let is_sec = primary_target.map(|pt| pt != *tid).unwrap_or(false);
+                    let w_loc = self.units[ui].weapons[*w_idx].location;
+                    let w_sec = self.units[ui].weapons[*w_idx].second_location;
+                    let uses_la = w_loc == Location::LeftArm || w_sec == Some(Location::LeftArm);
+                    let uses_ra = w_loc == Location::RightArm || w_sec == Some(Location::RightArm);
+                    let other_arm_prone = self.units[ui].prone
+                        && ((uses_la && fired_ra_prone) || (uses_ra && fired_la_prone));
+
+                    let th = calc_weapon_to_hit(
+                        &self.board,
+                        &self.units[ui],
+                        &self.units[ti],
+                        *w_idx,
+                        is_sec,
+                        other_arm_prone,
+                    );
+                    if !th.impossible {
+                        if self.units[ui].prone {
+                            if uses_la {
+                                fired_la_prone = true;
+                            }
+                            if uses_ra {
+                                fired_ra_prone = true;
+                            }
+                        }
+                        self.pending_weapon_attacks.push(PendingWeaponAttack {
+                            attacker_id: unit_id,
+                            target_id: *tid,
+                            weapon_idx: *w_idx,
+                            is_secondary: is_sec,
+                            other_arm_fired_while_prone: other_arm_prone,
+                        });
+                        declared += 1;
+                    }
+                }
+
+                action_summary = format!(
+                    "{} declares {} weapon(s) (twist={})",
+                    self.units[ui].short_name, declared, clamped_twist
+                );
+                reports.push(action_summary.clone());
+            }
+
+            MacroAction::Physical {
+                unit_id,
+                target_id,
+                kind,
+            } => {
+                if self.phase != Phase::Physical {
+                    return Err("Physical action outside Physical phase".to_string());
+                }
+                let ui = self
+                    .unit_index(unit_id)
+                    .ok_or_else(|| format!("Unknown unit_id {unit_id}"))?;
+                if self.units[ui].player != self.active_player {
+                    return Err("Unit does not belong to active player".to_string());
+                }
+                if self.units[ui].has_physical_phase {
+                    return Err("Unit already declared physical this phase".to_string());
+                }
+                self.units[ui].has_physical_phase = true;
+
+                if let (Some(tid), Some(k)) = (target_id, kind) {
+                    self.pending_physical_attacks.push(PendingPhysicalAttack {
+                        attacker_id: unit_id,
+                        target_id: tid,
+                        kind: k,
+                    });
+                    action_summary = format!(
+                        "{} declares {:?} against unit #{}",
+                        self.units[ui].short_name, k, tid
+                    );
+                } else {
+                    action_summary = format!("{} skips physical attack", self.units[ui].short_name);
+                }
+                reports.push(action_summary.clone());
+            }
+
+            MacroAction::Pass { unit_id } => {
+                let ui = self
+                    .unit_index(unit_id)
+                    .ok_or_else(|| format!("Unknown unit_id {unit_id}"))?;
+                if self.units[ui].player != self.active_player {
+                    return Err("Unit does not belong to active player".to_string());
+                }
+                match self.phase {
+                    Phase::Movement => self.units[ui].has_moved_phase = true,
+                    Phase::Firing => self.units[ui].has_fired_phase = true,
+                    Phase::Physical => self.units[ui].has_physical_phase = true,
+                    _ => {}
+                }
+                action_summary = format!("{} passes {:?}", self.units[ui].short_name, self.phase);
+                reports.push(action_summary.clone());
+            }
+        }
+
+        self.turn_counter += 1;
+        self.turn_cursor += 1;
+
+        // Advance turn cursor, skipping stale turns (e.g. if a Mech fell/died mid-phase)
+        while self.turn_cursor < self.turn_queue.len() {
+            let p = self.turn_queue[self.turn_cursor];
+            if !self.eligible_unit_indices(p).is_empty() {
+                self.active_player = p;
+                break;
+            }
+            self.turn_cursor += 1;
+        }
+
+        if self.turn_cursor >= self.turn_queue.len() {
+            self.finish_current_phase(rng, &mut reports);
+        }
+
+        // Compute strict zero-sum BV-ratio delta + terminal win/loss reward
+        let cur_bv = self.team_surviving_bv();
+        let d0 = (cur_bv[0] - self.prev_team_bv[0]) / self.initial_team_bv[0].max(1.0);
+        let d1 = (cur_bv[1] - self.prev_team_bv[1]) / self.initial_team_bv[1].max(1.0);
+        let mut r0 = d0 - d1;
+        if self.done {
+            match self.winner {
+                Some(0) => r0 += 1.0,
+                Some(1) => r0 -= 1.0,
+                _ => {}
+            }
+        }
+        self.prev_team_bv = cur_bv;
+        let rewards = [r0, -r0];
+
+        if self.record_replay {
+            self.push_replay_frame(action_summary, reports.clone());
+        }
+
+        Ok(StepOutcome {
+            rewards,
+            done: self.done,
+            winner: self.winner,
+            reports,
+        })
+    }
+
+    fn push_replay_frame(&mut self, action_summary: String, reports: Vec<String>) {
+        let units = self
+            .units
+            .iter()
+            .map(|u| ReplayUnitSnapshot {
+                id: u.id,
+                player: u.player,
+                team: u.team,
+                name: u.short_name.clone(),
+                x: u.pos.x,
+                y: u.pos.y,
+                facing: u.facing.as_u8(),
+                secondary_facing: u.secondary_facing.as_u8(),
+                prone: u.prone,
+                shutdown: u.shutdown,
+                destroyed: !u.is_alive(),
+                heat: u.heat,
+                heat_capacity: u.heat_capacity(),
+                moved: u.moved_this_round.as_megamek_str().to_string(),
+                hexes_moved: u.hexes_moved,
+                armor_front: u.armor_front,
+                max_armor_front: u.max_armor_front,
+                armor_rear: u.armor_rear,
+                max_armor_rear: u.max_armor_rear,
+                internal: u.internal,
+                max_internal: u.max_internal,
+                bv: u.surviving_bv(),
+            })
+            .collect();
+        self.replay_frames.push(ReplayFrame {
+            step: self.turn_counter,
+            round: self.round,
+            phase: format!("{:?}", self.phase),
+            active_player: self.active_player,
+            action_summary,
+            units,
+            attacks: std::mem::take(&mut self.last_step_attacks),
+            reports,
+        });
+    }
+}
+
+fn find_deploy_hex(board: &Board, desired: Coords, existing: &[Unit]) -> Coords {
+    let is_ok = |c: Coords| {
+        board.get(c).is_some()
+            && !existing.iter().any(|u| u.pos == c)
+            && board.get(c).map(|h| h.water < 2).unwrap_or(false)
+    };
+    if is_ok(desired) {
+        return desired;
+    }
+    let w = board.width as i16;
+    let h = board.height as i16;
+    for r in 1..=6i16 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let c = Coords::new((desired.x + dx).clamp(0, w - 1), (desired.y + dy).clamp(0, h - 1));
+                if is_ok(c) {
+                    return c;
+                }
+            }
+        }
+    }
+    desired
+}
