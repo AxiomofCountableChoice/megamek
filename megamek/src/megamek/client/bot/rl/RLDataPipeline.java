@@ -332,6 +332,43 @@ public class RLDataPipeline {
             payload.put("rewards", calculateRewards());
             payload.put("reports", drainReports());
 
+            if ("true".equalsIgnoreCase(System.getenv("RL_INCLUDE_PARITY_STATE"))) {
+                Game g = (Game) baseClient.getGame();
+                payload.put("parity_state", ParityStateSerializer.serializeGameState(g));
+                payload.put("my_player_id", baseClient.getLocalPlayer() != null ? baseClient.getLocalPlayer().getId() : -1);
+                List<Integer> entityIds = new ArrayList<>();
+                Map<Integer, List<Integer>> weaponGlobalIds = new HashMap<>();
+                for (Entity e : g.getEntitiesVector()) {
+                    if (e == null) {
+                        entityIds.add(-1);
+                        continue;
+                    }
+                    entityIds.add(e.getId());
+                    List<Integer> wids = new ArrayList<>();
+                    for (megamek.common.equipment.WeaponMounted wm : e.getWeaponList()) {
+                        wids.add(getGlobalWeaponId(e, wm));
+                    }
+                    weaponGlobalIds.put(e.getId(), wids);
+                }
+                payload.put("entity_ids", entityIds);
+                payload.put("weapon_global_ids", weaponGlobalIds);
+                if (declaredAttacks != null) {
+                    List<Map<String, Object>> pending = new ArrayList<>();
+                    for (megamek.common.actions.WeaponAttackAction waa : declaredAttacks) {
+                        Entity ae = g.getEntity(waa.getEntityId());
+                        if (ae == null) continue;
+                        int wOrd = ae.getWeaponList().indexOf(ae.getEquipment(waa.getWeaponId()));
+                        if (wOrd < 0) continue;
+                        Map<String, Object> pm = new HashMap<>();
+                        pm.put("attacker_id", waa.getEntityId());
+                        pm.put("target_id", waa.getTargetId());
+                        pm.put("weapon_idx", wOrd);
+                        pending.add(pm);
+                    }
+                    payload.put("pending_weapon_attacks", pending);
+                }
+            }
+
             byte[] bytes = msgpackMapper.writeValueAsBytes(payload);
 
             if (DEBUG_RL_SYNC) {

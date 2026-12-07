@@ -1,188 +1,518 @@
+import math
 import torch
 import torch.nn as nn
-from torch_geometric.nn import HGTConv, Linear
-from torch_geometric.nn.aggr import AttentionalAggregation
 import torch.nn.functional as F
+from torch_geometric.utils import to_dense_batch
 
-# Default structural graph metadata
-# Adjusted to match the formal specification in ARCHITECTURE.md
+# Canonical 28 bidirectional HGT edge types matching schema/v2_schema.json
 DEFAULT_METADATA = (
-    ['hex', 'unit', 'weapon'], 
+    ["hex", "unit", "weapon"],
     [
-        ('hex', 'hexAdj_0', 'hex'),
-        ('hex', 'hexAdj_1', 'hex'),
-        ('hex', 'hexAdj_2', 'hex'),
-        ('hex', 'hexAdj_3', 'hex'),
-        ('hex', 'hexAdj_4', 'hex'),
-        ('hex', 'hexAdj_5', 'hex'),
-        ('unit', 'occupies', 'hex'),
-        ('hex', 'occupied_by', 'unit'),
-        ('weapon', 'equips', 'unit'),
-        ('unit', 'equipped_with', 'weapon'),
-        ('weapon', 'targeted', 'unit'),
-        ('unit', 'moveTypeTMM_0', 'hex'),
-        ('unit', 'moveTypeTMM_1', 'hex'),
-        ('unit', 'moveTypeTMM_2', 'hex'),
-        ('unit', 'moveTypeTMM_3', 'hex'),
-        ('unit', 'moveTypeTMM_4', 'hex'),
-        ('hex', 'reachableTMM_0', 'unit'),
-        ('hex', 'reachableTMM_1', 'unit'),
-        ('hex', 'reachableTMM_2', 'unit'),
-        ('hex', 'reachableTMM_3', 'unit'),
-        ('hex', 'reachableTMM_4', 'unit'),
-        ('unit', 'movementThreat', 'hex'),
-        ('hex', 'threatenedByMove', 'unit'),
-        ('unit', 'LOSThreat', 'hex'),
-        ('hex', 'threatenedByLOS', 'unit'),
-        ('unit', 'LOSTarget', 'unit'),
-        ('unit', 'partialCover', 'hex'),
-        ('hex', 'providesCoverAgainst', 'unit'),
-    ]
+        ("hex", "hexAdj_0", "hex"),
+        ("hex", "hexAdj_1", "hex"),
+        ("hex", "hexAdj_2", "hex"),
+        ("hex", "hexAdj_3", "hex"),
+        ("hex", "hexAdj_4", "hex"),
+        ("hex", "hexAdj_5", "hex"),
+        ("unit", "occupies", "hex"),
+        ("hex", "occupied_by", "unit"),
+        ("weapon", "equips", "unit"),
+        ("unit", "equipped_with", "weapon"),
+        ("weapon", "targeted", "unit"),
+        ("unit", "moveTypeTMM_0", "hex"),
+        ("unit", "moveTypeTMM_1", "hex"),
+        ("unit", "moveTypeTMM_2", "hex"),
+        ("unit", "moveTypeTMM_3", "hex"),
+        ("unit", "moveTypeTMM_4", "hex"),
+        ("hex", "reachableTMM_0", "unit"),
+        ("hex", "reachableTMM_1", "unit"),
+        ("hex", "reachableTMM_2", "unit"),
+        ("hex", "reachableTMM_3", "unit"),
+        ("hex", "reachableTMM_4", "unit"),
+        ("unit", "movementThreat", "hex"),
+        ("hex", "threatenedByMove", "unit"),
+        ("unit", "LOSThreat", "hex"),
+        ("hex", "threatenedByLOS", "unit"),
+        ("unit", "LOSTarget", "unit"),
+        ("unit", "partialCover", "hex"),
+        ("hex", "providesCoverAgainst", "unit"),
+    ],
 )
+
+V2_FEATURE_DIMS = {"hex": 16, "unit": 56, "weapon": 12}
+V2_CONTEXT_DIM = 14
+
+V1_FEATURE_DIMS = {"hex": 14, "unit": 45, "weapon": 10}
+V1_CONTEXT_DIM = 12
+
+
+class ResidualHGTLayer(nn.Module):
+    """
+    Fast Pre-Norm Residual Heterogeneous Graph Transformer layer implementing the exact
+    equations in ARCHITECTURE.md §2.1:
+      - Per-node-type Pre-Norm + K/Q/V projection (computed once per node type).
+      - Edge-type-specific attention & message matrices `W^ATT_phi`, `W^MSG_phi`, prior `mu_phi`
+        applied strictly to active edges `E_phi` (eliminating PyG HGTConv's O(15 * |V_H|)
+        redundant source-node duplication across sparse hex-source relations -> ~4x faster!).
+      - Exact per-destination segmented softmax across all incoming edge types + `W_{A-tau}` + residual.
+    """
+
+    def __init__(self, hidden_dim: int, metadata, heads: int = 4):
+        super().__init__()
+        self.node_types = list(metadata[0])
+        self.edge_types = list(metadata[1])
+        self.hidden_dim = hidden_dim
+        self.heads = heads
+        self.head_dim = hidden_dim // heads
+        assert self.head_dim * heads == hidden_dim, "hidden_dim must be divisible by heads"
+        self.scale = 1.0 / math.sqrt(self.head_dim)
+
+        self.norms = nn.ModuleDict({nt: nn.LayerNorm(hidden_dim) for nt in self.node_types})
+        self.kqv_lin = nn.ModuleDict(
+            {nt: nn.Linear(hidden_dim, hidden_dim * 3) for nt in self.node_types}
+        )
+        self.out_lin = nn.ModuleDict({nt: nn.Linear(hidden_dim, hidden_dim) for nt in self.node_types})
+
+        self.rel_att = nn.ParameterDict()
+        self.rel_msg = nn.ParameterDict()
+        self.rel_pri = nn.ParameterDict()
+        for et in self.edge_types:
+            key = "__".join(et)
+            wa = nn.Parameter(torch.empty(heads, self.head_dim, self.head_dim))
+            wm = nn.Parameter(torch.empty(heads, self.head_dim, self.head_dim))
+            nn.init.xavier_uniform_(wa)
+            nn.init.xavier_uniform_(wm)
+            self.rel_att[key] = wa
+            self.rel_msg[key] = wm
+            self.rel_pri[key] = nn.Parameter(torch.ones(heads))
+
+    def forward(self, x_dict, edge_index_dict):
+        H, D = self.heads, self.head_dim
+        k_d, q_d, v_d = {}, {}, {}
+        for nt in self.node_types:
+            h = x_dict[nt]
+            if h.size(0) > 0:
+                kqv = self.kqv_lin[nt](self.norms[nt](h)).view(-1, 3, H, D)
+                k_d[nt], q_d[nt], v_d[nt] = kqv[:, 0], kqv[:, 1], kqv[:, 2]
+            else:
+                empty = h.new_empty((0, H, D))
+                k_d[nt] = q_d[nt] = v_d[nt] = empty
+
+        # Compute edge-specific attention scores & messages only over present edges
+        dst_buckets = {nt: ([], [], []) for nt in self.node_types}
+        for et in self.edge_types:
+            ei = edge_index_dict.get(et)
+            if ei is None or ei.numel() == 0:
+                continue
+            src_t, _, dst_t = et
+            if k_d[src_t].size(0) == 0 or q_d[dst_t].size(0) == 0:
+                continue
+            key = "__".join(et)
+            src_idx, dst_idx = ei[0], ei[1]
+            k_e = k_d[src_t][src_idx]  # (E, H, D)
+            q_e = q_d[dst_t][dst_idx]  # (E, H, D)
+            v_e = v_d[src_t][src_idx]  # (E, H, D)
+
+            kw = torch.einsum("ehd,hdk->ehk", k_e, self.rel_att[key])
+            score = (kw * q_e).sum(dim=-1) * self.rel_pri[key] * self.scale  # (E, H)
+            msg = torch.einsum("ehd,hdk->ehk", v_e, self.rel_msg[key])  # (E, H, D)
+
+            dst_buckets[dst_t][0].append(dst_idx)
+            dst_buckets[dst_t][1].append(score)
+            dst_buckets[dst_t][2].append(msg)
+
+        res = {}
+        for nt in self.node_types:
+            h_prev = x_dict[nt]
+            n = h_prev.size(0)
+            idx_list, sc_list, msg_list = dst_buckets[nt]
+            if n == 0 or not idx_list:
+                res[nt] = h_prev
+                continue
+
+            dst_all = torch.cat(idx_list, dim=0)  # (E_tot,)
+            sc_all = torch.cat(sc_list, dim=0).float()  # (E_tot, H)
+            msg_all = torch.cat(msg_list, dim=0)  # (E_tot, H, D)
+
+            dst_h = dst_all.unsqueeze(-1).expand(-1, H)
+            max_s = torch.full((n, H), -1e9, device=h_prev.device, dtype=torch.float32)
+            max_s = max_s.scatter_reduce(0, dst_h, sc_all, reduce="amax", include_self=False)
+            exp_s = (sc_all - max_s[dst_all]).exp()
+            sum_s = torch.zeros((n, H), device=h_prev.device, dtype=torch.float32)
+            sum_s = sum_s.scatter_add(0, dst_h, exp_s)
+            attn = (exp_s / sum_s[dst_all].clamp(min=1e-12)).to(msg_all.dtype)
+
+            weighted = msg_all * attn.unsqueeze(-1)
+            agg = torch.zeros((n, H, D), device=h_prev.device, dtype=msg_all.dtype)
+            agg = agg.scatter_add(0, dst_all.view(-1, 1, 1).expand(-1, H, D), weighted)
+            delta = F.gelu(self.out_lin[nt](agg.reshape(n, H * D)))
+            res[nt] = h_prev + delta
+        return res
+
+
+class LatentSelfAttnBlock(nn.Module):
+    """Pre-Norm Transformer block operating over the compact K x d Perceiver latents."""
+
+    def __init__(self, hidden_dim: int, num_heads: int = 4, ffn_mult: int = 2):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=hidden_dim, num_heads=num_heads, batch_first=True
+        )
+        self.norm2 = nn.LayerNorm(hidden_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim * ffn_mult),
+            nn.GELU(),
+            nn.Linear(hidden_dim * ffn_mult, hidden_dim),
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        z_norm = self.norm1(z)
+        attn_out, _ = self.attn(z_norm, z_norm, z_norm, need_weights=False)
+        z = z + attn_out
+        z = z + self.ffn(self.norm2(z))
+        return z
+
+
+class PerceiverRPWBlock(nn.Module):
+    """
+    Full-Board Perceiver Read-Process-Write block (ARCHITECTURE.md §2.1):
+      - Read: K learnable latent queries attend across ALL board nodes (hex U unit U weapon)
+              in linear O(K * N_all) time.
+      - Process: `num_process_layers` dense K x K latent self-attention blocks.
+      - Write (optional, interstitial blocks): gated residual cross-attention broadcasting
+              global tactical context back into the exact original hex/unit/weapon nodes
+              without modifying graph topology or edges.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_latent_queries: int = 32,
+        num_heads: int = 4,
+        num_process_layers: int = 2,
+        write_back: bool = True,
+    ):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_latent_queries = num_latent_queries
+        self.write_back = write_back
+
+        self.latent_queries = nn.Parameter(torch.empty(num_latent_queries, hidden_dim))
+        nn.init.normal_(self.latent_queries, std=0.02)
+
+        # Read cross-attention (Q=latents, KV=H_all)
+        self.read_q_norm = nn.LayerNorm(hidden_dim)
+        self.read_kv_norm = nn.LayerNorm(hidden_dim)
+        self.read_attn = nn.MultiheadAttention(
+            embed_dim=hidden_dim, num_heads=num_heads, batch_first=True
+        )
+        self.read_ffn_norm = nn.LayerNorm(hidden_dim)
+        self.read_ffn = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim * 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+        )
+
+        # Process self-attention stack over K latents
+        self.process_blocks = nn.ModuleList(
+            [LatentSelfAttnBlock(hidden_dim, num_heads=num_heads) for _ in range(num_process_layers)]
+        )
+
+        if write_back:
+            self.write_q_norm = nn.LayerNorm(hidden_dim)
+            self.write_kv_norm = nn.LayerNorm(hidden_dim)
+            self.write_attn = nn.MultiheadAttention(
+                embed_dim=hidden_dim, num_heads=num_heads, batch_first=True
+            )
+            # Per-node-type learnable residual gates initialized small for smooth early gradient flow
+            self.write_gate = nn.ParameterDict(
+                {
+                    "hex": nn.Parameter(torch.tensor(0.1)),
+                    "unit": nn.Parameter(torch.tensor(0.1)),
+                    "weapon": nn.Parameter(torch.tensor(0.1)),
+                }
+            )
+
+    def forward(
+        self,
+        x_dict,
+        node_type_emb: nn.ParameterDict,
+        batch_vecs,
+        batch_size: int,
+    ):
+        device = x_dict["hex"].device
+
+        # Vectorized pack of ALL board nodes (hex U unit U weapon) via to_dense_batch
+        dense_parts = []
+        valid_masks = []
+        type_slices = {}
+        offset = 0
+
+        for nt in ("hex", "unit", "weapon"):
+            h = x_dict[nt]
+            if h.size(0) > 0:
+                h_typed = h + node_type_emb[nt]
+                dense_h, mask_h = to_dense_batch(
+                    h_typed, batch=batch_vecs[nt], batch_size=batch_size
+                )
+            else:
+                dense_h = torch.zeros((batch_size, 0, self.hidden_dim), device=device, dtype=h.dtype)
+                mask_h = torch.zeros((batch_size, 0), device=device, dtype=torch.bool)
+            n_max = dense_h.size(1)
+            type_slices[nt] = (offset, offset + n_max, mask_h)
+            offset += n_max
+            dense_parts.append(dense_h)
+            valid_masks.append(mask_h)
+
+        H_all = torch.cat(dense_parts, dim=1)  # (B, N_all, d)
+        valid_all = torch.cat(valid_masks, dim=1)  # (B, N_all)
+
+        if H_all.size(1) == 0:
+            H_all = torch.zeros((batch_size, 1, self.hidden_dim), device=device)
+            kpm = torch.zeros((batch_size, 1), device=device, dtype=torch.bool)
+        else:
+            kpm = ~valid_all
+            # Guard against any completely empty graph in batch so softmax never produces NaN
+            all_masked = kpm.all(dim=1)
+            if all_masked.any():
+                kpm = kpm.clone()
+                kpm[all_masked, 0] = False
+
+        # 1. Read: latents query ALL board nodes
+        q_base = self.latent_queries.unsqueeze(0).expand(batch_size, -1, -1)
+        kv_norm = self.read_kv_norm(H_all)
+        z_delta, _ = self.read_attn(
+            query=self.read_q_norm(q_base),
+            key=kv_norm,
+            value=kv_norm,
+            key_padding_mask=kpm,
+            need_weights=False,
+        )
+        z = q_base + z_delta
+        z = z + self.read_ffn(self.read_ffn_norm(z))
+
+        # 2. Process: global K x K latent self-attention
+        for blk in self.process_blocks:
+            z = blk(z)
+
+        if not self.write_back or offset == 0:
+            return z, x_dict
+
+        # 3. Write: broadcast global latents back to every hex, unit, and weapon node
+        z_kv = self.write_kv_norm(z)
+        write_all, _ = self.write_attn(
+            query=self.write_q_norm(H_all),
+            key=z_kv,
+            value=z_kv,
+            need_weights=False,
+        )
+
+        new_x_dict = {}
+        for nt in ("hex", "unit", "weapon"):
+            start, end, mask_nt = type_slices[nt]
+            if x_dict[nt].size(0) > 0 and end > start:
+                delta_flat = write_all[:, start:end, :][mask_nt]
+                gate = torch.tanh(self.write_gate[nt])
+                new_x_dict[nt] = x_dict[nt] + gate * delta_flat
+            else:
+                new_x_dict[nt] = x_dict[nt]
+
+        return z, new_x_dict
+
 
 class MegaMekHGTEncoder(nn.Module):
     """
-    Heterogeneous Graph Transformer (HGT) Encoder defined in ARCHITECTURE.md (Section 3a & 3b).
-    Takes a PyG HeteroData object (topology + deltas) and yields a global latent state z.
+    v2 Multi-Stage Pre-Norm Residual HGT + Interstitial Full-Board Perceiver Read-Process-Write
+    Encoder defined in ARCHITECTURE.md §2.1.
+
+    Parameters
+    ----------
+    hidden_dim : int
+        Shared node and latent dimensionality `d` (default 128).
+    metadata : tuple
+        PyG HeteroData `(node_types, edge_types)` (default 28 bidirectional v2 edges).
+    feature_dims : dict | None
+        Input feature dims per node type. Defaults to frozen v2 schema (`hex:16, unit:56, weapon:12`).
+    context_dim : int | None
+        Global context feature dim. Defaults to frozen v2 schema (`14`).
+    num_latent_queries : int
+        Number of Perceiver latent queries `K` (default 32).
+    hgt_stages : tuple[int, ...]
+        Number of Pre-Norm Residual HGTConv layers per stage, interleaved with full-board
+        Perceiver Read-Process-Write blocks (default `(4, 2)`; ablatable with `(2, 2)`, `(2, 2, 2)`).
+    num_heads : int
+        Attention heads for HGT and Perceiver blocks (default 4).
+    num_process_layers : int
+        Latent self-attention depth inside each Perceiver block (default 2).
+    schema_version : str
+        `"v2"` (default) or `"v1"` convenience preset when `feature_dims`/`context_dim` omitted.
     """
-    def __init__(self, hidden_dim=128, metadata=DEFAULT_METADATA, feature_dims=None, num_latent_queries=32, num_layers=3):
+
+    def __init__(
+        self,
+        hidden_dim: int = 128,
+        metadata=DEFAULT_METADATA,
+        feature_dims=None,
+        context_dim: int | None = None,
+        num_latent_queries: int = 32,
+        hgt_stages: tuple[int, ...] | None = None,
+        num_layers: int | None = None,
+        num_heads: int = 4,
+        num_process_layers: int = 2,
+        schema_version: str = "v2",
+    ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.metadata = metadata
         self.num_latent_queries = num_latent_queries
-        self.num_layers = num_layers
-        
-        if feature_dims is None:
-            feature_dims = {'hex': 14, 'unit': 45, 'weapon': 10}
+        self.schema_version = schema_version
 
-        # 1. Node Linear Embeddings
-        # Assumes input features for hexes and units are projected into a shared latent space.
-        # Action space logic evaluates valid candidates directly against the cached graph states, 
-        # so 'action' nodes and their projection are decoupled from this network.
-        # Using LazyLinear (-1) or predefined sizes. HGTConv natively expects projection first.
-        self.node_proj = nn.ModuleDict({
-            'hex': nn.Linear(feature_dims.get('hex', 14), hidden_dim),
-            'unit': nn.Linear(feature_dims.get('unit', 45), hidden_dim), 
-            'weapon': nn.Linear(feature_dims.get('weapon', 10), hidden_dim)
-        })
-        
-        # 2. HGT Layers (Edge-Type Specific Message Formulation)
-        in_channels_dict = {node: hidden_dim for node in metadata[0]}
-        self.hgt_layers = nn.ModuleList([
-            HGTConv(in_channels=in_channels_dict, out_channels=hidden_dim, 
-                    metadata=metadata, heads=4)
-            for _ in range(num_layers)
-        ])
-                            
-        # 3. Perceiver-style Latent Query Pooling
-        # K learnable latent queries of size hidden_dim
-        self.latent_queries = nn.Parameter(torch.empty(self.num_latent_queries, hidden_dim))
-        nn.init.normal_(self.latent_queries, std=0.02)
-        
-        # Standard MultiheadAttention for Perceiver Cross-Attention
-        self.perceiver_attn = nn.MultiheadAttention(embed_dim=hidden_dim, num_heads=4, batch_first=True)
-        
-        # 4. Context MLP (Phase Metadata -> z_context)
-        self.context_mlp = nn.Sequential(
-            nn.LayerNorm(12),
-            nn.Linear(12, 64), # 12 global/metadata features
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(64, hidden_dim)
+        if feature_dims is None:
+            feature_dims = dict(V1_FEATURE_DIMS if schema_version == "v1" else V2_FEATURE_DIMS)
+        if context_dim is None:
+            context_dim = V1_CONTEXT_DIM if schema_version == "v1" else V2_CONTEXT_DIM
+        self.feature_dims = dict(feature_dims)
+        self.context_dim = int(context_dim)
+
+        if hgt_stages is None:
+            if num_layers is not None:
+                # Backward-compatible split if caller passes scalar num_layers
+                pre = max(1, num_layers - 1) if num_layers >= 2 else 1
+                post = num_layers - pre
+                hgt_stages = (pre, post) if post > 0 else (pre,)
+            else:
+                hgt_stages = (4, 2)
+        self.hgt_stages = tuple(int(s) for s in hgt_stages)
+        self.num_layers = sum(self.hgt_stages)
+
+        # 1. Normalized Node Projections: LayerNorm -> Linear per node type
+        self.node_proj = nn.ModuleDict(
+            {
+                nt: nn.Sequential(
+                    nn.LayerNorm(self.feature_dims[nt]),
+                    nn.Linear(self.feature_dims[nt], hidden_dim),
+                )
+                for nt in ("hex", "unit", "weapon")
+            }
         )
+
+        # Learned node-type embeddings added before forming H_all for Perceiver attention
+        self.node_type_emb = nn.ParameterDict(
+            {
+                nt: nn.Parameter(torch.empty(1, hidden_dim))
+                for nt in ("hex", "unit", "weapon")
+            }
+        )
+        for p in self.node_type_emb.values():
+            nn.init.normal_(p, std=0.02)
+
+        # 2. Multi-stage Pre-Norm Residual HGTConv layers + interstitial Perceiver RPW blocks
+        self.hgt_stage_modules = nn.ModuleList(
+            [
+                nn.ModuleList(
+                    [ResidualHGTLayer(hidden_dim, metadata=metadata, heads=num_heads) for _ in range(n_l)]
+                )
+                for n_l in self.hgt_stages
+            ]
+        )
+        self.interstitial_perceivers = nn.ModuleList(
+            [
+                PerceiverRPWBlock(
+                    hidden_dim=hidden_dim,
+                    num_latent_queries=num_latent_queries,
+                    num_heads=num_heads,
+                    num_process_layers=num_process_layers,
+                    write_back=True,
+                )
+                for _ in range(max(0, len(self.hgt_stages) - 1))
+            ]
+        )
+
+        # 3. Final Perceiver Read (+ latent refinement) over enriched H_all
+        self.final_perceiver = PerceiverRPWBlock(
+            hidden_dim=hidden_dim,
+            num_latent_queries=num_latent_queries,
+            num_heads=num_heads,
+            num_process_layers=1,
+            write_back=False,
+        )
+
+        # 4. Global Context MLP (p_t -> z_ctx)
+        self.context_mlp = nn.Sequential(
+            nn.LayerNorm(self.context_dim),
+            nn.Linear(self.context_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+        # Fixed Actor Decoder Memory has K + 1 tokens (33 tokens for K=32)
+        self.memory_tokens = num_latent_queries + 1
+        self.latent_dim = self.memory_tokens * hidden_dim
+
+    def _get_batch_vectors(self, hetero_data, x_dict, device):
+        batch_vecs = {}
+        for nt in ("hex", "unit", "weapon"):
+            n = x_dict[nt].size(0)
+            if (
+                nt in hetero_data.node_types
+                and hasattr(hetero_data[nt], "batch")
+                and hetero_data[nt].batch is not None
+                and hetero_data[nt].batch.size(0) == n
+            ):
+                batch_vecs[nt] = hetero_data[nt].batch
+            else:
+                batch_vecs[nt] = torch.zeros(n, dtype=torch.long, device=device)
+        return batch_vecs
 
     def forward(self, hetero_data):
         """
-        Forward pass producing the cached latent graph and context state.
-        Returns:
-            z: The combined latent state (z_graph (+) z_context)
-            x_dict: The per-node updated embeddings (useful for Autoregressive pointer selection)
+        Forward pass producing:
+          - `z_global`: (B, (K + 1) * d) macro summary for the E=8 Critic Ensemble
+          - `memory`:   (B, K + 1, d) fixed-size Actor TransformerDecoder memory M_t
+          - `x_dict`:   dict[str, Tensor] Perceiver-enriched node embeddings (`hex`, `unit`, `weapon`)
         """
-            
-        # 1. Node Projections
+        device = hetero_data["hex"].x.device
+
+        # 1. Normalized Node Projections
         x_dict = {}
-        for node_type in self.metadata[0]:
-            if node_type in hetero_data.node_types and hetero_data[node_type].x is not None and hetero_data[node_type].x.size(0) > 0:
-                x_dict[node_type] = self.node_proj[node_type](hetero_data[node_type].x)
+        for nt in self.metadata[0]:
+            if (
+                nt in hetero_data.node_types
+                and hetero_data[nt].x is not None
+                and hetero_data[nt].x.size(0) > 0
+            ):
+                x_dict[nt] = self.node_proj[nt](hetero_data[nt].x)
             else:
-                x_dict[node_type] = torch.empty((0, self.hidden_dim), device=hetero_data['hex'].x.device)
-                
-        # Filter edge_index_dict to strictly match metadata to prevent PyG internal offset corruption
+                x_dict[nt] = torch.empty((0, self.hidden_dim), device=device)
+
         edge_index_dict = {
-            edge_type: hetero_data.edge_index_dict[edge_type] 
-            for edge_type in self.metadata[1] 
-            if edge_type in hetero_data.edge_index_dict
+            et: hetero_data.edge_index_dict[et]
+            for et in self.metadata[1]
+            if et in hetero_data.edge_index_dict and hetero_data.edge_index_dict[et].numel() > 0
         }
-        
-        # 2. HGT Spatial Pass
-        for conv in self.hgt_layers:
-            x_dict_out = conv(x_dict, edge_index_dict)
-            # If HGTConv drops isolated nodes from its output dict, fallback to previous layer tensor to preserve graph shape
-            x_dict = {
-                k: F.gelu(x_dict_out[k]) if (k in x_dict_out and x_dict_out[k] is not None) else x_dict[k]
-                for k in self.metadata[0]
-            }
-        
-        # 3. Perceiver-style Latent Query Pooling
-        # Group units and weapons per batch item.
+
         ctx = hetero_data.global_context
         if ctx.dim() == 1:
-            ctx = ctx.view(-1, 12)
+            ctx = ctx.view(-1, self.context_dim)
         batch_size = ctx.size(0)
-        z_context = self.context_mlp(ctx)
-        device = hetero_data['hex'].x.device
-        
-        batch_entities_list = []
-        for b in range(batch_size):
-            # Gather units for batch b
-            if hasattr(hetero_data['unit'], 'batch') and hetero_data['unit'].batch is not None:
-                unit_mask = (hetero_data['unit'].batch == b)
-            else:
-                unit_mask = torch.ones(x_dict['unit'].size(0), dtype=torch.bool, device=device)
-            units_b = x_dict['unit'][unit_mask]
-            
-            # Gather weapons for batch b
-            if hasattr(hetero_data['weapon'], 'batch') and hetero_data['weapon'].batch is not None:
-                weapon_mask = (hetero_data['weapon'].batch == b)
-            else:
-                weapon_mask = torch.ones(x_dict['weapon'].size(0), dtype=torch.bool, device=device)
-            weapons_b = x_dict['weapon'][weapon_mask]
-            
-            entities_b = torch.cat([units_b, weapons_b], dim=0)
-            batch_entities_list.append(entities_b)
-            
-        max_NE = max(entities.size(0) for entities in batch_entities_list)
-        if max_NE == 0:
-            max_NE = 1
-            
-        H_entities_padded = torch.zeros((batch_size, max_NE, self.hidden_dim), device=device)
-        key_padding_mask = torch.ones((batch_size, max_NE), dtype=torch.bool, device=device)
-        
-        for b in range(batch_size):
-            entities_b = batch_entities_list[b]
-            NE = entities_b.size(0)
-            if NE > 0:
-                H_entities_padded[b, :NE] = entities_b
-                key_padding_mask[b, :NE] = False
-            else:
-                key_padding_mask[b, 0] = False  # Avoid completely empty mask warning/error
-                
-        # Z_latent = MultiHeadAttention(Q=L, K=H_entities, V=H_entities)
-        # Expand latent queries for the batch
-        Q_latent = self.latent_queries.unsqueeze(0).expand(batch_size, -1, -1)  # (batch_size, K, d)
-        
-        # Cross attention
-        z_latent, _ = self.perceiver_attn(
-            query=Q_latent,
-            key=H_entities_padded,
-            value=H_entities_padded,
-            key_padding_mask=key_padding_mask
-        )  # (batch_size, K, d)
-        
-        # Flatten
-        z_graph = z_latent.reshape(batch_size, -1)  # (batch_size, K * d)
-        
-        # 5. Latent Fusion
-        z = torch.cat([z_graph, z_context], dim=-1)
-        
-        return z, x_dict
+        batch_vecs = self._get_batch_vectors(hetero_data, x_dict, device)
+
+        # 2. Multi-stage Residual HGT interleaved with Full-Board Perceiver Read-Process-Write
+        for stage_idx, stage_layers in enumerate(self.hgt_stage_modules):
+            for layer in stage_layers:
+                x_dict = layer(x_dict, edge_index_dict)
+            if stage_idx < len(self.interstitial_perceivers):
+                _, x_dict = self.interstitial_perceivers[stage_idx](
+                    x_dict, self.node_type_emb, batch_vecs, batch_size
+                )
+
+        # 3. Final Full-Board Perceiver Read -> Z_latent: (B, K, d)
+        z_latent, _ = self.final_perceiver(x_dict, self.node_type_emb, batch_vecs, batch_size)
+
+        # 4. Context Projection & Fusion
+        z_ctx = self.context_mlp(ctx)  # (B, d)
+        memory = torch.cat([z_latent, z_ctx.unsqueeze(1)], dim=1)  # (B, K+1, d)
+        z_global = torch.cat([z_latent.reshape(batch_size, -1), z_ctx], dim=-1)  # (B, (K+1)*d)
+
+        return z_global, memory, x_dict

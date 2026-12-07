@@ -1,0 +1,1934 @@
+//! Fast Princess-inspired IntroTech tactical heuristic bot running natively in Rust.
+//!
+//! Directly selects canonical valid sequences through `ActionTree` (100% legal & bijection-safe).
+//! Supports two explicit profiles so training & evaluation stay apples-to-apples comparable:
+//! - [`BotProfile::Princess`] *(default)* — incorporates core multi-unit tactics from MegaMek's
+//!   `BasicPathRanker.java` and `FireControl.java`:
+//!   1. **2v2+ Initiative-Sink Unit Ordering:** when unmoved enemies remain, activate slower,
+//!      longer-range, or wounded units first while reserving agile flankers/brawlers to react last.
+//!   2. **Moved vs. Unmoved Enemy Evaluation (`evaluateAsMoved` / `evaluateUnmovedEnemy`):**
+//!      exact LOS + GATOR + adjacent kick exchange against committed enemies; discounted static
+//!      threat + reachability closing threat + flank-and-kick warning against unmoved enemies.
+//!   3. **Herding, Anti-Crowding, Multi-Turn `hyperAggression` & `selfPreservation`:**
+//!      shared lance focus target, supportive teammate cohesion without adjacent hex crowding,
+//!      multi-turn range-closing pressure (breaking long-range turret stalls), and wounded cover bias.
+//!   4. **Coordinated `FireControl` Focus Fire:** reads `state.pending_weapon_attacks` from allied
+//!      units to pile fire onto the same target, rewards crossing the 20-damage PSR threshold,
+//!      favors cluster crit-seeking against exposed internals, conserves low ammo on 10+/11+ shots,
+//!      and canonically tie-breaks `TorsoTwist = 0` for clean BC demonstrations.
+//! - [`BotProfile::Legacy`] — original Phase-3 per-unit 2-pass heuristic retained as a fixed
+//!   regression baseline.
+
+use crate::action_tree::{ActionPayload, ActionTree, SubActionType};
+use crate::board::{coords_distance, is_in_arc, FiringArc};
+use crate::combat::calc_weapon_to_hit;
+use crate::heat::movement_heat;
+use crate::los::calculate_los;
+use crate::physical::calc_physical_to_hit;
+use crate::rng::RngSource;
+use crate::state::GameState;
+use crate::types::{
+    cluster_hits, prob_2d6_gte, Coords, Facing, MoveMode, Phase, PhysicalKind, WeaponKind,
+};
+use crate::unit::Unit;
+
+/// Selectable heuristic profile for `bot.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotProfile {
+    /// Upgraded multi-unit MegaMek Princess-inspired tactical heuristic (default).
+    #[default]
+    Princess,
+    /// Original Phase-3 per-unit 2-pass heuristic (kept fixed for historical benchmarking).
+    Legacy,
+}
+
+impl BotProfile {
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "princess" | "v2" | "default" => Ok(Self::Princess),
+            "legacy" | "v1" | "phase3" => Ok(Self::Legacy),
+            other => Err(format!(
+                "Unknown bot profile '{other}'; expected 'princess' or 'legacy'"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Princess => "princess",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+/// Expected damage on a successful hit (accounting for LRM/SRM expected cluster hits).
+#[inline]
+fn expected_weapon_damage(kind: WeaponKind) -> f32 {
+    let spec = kind.spec();
+    if spec.is_lrm() {
+        cluster_hits(spec.rack_size, 7) as f32
+    } else if spec.is_srm() {
+        (cluster_hits(spec.rack_size, 7) as f32) * 2.0
+    } else {
+        spec.damage as f32
+    }
+}
+
+/// Softmax-sample or argmax over `(score, T)` candidates.
+fn pick_candidate<T>(
+    mut candidates: Vec<(f32, T)>,
+    temperature: f32,
+    rng: &mut impl RngSource,
+) -> Option<T> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if temperature <= 1e-4 || candidates.len() == 1 {
+        let mut best_i = 0usize;
+        let mut best_s = f32::NEG_INFINITY;
+        for (i, (s, _)) in candidates.iter().enumerate() {
+            if *s > best_s {
+                best_s = *s;
+                best_i = i;
+            }
+        }
+        return Some(candidates.swap_remove(best_i).1);
+    }
+
+    // Softmax over top-8 candidates for crisp yet diverse BC demonstrations
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    candidates.truncate(8);
+    let max_s = candidates[0].0;
+    let inv_t = 1.0 / temperature;
+    let mut weights = Vec::with_capacity(candidates.len());
+    let mut total = 0.0f32;
+    for (s, _) in &candidates {
+        let w = ((*s - max_s) * inv_t).clamp(-20.0, 0.0).exp();
+        weights.push(w);
+        total += w;
+    }
+    if total <= 0.0 || !total.is_finite() {
+        return Some(candidates.swap_remove(0).1);
+    }
+    let u = (rng.random_int(1_000_000) as f32 / 1_000_000.0) * total;
+    let mut acc = 0.0f32;
+    let mut chosen = candidates.len() - 1;
+    for (i, &w) in weights.iter().enumerate() {
+        acc += w;
+        if u <= acc {
+            chosen = i;
+            break;
+        }
+    }
+    Some(candidates.swap_remove(chosen).1)
+}
+
+/// Returns true if any front location on `target` has exposed internal structure.
+#[inline]
+fn has_exposed_internals(target: &Unit) -> bool {
+    for loc in 0..8 {
+        if target.internal[loc] > 0 && target.armor_front[loc] <= 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Focus-fire priority multiplier for an enemy target (higher when damaged / vulnerable).
+#[inline]
+fn target_priority(target: &Unit) -> f32 {
+    let arm_ratio = target.total_armor() as f32 / target.max_total_armor().max(1) as f32;
+    let int_ratio = target.total_internal() as f32 / target.max_total_internal().max(1) as f32;
+    let mut prio = 1.0 + 0.55 * (1.0 - arm_ratio) + 0.85 * (1.0 - int_ratio);
+    if target.prone {
+        prio += 0.25;
+    }
+    if target.shutdown || target.pilot_unconscious {
+        prio += 0.45;
+    }
+    prio
+}
+
+/// Princess-enhanced target priority weighting exposed internals, low CT, and firepower threat.
+#[inline]
+fn princess_target_priority(target: &Unit) -> f32 {
+    let mut prio = target_priority(target);
+    if has_exposed_internals(target) {
+        prio += 0.22;
+    }
+    // Near-kill CT finish-off bonus (eliminating a unit halves enemy 2v2 DPS!)
+    let ct_ratio = target.internal[1].max(0) as f32 / target.max_internal[1].max(1) as f32;
+    if target.armor_front[1] <= 0 && ct_ratio < 0.75 {
+        prio += 0.55 * (1.0 - ct_ratio) + 0.20;
+    }
+    // Slight preference for removing dangerous high-firepower units (e.g. HBK-4G)
+    let dps: f32 = target
+        .weapons
+        .iter()
+        .enumerate()
+        .filter(|(wi, _)| target.weapon_ready(*wi))
+        .map(|(_, wm)| expected_weapon_damage(wm.kind))
+        .sum();
+    prio += (dps / 40.0).min(0.35);
+    prio
+}
+
+/// Deterministic lance-wide shared focus target ID for 2v2+ coordination.
+fn select_team_focus_target(allies: &[&Unit], enemies: &[&Unit]) -> Option<u32> {
+    if enemies.is_empty() {
+        return None;
+    }
+    let (cx, cy) = if allies.is_empty() {
+        (0.0, 0.0)
+    } else {
+        let sx: f32 = allies.iter().map(|a| a.pos.x as f32).sum();
+        let sy: f32 = allies.iter().map(|a| a.pos.y as f32).sum();
+        (sx / allies.len() as f32, sy / allies.len() as f32)
+    };
+    let centroid = Coords::new(cx.round() as i16, cy.round() as i16);
+
+    enemies
+        .iter()
+        .max_by(|a, b| {
+            let da = coords_distance(centroid, a.pos) as f32;
+            let db = coords_distance(centroid, b.pos) as f32;
+            // Combine vulnerability/DPS priority with team proximity so both allies can shoot it
+            let sa = princess_target_priority(a) - 0.045 * da;
+            let sb = princess_target_priority(b) - 0.045 * db;
+            sa.total_cmp(&sb).then_with(|| b.id.cmp(&a.id))
+        })
+        .map(|e| e.id)
+}
+
+/// Preferred combat distance (in hexes) weighted by operable weapon damage & range brackets.
+fn optimal_engagement_range(u: &Unit) -> f32 {
+    let mut num = 0.0f32;
+    let mut den = 0.0f32;
+    for (wi, wm) in u.weapons.iter().enumerate() {
+        if !u.weapon_ready(wi) {
+            continue;
+        }
+        let spec = wm.kind.spec();
+        let dmg = expected_weapon_damage(wm.kind);
+        // Aim for upper end of short range (or safely outside min range for LRM/PPC)
+        let pref = if spec.min_range > 0 {
+            (spec.short_range as f32).max(spec.min_range as f32 + 2.0)
+        } else {
+            (spec.short_range as f32).max(2.0)
+        };
+        num += dmg * pref;
+        den += dmg;
+    }
+    if den <= 0.0 {
+        // Unarmed / out of ammo: close to physical kick/punch range
+        1.0
+    } else {
+        (num / den).clamp(1.0, 14.0)
+    }
+}
+
+/// Estimated unmoved enemy raw weapon damage at hypothetical `range` (for `evaluateUnmovedEnemy`).
+#[inline]
+fn estimate_enemy_damage_at_range(enemy: &Unit, range: u16, target_tmm: f32, cover_mod: i32) -> f32 {
+    let mut sum = 0.0f32;
+    let base_tn = enemy.gunnery as i32 + 2 + target_tmm.round() as i32 + cover_mod;
+    for (wi, wm) in enemy.weapons.iter().enumerate() {
+        if !enemy.weapon_ready(wi) {
+            continue;
+        }
+        let spec = wm.kind.spec();
+        if range > spec.long_range as u16 {
+            continue;
+        }
+        let r_mod = if range <= spec.short_range as u16 {
+            if spec.min_range > 0 && range <= spec.min_range as u16 {
+                (spec.min_range as u16 - range + 1) as i32
+            } else {
+                0
+            }
+        } else if range <= spec.med_range as u16 {
+            2
+        } else {
+            4
+        };
+        let tn = base_tn + r_mod;
+        if tn <= 12 {
+            sum += prob_2d6_gte(tn) * expected_weapon_damage(wm.kind);
+        }
+    }
+    sum
+}
+
+/// Choose a complete valid path through `tree` for `state.active_player` using the default
+/// upgraded [`BotProfile::Princess`] heuristic.
+pub fn choose_bot_action_path(
+    state: &GameState,
+    tree: &ActionTree,
+    rng: &mut impl RngSource,
+    temperature: f32,
+) -> Vec<usize> {
+    choose_bot_action_path_with_profile(state, tree, rng, temperature, BotProfile::Princess)
+}
+
+/// Choose a complete valid path through `tree` for `state.active_player` under `profile`.
+pub fn choose_bot_action_path_with_profile(
+    state: &GameState,
+    tree: &ActionTree,
+    rng: &mut impl RngSource,
+    temperature: f32,
+    profile: BotProfile,
+) -> Vec<usize> {
+    if tree.num_nodes == 0 {
+        return Vec::new();
+    }
+    let path = match (profile, state.phase) {
+        (BotProfile::Princess, Phase::Movement) => {
+            choose_movement_path_princess(state, tree, rng, temperature)
+        }
+        (BotProfile::Princess, Phase::Firing) => {
+            choose_firing_path_princess(state, tree, rng, temperature)
+        }
+        (BotProfile::Princess, Phase::Physical) => {
+            choose_physical_path(state, tree, rng, temperature, true)
+        }
+        (BotProfile::Legacy, Phase::Movement) => {
+            choose_movement_path_legacy(state, tree, rng, temperature)
+        }
+        (BotProfile::Legacy, Phase::Firing) => {
+            choose_firing_path_legacy(state, tree, rng, temperature)
+        }
+        (BotProfile::Legacy, Phase::Physical) => {
+            choose_physical_path(state, tree, rng, temperature, false)
+        }
+        _ => Vec::new(),
+    };
+    if !path.is_empty() && tree.decode_path(&path).is_ok() {
+        return path;
+    }
+    fallback_valid_path(tree)
+}
+
+fn fallback_valid_path(tree: &ActionTree) -> Vec<usize> {
+    let mut cur_group = -1i32;
+    let mut shots = 0u32;
+    let mut path = Vec::new();
+    for _ in 0..64 {
+        let kids = tree.valid_children(cur_group, shots);
+        if kids.is_empty() {
+            break;
+        }
+        let pick = kids[0];
+        path.push(pick);
+        if tree.hits_primary_target[pick] {
+            shots += 1;
+        }
+        let np = tree.next_parent[pick];
+        if np == -2 {
+            break;
+        }
+        cur_group = np;
+    }
+    path
+}
+
+/// Princess-inspired Movement Phase evaluator (`BasicPathRanker.java`):
+/// - 2v2+ initiative-sink unit ordering when unmoved enemies remain.
+/// - Per-unit top-24 Pass-1 pruning so no ally starves another in Pass 2.
+/// - `evaluateAsMoved` (exact LOS + GATOR + adjacent kick exchange) vs. `evaluateUnmovedEnemy`
+///   (discounted static exchange + reachable closing threat + flank-and-kick warning).
+/// - Shared lance focus target, herding cohesion + anti-crowding, multi-turn `hyperAggression`
+///   range closing, and armor-aware `selfPreservation`.
+fn choose_movement_path_princess(
+    state: &GameState,
+    tree: &ActionTree,
+    rng: &mut impl RngSource,
+    temperature: f32,
+) -> Vec<usize> {
+    let me = state.active_player;
+    let my_team = state
+        .units
+        .iter()
+        .find(|u| u.player == me)
+        .map(|u| u.team)
+        .unwrap_or(if me == 0 { 1 } else { 2 });
+
+    let enemies: Vec<&Unit> = state
+        .units
+        .iter()
+        .filter(|u| u.team != my_team && u.is_alive())
+        .collect();
+    let allies_all: Vec<&Unit> = state
+        .units
+        .iter()
+        .filter(|u| u.team == my_team && u.is_alive())
+        .collect();
+
+    let focus_id = select_team_focus_target(&allies_all, &enemies);
+    let unmoved_enemies_exist = enemies
+        .iter()
+        .any(|e| !e.has_moved_phase && !e.is_immobile());
+
+    let unit_nodes = tree.valid_children(-1, 0);
+    if unit_nodes.is_empty() {
+        return Vec::new();
+    }
+
+    // Initiative-sink selection when >=2 friendly units are eligible and enemy still has moves.
+    // Move slower, longer-range, farther, or more damaged units FIRST so agile flankers / short-range
+    // brawlers (HBK-4G, WVR-6R) move LAST after enemy positions & facings are locked.
+    let active_unit_nodes: Vec<usize> = if unit_nodes.len() >= 2 && unmoved_enemies_exist {
+        let mut best_su = unit_nodes[0];
+        let mut best_sink = f32::NEG_INFINITY;
+        for &su_idx in &unit_nodes {
+            let ui = tree.source_unit_idx[su_idx];
+            if ui < 0 || (ui as usize) >= state.units.len() {
+                continue;
+            }
+            let u = &state.units[ui as usize];
+            let jump_mp = u.effective_jump_mp() as f32;
+            let run_mp = u.effective_run_mp() as f32;
+            let opt_r = optimal_engagement_range(u);
+            let arm_ratio = u.total_armor() as f32 / u.max_total_armor().max(1) as f32;
+            let min_d = enemies
+                .iter()
+                .map(|e| coords_distance(u.pos, e.pos) as f32)
+                .fold(f32::INFINITY, f32::min);
+            let min_d_term = if min_d.is_finite() { min_d } else { 0.0 };
+
+            // Higher sink_score => move THIS unit earlier
+            let mut sink = 0.0f32;
+            sink += 0.90 * opt_r; // Snipers/LRM boats move before close-range brawlers
+            sink += 0.45 * min_d_term; // Distant units move before engaged units
+            sink -= 1.35 * jump_mp; // Hold back jump-capable flankers!
+            sink -= 0.40 * run_mp; // Hold back faster units
+            sink += 2.0 * (1.0 - arm_ratio); // Wounded units commit to cover first
+            if u.prone {
+                sink += 3.0;
+            }
+            if sink > best_sink {
+                best_sink = sink;
+                best_su = su_idx;
+            }
+        }
+        vec![best_su]
+    } else {
+        unit_nodes.clone()
+    };
+
+    struct MoveLeaf {
+        path: [usize; 3],
+        unit_idx: usize,
+        dest: Coords,
+        final_facing: Facing,
+        hexes_moved: u8,
+        mode: MoveMode,
+        ends_prone: bool,
+        psr_risk: bool,
+        woods: u8,
+        water: u8,
+        d_focus: f32,
+        coarse_score: f32,
+    }
+
+    let w_i16 = state.board.width as i16;
+    let h_i16 = state.board.height as i16;
+    let mut shortlisted: Vec<MoveLeaf> = Vec::new();
+
+    for &su_idx in &active_unit_nodes {
+        let su_group = tree.next_parent[su_idx];
+        let ui = tree.source_unit_idx[su_idx];
+        if ui < 0 || (ui as usize) >= state.units.len() {
+            continue;
+        }
+        let u = &state.units[ui as usize];
+        let opt_range = optimal_engagement_range(u);
+        let heat_cap = u.heat_capacity_with_water(&state.board);
+        let arm_ratio = u.total_armor() as f32 / u.max_total_armor().max(1) as f32;
+        let wounded = (1.0 - arm_ratio).clamp(0.0, 1.0);
+        let other_allies: Vec<&Unit> = allies_all.iter().copied().filter(|a| a.id != u.id).collect();
+
+        // Precompute whether each enemy has an already-moved easier ally to shoot (Princess `initUnitTurn`)
+        let mut unit_leaves: Vec<MoveLeaf> = Vec::new();
+        let hex_nodes = tree.valid_children(su_group, 0);
+        for &mh_idx in &hex_nodes {
+            if tree.action_type[mh_idx] != SubActionType::MoveHex as u8 {
+                continue;
+            }
+            let mh_group = tree.next_parent[mh_idx];
+            let path_nodes = tree.valid_children(mh_group, 0);
+            for &mp_idx in &path_nodes {
+                let ActionPayload::MovePath {
+                    dest,
+                    final_facing,
+                    hexes_moved,
+                    mode,
+                    ends_prone,
+                    psr_risk,
+                    ..
+                } = tree.payloads[mp_idx]
+                else {
+                    continue;
+                };
+
+                let tmm =
+                    crate::types::target_movement_modifier(hexes_moved, mode == MoveMode::Jump)
+                        as f32;
+                let hex = state.board.get(dest);
+                let elev = hex.map(|h| h.elev as f32).unwrap_or(0.0);
+                let woods = hex.map(|h| h.woods).unwrap_or(0);
+                let water = hex.map(|h| h.water).unwrap_or(0);
+
+                let mut score = 0.0f32;
+                // Modest Pass-1 mobility signal (not double-counting TMM heavily since Pass 2 runs exact GATOR)
+                score += (0.85 + 0.75 * wounded) * tmm;
+                if woods == 1 {
+                    score += 2.6 + 1.4 * wounded;
+                } else if woods >= 2 {
+                    score += 4.3 + 2.0 * wounded;
+                }
+                if water == 1 && u.heat >= 5 {
+                    score += 2.0; // Cool down in depth-1 water when warm
+                } else if water >= 2 {
+                    score -= 4.5; // Avoid submerging torso weapons
+                }
+                if psr_risk {
+                    // Princess `fallShame`: scaled by approximate PSR failure probability
+                    let p_fail = 1.0 - prob_2d6_gte(u.piloting as i32);
+                    score -= 10.0 * p_fail.max(0.25);
+                }
+                if ends_prone {
+                    score -= 11.0;
+                }
+
+                // Jump / run heat discipline
+                let mv_heat = movement_heat(mode, hexes_moved);
+                if u.heat + mv_heat > heat_cap + 3 {
+                    score -= 0.85 * (u.heat + mv_heat - heat_cap) as f32;
+                }
+                // Avoid map edges/corners so we aren't trapped without flanking space
+                let edge_x = dest.x.min(w_i16 - 1 - dest.x) as f32;
+                let edge_y = dest.y.min(h_i16 - 1 - dest.y) as f32;
+                score += 0.35 * edge_x.min(3.0) + 0.35 * edge_y.min(3.0);
+
+                // Princess Herding + Anti-Crowding (2v2+ lance cohesion)
+                if !other_allies.is_empty() {
+                    let mut min_ally_d = f32::INFINITY;
+                    let mut sum_ally_d = 0.0f32;
+                    for a in &other_allies {
+                        let da = coords_distance(dest, a.pos) as f32;
+                        min_ally_d = min_ally_d.min(da);
+                        sum_ally_d += da;
+                    }
+                    let avg_ally_d = sum_ally_d / other_allies.len() as f32;
+                    if avg_ally_d > 6.5 {
+                        // Don't split the lance and get defeated in detail
+                        score -= 0.55 * (avg_ally_d - 6.5);
+                    } else if (2.0..=6.0).contains(&avg_ally_d) {
+                        score += 0.75;
+                    }
+                    if min_ally_d <= 1.0 {
+                        // Anti-crowding: leave maneuvering lanes open
+                        score -= 0.90;
+                    }
+                }
+
+                // Relative geometry vs enemies & shared focus target
+                let mut d_focus = opt_range;
+                if !enemies.is_empty() {
+                    let mut best_range_term = f32::NEG_INFINITY;
+                    let mut rear_exposed = 0i32;
+                    let mut any_fwd = false;
+                    let mut flank_bonus = 0.0f32;
+                    let mut elev_bonus = 0.0f32;
+
+                    for e in &enemies {
+                        let d = coords_distance(dest, e.pos) as f32;
+                        let is_focus = focus_id == Some(e.id);
+                        if is_focus {
+                            d_focus = d;
+                        }
+                        let prio = princess_target_priority(e) * if is_focus { 1.25 } else { 1.0 };
+                        // Slightly stronger penalty for being TOO FAR than slightly inside opt_range
+                        let diff = if d > opt_range {
+                            (d - opt_range) * 1.25
+                        } else {
+                            (opt_range - d) * 0.95
+                        };
+                        let dist_pen = -1.25 * diff * prio;
+                        if dist_pen > best_range_term {
+                            best_range_term = dist_pen;
+                        }
+                        if is_in_arc(dest, final_facing, e.pos, FiringArc::Forward) {
+                            any_fwd = true;
+                        }
+                        if is_in_arc(dest, final_facing, e.pos, FiringArc::Rear) && d <= 12.0 {
+                            rear_exposed += 1;
+                        }
+                        // Rear-arc bonuses matter most when enemy has already moved!
+                        let moved_mult = if e.has_moved_phase || e.is_immobile() {
+                            1.35
+                        } else {
+                            0.55
+                        };
+                        if is_in_arc(e.pos, e.facing, dest, FiringArc::Rear) && d <= 9.0 {
+                            flank_bonus = flank_bonus.max(5.2 * prio * moved_mult);
+                        } else if !is_in_arc(e.pos, e.facing, dest, FiringArc::Forward) && d <= 9.0
+                        {
+                            flank_bonus = flank_bonus.max(1.8 * prio * moved_mult);
+                        }
+                        let e_elev = state.board.get(e.pos).map(|h| h.elev as f32).unwrap_or(0.0);
+                        elev_bonus += (elev - e_elev).clamp(-2.0, 3.0) * 0.65;
+                    }
+                    score += best_range_term;
+                    score += elev_bonus / (enemies.len() as f32);
+                    score += flank_bonus;
+                    if any_fwd {
+                        score += 3.8;
+                    } else {
+                        score -= 3.5;
+                    }
+                    score -= (6.0 + 3.0 * wounded) * (rear_exposed as f32);
+                }
+
+                unit_leaves.push(MoveLeaf {
+                    path: [su_idx, mh_idx, mp_idx],
+                    unit_idx: ui as usize,
+                    dest,
+                    final_facing,
+                    hexes_moved,
+                    mode,
+                    ends_prone,
+                    psr_risk,
+                    woods,
+                    water,
+                    d_focus,
+                    coarse_score: score,
+                });
+            }
+        }
+
+        // Always keep the best standing-still option in Pass 2 so stationary cover perches aren't pruned
+        let best_stay = unit_leaves
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.hexes_moved == 0 && !l.ends_prone)
+            .max_by(|(_, a), (_, b)| a.coarse_score.total_cmp(&b.coarse_score))
+            .map(|(i, _)| i);
+
+        let stay_leaf = best_stay.map(|i| MoveLeaf {
+            path: unit_leaves[i].path,
+            unit_idx: unit_leaves[i].unit_idx,
+            dest: unit_leaves[i].dest,
+            final_facing: unit_leaves[i].final_facing,
+            hexes_moved: unit_leaves[i].hexes_moved,
+            mode: unit_leaves[i].mode,
+            ends_prone: unit_leaves[i].ends_prone,
+            psr_risk: unit_leaves[i].psr_risk,
+            woods: unit_leaves[i].woods,
+            water: unit_leaves[i].water,
+            d_focus: unit_leaves[i].d_focus,
+            coarse_score: unit_leaves[i].coarse_score,
+        });
+
+        unit_leaves.sort_by(|a, b| b.coarse_score.total_cmp(&a.coarse_score));
+        unit_leaves.truncate(22);
+        if let Some(sl) = stay_leaf {
+            if !unit_leaves.iter().any(|l| l.path == sl.path) {
+                unit_leaves.push(sl);
+            }
+        }
+        shortlisted.extend(unit_leaves);
+    }
+
+    if shortlisted.is_empty() {
+        let mut passes = Vec::new();
+        for &su_idx in &unit_nodes {
+            for kid in tree.valid_children(tree.next_parent[su_idx], 0) {
+                if tree.next_parent[kid] == -2 {
+                    passes.push((0.0, vec![su_idx, kid]));
+                }
+            }
+        }
+        return pick_candidate(passes, temperature, rng).unwrap_or_default();
+    }
+
+    // Pass 2: Princess-style utility combining exact LOS/GATOR + physical kick + moved/unmoved enemy
+    // differentiation + multi-turn hyperAggression range pressure + wounded self-preservation.
+    let mut refined: Vec<(f32, Vec<usize>)> = Vec::with_capacity(shortlisted.len());
+    for leaf in shortlisted {
+        let orig_u = &state.units[leaf.unit_idx];
+        let mut sim_u = orig_u.clone();
+        sim_u.pos = leaf.dest;
+        sim_u.facing = leaf.final_facing;
+        sim_u.secondary_facing = leaf.final_facing;
+        sim_u.moved_this_round = leaf.mode;
+        sim_u.hexes_moved = leaf.hexes_moved;
+        sim_u.prone = leaf.ends_prone;
+        sim_u.elevation = if leaf.water > 0 {
+            -(leaf.water as i32)
+        } else {
+            0
+        };
+
+        let opt_range = optimal_engagement_range(orig_u);
+        let arm_ratio = orig_u.total_armor() as f32 / orig_u.max_total_armor().max(1) as f32;
+        let wounded = (1.0 - arm_ratio).clamp(0.0, 1.0);
+        let tmm = crate::types::target_movement_modifier(
+            leaf.hexes_moved,
+            leaf.mode == MoveMode::Jump,
+        ) as f32;
+        let cover_mod = if leaf.woods >= 2 {
+            2
+        } else if leaf.woods == 1 {
+            1
+        } else {
+            0
+        };
+
+        let mut best_offense = 0.0f32;
+        let mut best_physical = 0.0f32;
+        let mut incoming_threat = 0.0f32;
+
+        // 2a. Outgoing expected weapon damage (best across torso twists [-1, 0, +1])
+        let twists: &[i8] = if sim_u.prone { &[0] } else { &[0, -1, 1] };
+        let heat_budget = (sim_u.heat_capacity_with_water(&state.board) + 6
+            - sim_u.heat
+            - movement_heat(leaf.mode, leaf.hexes_moved))
+        .max(0);
+
+        for &tw in twists {
+            sim_u.secondary_facing = sim_u.facing.rotate(tw);
+            for e in &enemies {
+                let is_focus = focus_id == Some(e.id);
+                let prio = princess_target_priority(e) * if is_focus { 1.25 } else { 1.0 };
+                let enemy_moved = e.has_moved_phase || e.is_immobile();
+                let mut dmg_sum = 0.0f32;
+                let mut heat_sum = 0i32;
+
+                for (wi, wm) in sim_u.weapons.iter().enumerate() {
+                    if !sim_u.weapon_ready(wi) {
+                        continue;
+                    }
+                    let th = calc_weapon_to_hit(&state.board, &sim_u, e, wi, false, false);
+                    if th.is_valid() {
+                        let w_heat = wm.kind.spec().heat as i32;
+                        if heat_sum + w_heat <= heat_budget + 4 {
+                            dmg_sum += prob_2d6_gte(th.value) * expected_weapon_damage(wm.kind);
+                            heat_sum += w_heat;
+                        }
+                    }
+                }
+                // Princess `evaluateUnmovedEnemy`: discount static damage slightly if enemy still moves
+                let move_conf = if enemy_moved { 1.0 } else { 0.72 };
+                // Rear-arc payoff bonus when hitting an already-moved enemy's thin rear armor
+                let rear_off = if enemy_moved && is_in_arc(e.pos, e.facing, sim_u.pos, FiringArc::Rear) {
+                    1.32
+                } else {
+                    1.0
+                };
+                let val = dmg_sum * prio * move_conf * rear_off;
+                if val > best_offense {
+                    best_offense = val;
+                }
+            }
+        }
+        sim_u.secondary_facing = sim_u.facing;
+
+        // 2b. Adjacent physical kick potential against committed enemies (Princess includes physical!)
+        if !sim_u.prone {
+            for e in &enemies {
+                if coords_distance(sim_u.pos, e.pos) == 1 && (e.has_moved_phase || e.is_immobile()) {
+                    let kth = calc_physical_to_hit(&state.board, &sim_u, e, PhysicalKind::KickRight);
+                    if kth.is_valid() {
+                        let p_hit = prob_2d6_gte(kth.value);
+                        let kick_dmg = ((sim_u.weight as f32) / 5.0).ceil();
+                        let prio = princess_target_priority(e);
+                        let est = p_hit * kick_dmg * prio - (1.0 - p_hit) * 1.5;
+                        if est > best_physical {
+                            best_physical = est;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2c. Incoming threat: exact for moved enemies, blended static + closing/flank-kick for unmoved
+        for e in &enemies {
+            let d = coords_distance(e.pos, sim_u.pos);
+            let enemy_moved = e.has_moved_phase || e.is_immobile();
+            let rear_mult = if is_in_arc(sim_u.pos, sim_u.facing, e.pos, FiringArc::Rear) {
+                1.60
+            } else {
+                1.0
+            };
+
+            // Slight threat sharing in 2v2 if a healthier/closer ally also draws fire (`bestDamageByEnemies`)
+            let has_closer_ally = allies_all.iter().any(|a| {
+                a.id != sim_u.id
+                    && a.has_moved_phase
+                    && coords_distance(e.pos, a.pos) + 1 < d
+            });
+            let draw_mult = if has_closer_ally { 0.80 } else { 1.0 };
+
+            let mut exact_inc = 0.0f32;
+            let los = calculate_los(
+                &state.board,
+                e.pos,
+                e.elevation,
+                e.prone,
+                sim_u.pos,
+                sim_u.elevation,
+                sim_u.prone,
+            );
+            if los.can_see {
+                for (wi, wm) in e.weapons.iter().enumerate() {
+                    if !e.weapon_ready(wi) {
+                        continue;
+                    }
+                    let th = calc_weapon_to_hit(&state.board, e, &sim_u, wi, false, false);
+                    if th.is_valid() {
+                        exact_inc += prob_2d6_gte(th.value) * expected_weapon_damage(wm.kind);
+                    }
+                }
+            }
+
+            if enemy_moved {
+                // Include committed enemy kick threat if adjacent
+                let mut kick_inc = 0.0f32;
+                if d == 1 && !e.prone {
+                    let ek = calc_physical_to_hit(&state.board, e, &sim_u, PhysicalKind::KickRight);
+                    if ek.is_valid() {
+                        kick_inc = prob_2d6_gte(ek.value) * ((e.weight as f32) / 5.0).ceil();
+                    }
+                }
+                incoming_threat += (exact_inc * rear_mult + kick_inc) * draw_mult;
+            } else {
+                // Unmoved enemy: blend current LOS threat with worst-case closing threat
+                let e_mp = e.effective_run_mp().max(e.effective_jump_mp()) as u16;
+                let closing_d = d.saturating_sub(e_mp).max(1);
+                let pot_inc = estimate_enemy_damage_at_range(e, closing_d, tmm, cover_mod);
+                let mut flank_kick_pen = 0.0f32;
+                if d <= e_mp + 1 && !e.prone {
+                    // Princess `canFlankAndKick` heuristic risk penalty
+                    flank_kick_pen = 0.25 * ((e.weight as f32) / 5.0).ceil();
+                }
+                incoming_threat +=
+                    (0.55 * exact_inc * rear_mult + 0.35 * pot_inc + flank_kick_pen) * draw_mult;
+            }
+        }
+
+        // Princess `bravery` * (firing + physical) - selfPreservation * incoming - hyperAggression * dist
+        let bravery_w = 1.40 - 0.30 * wounded;
+        let threat_w = 0.98 + 0.48 * wounded;
+        let success_prob = if leaf.psr_risk {
+            prob_2d6_gte(orig_u.piloting as i32)
+        } else {
+            1.0
+        };
+        let bravery_mod =
+            success_prob * (best_offense + 0.85 * best_physical) * bravery_w - threat_w * incoming_threat;
+
+        // Multi-turn range closing pressure (`hyperAggression`): push brawlers forward when outside
+        // preferred bracket & lacking a strong firing solution this turn, without forcing snipers
+        // out of woods perches.
+        let range_excess = (leaf.d_focus - opt_range).max(0.0);
+        let aggression_pen = if range_excess > 1.5 {
+            let damp = if best_offense >= 8.0 { 0.35 } else { 1.0 };
+            0.55 * damp * (range_excess - 1.0)
+        } else {
+            0.0
+        };
+
+        let final_score = 0.42 * leaf.coarse_score + bravery_mod - aggression_pen;
+        refined.push((final_score, leaf.path.to_vec()));
+    }
+
+    pick_candidate(refined, temperature, rng).unwrap_or_default()
+}
+
+/// Princess-inspired coordinated Firing Phase optimizer (`FireControl.java`):
+/// - Incorporates `state.pending_weapon_attacks` from allies to converge 2v2 focus fire.
+/// - Rewards pushing expected damage on a target across the 20-damage PSR threshold.
+/// - Applies cluster crit-seeking multiplier against armor-breached targets.
+/// - Conserves low ammo on very unlikely (`to_hit >= 10`) shots.
+/// - Canonically tie-breaks `TorsoTwist = 0` over `±1` for clean BC targets.
+fn choose_firing_path_princess(
+    state: &GameState,
+    tree: &ActionTree,
+    rng: &mut impl RngSource,
+    temperature: f32,
+) -> Vec<usize> {
+    let me = state.active_player;
+    let my_team = state
+        .units
+        .iter()
+        .find(|u| u.player == me)
+        .map(|u| u.team)
+        .unwrap_or(if me == 0 { 1 } else { 2 });
+
+    let enemies: Vec<&Unit> = state
+        .units
+        .iter()
+        .filter(|u| u.team != my_team && u.is_alive())
+        .collect();
+    let allies_all: Vec<&Unit> = state
+        .units
+        .iter()
+        .filter(|u| u.team == my_team && u.is_alive())
+        .collect();
+    let focus_id = select_team_focus_target(&allies_all, &enemies);
+
+    // Accumulate expected friendly damage ALREADY committed this firing phase per target_id
+    let mut pending_dmg_by_target: Vec<(u32, f32)> = Vec::new();
+    for atk in &state.pending_weapon_attacks {
+        let Some(ai) = state.unit_index(atk.attacker_id) else {
+            continue;
+        };
+        let Some(ti) = state.unit_index(atk.target_id) else {
+            continue;
+        };
+        let au = &state.units[ai];
+        if au.team != my_team || atk.weapon_idx >= au.weapons.len() {
+            continue;
+        }
+        let tu = &state.units[ti];
+        let th = calc_weapon_to_hit(&state.board, au, tu, atk.weapon_idx, atk.is_secondary, false);
+        let est = if th.is_valid() {
+            prob_2d6_gte(th.value) * expected_weapon_damage(au.weapons[atk.weapon_idx].kind)
+        } else {
+            0.0
+        };
+        if let Some(entry) = pending_dmg_by_target.iter_mut().find(|(id, _)| *id == tu.id) {
+            entry.1 += est;
+        } else {
+            pending_dmg_by_target.push((tu.id, est));
+        }
+    }
+    let pending_for = |tid: u32| -> f32 {
+        pending_dmg_by_target
+            .iter()
+            .find(|(id, _)| *id == tid)
+            .map(|(_, d)| *d)
+            .unwrap_or(0.0)
+    };
+
+    let mut plans: Vec<(f32, Vec<usize>)> = Vec::new();
+    let unit_nodes = tree.valid_children(-1, 0);
+
+    for &su_idx in &unit_nodes {
+        let ui = tree.source_unit_idx[su_idx];
+        if ui < 0 || (ui as usize) >= state.units.len() {
+            continue;
+        }
+        let u = &state.units[ui as usize];
+        let heat_cap = u.heat_capacity_with_water(&state.board) as f32;
+        let move_h = movement_heat(u.moved_this_round, u.hexes_moved) as f32;
+        let base_heat = u.heat as f32 + u.heat_buildup as f32 + move_h;
+        let has_explosive_ammo = u
+            .ammo_bins
+            .iter()
+            .any(|b| !b.destroyed && !b.exploded && b.shots_left > 0);
+
+        let su_group = tree.next_parent[su_idx];
+        for &tw_idx in &tree.valid_children(su_group, 0) {
+            if tree.action_type[tw_idx] == SubActionType::EndOrHoldFire as u8 {
+                let hold_bonus = if base_heat - heat_cap >= 10.0 {
+                    1.6
+                } else {
+                    0.1
+                };
+                plans.push((hold_bonus, vec![su_idx, tw_idx]));
+                continue;
+            }
+            if tree.action_type[tw_idx] != SubActionType::TorsoTwist as u8 {
+                continue;
+            }
+            let twist_val = match tree.payloads[tw_idx] {
+                ActionPayload::TorsoTwist { twist, .. } => twist,
+                _ => 0,
+            };
+            // Tiny canonical preference for twist=0 on exact ties (keeps BC labels deterministic)
+            let twist_tie_bonus = if twist_val == 0 { 0.02 } else { 0.0 };
+
+            let tw_group = tree.next_parent[tw_idx];
+            for &br_idx in &tree.valid_children(tw_group, 0) {
+                if tree.action_type[br_idx] == SubActionType::EndOrHoldFire as u8 {
+                    let hold_bonus = if base_heat - heat_cap >= 10.0 {
+                        1.6
+                    } else {
+                        0.1
+                    };
+                    plans.push((hold_bonus, vec![su_idx, tw_idx, br_idx]));
+                    continue;
+                }
+                if tree.action_type[br_idx] != SubActionType::SelectPrimaryTarget as u8 {
+                    continue;
+                }
+
+                let primary_tid = match tree.payloads[br_idx] {
+                    ActionPayload::SelectPrimaryTarget { target_id, .. } => Some(target_id),
+                    _ => None,
+                };
+
+                let mut slot_groups: Vec<i32> = Vec::new();
+                let mut cur_g = tree.next_parent[br_idx];
+                while cur_g >= 0 {
+                    slot_groups.push(cur_g);
+                    let kids = tree.valid_children(cur_g, 1);
+                    if kids.is_empty() {
+                        break;
+                    }
+                    cur_g = tree.next_parent[kids[0]];
+                }
+                if slot_groups.is_empty() {
+                    continue;
+                }
+
+                struct SlotChoice {
+                    slot_idx: usize,
+                    skip_node: Option<usize>,
+                    best_fire_node: Option<usize>,
+                    best_primary_node: Option<usize>,
+                    best_fire_val: f32,
+                    best_fire_raw_dmg: f32,
+                    best_fire_heat: f32,
+                    best_fire_tid: u32,
+                    best_primary_val: f32,
+                    best_primary_raw_dmg: f32,
+                    best_primary_heat: f32,
+                    best_primary_tid: u32,
+                    is_last_primary: bool,
+                }
+
+                let mut slots: Vec<SlotChoice> = Vec::with_capacity(slot_groups.len());
+                for (si, &grp) in slot_groups.iter().enumerate() {
+                    let all_kids = tree.valid_children(grp, 1);
+                    let mut skip_node = None;
+                    let mut best_fire_node = None;
+                    let mut best_fire_val = -1.0f32;
+                    let mut best_fire_raw_dmg = 0.0f32;
+                    let mut best_fire_heat = 0.0f32;
+                    let mut best_fire_tid = 0u32;
+                    let mut best_primary_node = None;
+                    let mut best_primary_val = -1.0f32;
+                    let mut best_primary_raw_dmg = 0.0f32;
+                    let mut best_primary_heat = 0.0f32;
+                    let mut best_primary_tid = 0u32;
+                    let mut is_last_prim = false;
+
+                    for &nid in &all_kids {
+                        if tree.is_last_primary_slot[nid] {
+                            is_last_prim = true;
+                        }
+                        if tree.action_type[nid] == SubActionType::WeaponSkip as u8 {
+                            skip_node = Some(nid);
+                            continue;
+                        }
+                        if tree.action_type[nid] == SubActionType::WeaponAssignTarget as u8 {
+                            let base_f = nid * 16;
+                            let p_hit = tree.action_x[base_f + 10];
+                            let exp_dmg = tree.action_x[base_f + 12] * 20.0;
+                            let ammo_ratio = tree.action_x[base_f + 14];
+                            let is_rear = tree.action_x[base_f + 15] > 0.5;
+                            let heat_cost = tree.weapon_heat_delta[nid];
+                            let ti = tree.target_node_idx[nid];
+                            let (tid, mut prio, exposed) =
+                                if ti >= 0 && (ti as usize) < state.units.len() {
+                                    let t = &state.units[ti as usize];
+                                    let mut p = princess_target_priority(t);
+                                    if focus_id == Some(t.id) {
+                                        p *= 1.22;
+                                    }
+                                    // Focus fire onto targets allies already declared against!
+                                    let ally_pdmg = pending_for(t.id);
+                                    if ally_pdmg > 0.5 {
+                                        p += (0.25 + 0.025 * ally_pdmg).min(0.65);
+                                    }
+                                    (t.id, p, has_exposed_internals(t))
+                                } else {
+                                    (0, 1.0, false)
+                                };
+                            if is_rear {
+                                prio *= 1.30;
+                            }
+                            // Cluster crit-seeking bonus against armor-breached targets
+                            let mut crit_mult = 1.0f32;
+                            if exposed {
+                                if let ActionPayload::WeaponAssignTarget { weapon_idx, .. } =
+                                    tree.payloads[nid]
+                                {
+                                    if weapon_idx < u.weapons.len()
+                                        && u.weapons[weapon_idx].kind.spec().is_cluster
+                                    {
+                                        crit_mult = 1.25;
+                                    }
+                                }
+                            }
+                            // Low-ammo conservation penalty on low-odds long shots (TN 10/11/12)
+                            let mut ammo_pen = 0.0f32;
+                            if ammo_ratio < 0.32 && p_hit < 0.18 {
+                                ammo_pen = 1.1;
+                            }
+                            let val = (exp_dmg * prio * crit_mult - ammo_pen).max(0.0);
+                            if val > best_fire_val {
+                                best_fire_val = val;
+                                best_fire_raw_dmg = exp_dmg;
+                                best_fire_heat = heat_cost;
+                                best_fire_node = Some(nid);
+                                best_fire_tid = tid;
+                            }
+                            if tree.hits_primary_target[nid] && val > best_primary_val {
+                                best_primary_val = val;
+                                best_primary_raw_dmg = exp_dmg;
+                                best_primary_heat = heat_cost;
+                                best_primary_node = Some(nid);
+                                best_primary_tid = tid;
+                            }
+                        }
+                    }
+                    slots.push(SlotChoice {
+                        slot_idx: si,
+                        skip_node,
+                        best_fire_node,
+                        best_primary_node,
+                        best_fire_val,
+                        best_fire_raw_dmg,
+                        best_fire_heat,
+                        best_fire_tid,
+                        best_primary_val,
+                        best_primary_raw_dmg,
+                        best_primary_heat,
+                        best_primary_tid,
+                        is_last_primary: is_last_prim,
+                    });
+                }
+
+                let mut order: Vec<usize> = (0..slots.len())
+                    .filter(|&i| slots[i].best_fire_node.is_some())
+                    .collect();
+                order.sort_by(|&a, &b| {
+                    let eff_a = slots[a].best_fire_val / (slots[a].best_fire_heat + 1.5);
+                    let eff_b = slots[b].best_fire_val / (slots[b].best_fire_heat + 1.5);
+                    eff_b.total_cmp(&eff_a)
+                });
+
+                let heat_penalty = |proj_end_heat: f32| -> f32 {
+                    let mut pen = 0.0f32;
+                    if proj_end_heat >= 5.0 {
+                        pen += 0.35 * (proj_end_heat - 4.0);
+                    }
+                    if proj_end_heat >= 8.0 {
+                        pen += 0.95 * (proj_end_heat - 7.0);
+                    }
+                    if proj_end_heat >= 14.0 {
+                        pen += 2.9 * (proj_end_heat - 13.0);
+                    }
+                    if proj_end_heat >= 19.0 && has_explosive_ammo {
+                        pen += 8.5 * (proj_end_heat - 18.0);
+                    }
+                    if proj_end_heat >= 24.0 {
+                        pen += 12.5 * (proj_end_heat - 23.0);
+                    }
+                    pen
+                };
+
+                let mut chosen_nodes: Vec<Option<usize>> = vec![None; slots.len()];
+                let mut committed_heat = 0.0f32;
+                let mut total_val = 0.0f32;
+                let mut primary_raw_dmg = 0.0f32;
+                let mut primary_hits = 0u32;
+
+                let best_prim_slot = (0..slots.len())
+                    .filter(|&i| slots[i].best_primary_node.is_some())
+                    .max_by(|&a, &b| {
+                        let ea = slots[a].best_primary_val / (slots[a].best_primary_heat + 1.5);
+                        let eb = slots[b].best_primary_val / (slots[b].best_primary_heat + 1.5);
+                        ea.total_cmp(&eb)
+                    });
+                if let Some(psi) = best_prim_slot {
+                    chosen_nodes[psi] = slots[psi].best_primary_node;
+                    committed_heat += slots[psi].best_primary_heat;
+                    total_val += slots[psi].best_primary_val;
+                    if primary_tid == Some(slots[psi].best_primary_tid) {
+                        primary_raw_dmg += slots[psi].best_primary_raw_dmg;
+                    }
+                    primary_hits += 1;
+                }
+
+                for si in order {
+                    if chosen_nodes[si].is_some() {
+                        continue;
+                    }
+                    let Some(fnode) = slots[si].best_fire_node else {
+                        continue;
+                    };
+                    let val = slots[si].best_fire_val;
+                    let h = slots[si].best_fire_heat;
+                    let cur_end = (base_heat + committed_heat - heat_cap).max(0.0);
+                    let new_end = (base_heat + committed_heat + h - heat_cap).max(0.0);
+                    let marginal_pen = heat_penalty(new_end) - heat_penalty(cur_end);
+                    if val > marginal_pen + 0.35 {
+                        chosen_nodes[si] = Some(fnode);
+                        committed_heat += h;
+                        total_val += val;
+                        if primary_tid == Some(slots[si].best_fire_tid) {
+                            primary_raw_dmg += slots[si].best_fire_raw_dmg;
+                        }
+                        if tree.hits_primary_target[fnode] {
+                            primary_hits += 1;
+                        }
+                    }
+                }
+
+                // 20-damage PSR threshold bonus on primary target (including ally pending fire!)
+                let mut psr_bonus = 0.0f32;
+                if let Some(ptid) = primary_tid {
+                    let ally_d = pending_for(ptid);
+                    let tot_d = ally_d + primary_raw_dmg;
+                    if ally_d < 20.0 && tot_d >= 20.0 {
+                        psr_bonus = 2.4;
+                    } else if tot_d >= 16.0 {
+                        psr_bonus = 0.8;
+                    }
+                }
+
+                let mut full_path = Vec::with_capacity(3 + slots.len());
+                full_path.push(su_idx);
+                full_path.push(tw_idx);
+                full_path.push(br_idx);
+
+                let mut shots_so_far = 0u32;
+                let mut valid = true;
+                for sc in &slots {
+                    let picked = if let Some(nid) = chosen_nodes[sc.slot_idx] {
+                        nid
+                    } else if shots_so_far == 0 && sc.is_last_primary {
+                        if let Some(pnode) = sc.best_primary_node {
+                            pnode
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    } else if let Some(snode) = sc.skip_node {
+                        snode
+                    } else if let Some(fnode) = sc.best_fire_node {
+                        fnode
+                    } else {
+                        valid = false;
+                        break;
+                    };
+                    if tree.hits_primary_target[picked] {
+                        shots_so_far += 1;
+                    }
+                    full_path.push(picked);
+                }
+
+                if valid && shots_so_far > 0 && primary_hits > 0 {
+                    let final_end = (base_heat + committed_heat - heat_cap).max(0.0);
+                    let net_score = total_val + psr_bonus + twist_tie_bonus - heat_penalty(final_end);
+                    plans.push((net_score, full_path));
+                }
+            }
+        }
+    }
+
+    pick_candidate(plans, temperature, rng).unwrap_or_default()
+}
+
+/// Legacy Phase-3 Movement Phase heuristic (retained unchanged for regression benchmarking).
+fn choose_movement_path_legacy(
+    state: &GameState,
+    tree: &ActionTree,
+    rng: &mut impl RngSource,
+    temperature: f32,
+) -> Vec<usize> {
+    let me = state.active_player;
+    let enemies: Vec<&Unit> = state
+        .units
+        .iter()
+        .filter(|u| u.player != me && u.is_alive())
+        .collect();
+
+    struct MoveLeaf {
+        path: [usize; 3],
+        unit_idx: usize,
+        dest: Coords,
+        final_facing: Facing,
+        hexes_moved: u8,
+        mode: MoveMode,
+        ends_prone: bool,
+        coarse_score: f32,
+    }
+
+    let w_i16 = state.board.width as i16;
+    let h_i16 = state.board.height as i16;
+
+    let mut leaves: Vec<MoveLeaf> = Vec::new();
+    let unit_nodes = tree.valid_children(-1, 0);
+    for &su_idx in &unit_nodes {
+        let su_group = tree.next_parent[su_idx];
+        let ui = tree.source_unit_idx[su_idx];
+        if ui < 0 || (ui as usize) >= state.units.len() {
+            continue;
+        }
+        let u = &state.units[ui as usize];
+        let opt_range = optimal_engagement_range(u);
+        let heat_cap = u.heat_capacity_with_water(&state.board);
+
+        let hex_nodes = tree.valid_children(su_group, 0);
+        for &mh_idx in &hex_nodes {
+            if tree.action_type[mh_idx] != SubActionType::MoveHex as u8 {
+                continue;
+            }
+            let mh_group = tree.next_parent[mh_idx];
+            let path_nodes = tree.valid_children(mh_group, 0);
+            for &mp_idx in &path_nodes {
+                let ActionPayload::MovePath {
+                    dest,
+                    final_facing,
+                    hexes_moved,
+                    mode,
+                    ends_prone,
+                    psr_risk,
+                    ..
+                } = tree.payloads[mp_idx]
+                else {
+                    continue;
+                };
+
+                let tmm =
+                    crate::types::target_movement_modifier(hexes_moved, mode == MoveMode::Jump)
+                        as f32;
+                let hex = state.board.get(dest);
+                let elev = hex.map(|h| h.elev as f32).unwrap_or(0.0);
+                let woods = hex.map(|h| h.woods).unwrap_or(0);
+                let water = hex.map(|h| h.water).unwrap_or(0);
+
+                let mut score = 0.0f32;
+                score += 2.4 * tmm;
+                if woods == 1 {
+                    score += 2.6;
+                } else if woods >= 2 {
+                    score += 4.2;
+                }
+                if water == 1 && u.heat >= 6 {
+                    score += 1.5;
+                } else if water >= 2 {
+                    score -= 3.5;
+                }
+                if psr_risk {
+                    score -= 4.0;
+                }
+                if ends_prone {
+                    score -= 9.0;
+                }
+
+                let mv_heat = movement_heat(mode, hexes_moved);
+                if u.heat + mv_heat > heat_cap + 4 {
+                    score -= 0.7 * (u.heat + mv_heat - heat_cap) as f32;
+                }
+                let edge_x = dest.x.min(w_i16 - 1 - dest.x) as f32;
+                let edge_y = dest.y.min(h_i16 - 1 - dest.y) as f32;
+                score += 0.35 * edge_x.min(3.0) + 0.35 * edge_y.min(3.0);
+
+                if !enemies.is_empty() {
+                    let mut best_range_term = f32::NEG_INFINITY;
+                    let mut rear_exposed = 0i32;
+                    let mut any_fwd = false;
+                    let mut flank_bonus = 0.0f32;
+                    let mut elev_bonus = 0.0f32;
+
+                    for e in &enemies {
+                        let d = coords_distance(dest, e.pos) as f32;
+                        let prio = target_priority(e);
+                        let dist_pen = -1.15 * (d - opt_range).abs() * prio;
+                        if dist_pen > best_range_term {
+                            best_range_term = dist_pen;
+                        }
+                        if is_in_arc(dest, final_facing, e.pos, FiringArc::Forward) {
+                            any_fwd = true;
+                        }
+                        if is_in_arc(dest, final_facing, e.pos, FiringArc::Rear) && d <= 12.0 {
+                            rear_exposed += 1;
+                        }
+                        if is_in_arc(e.pos, e.facing, dest, FiringArc::Rear) && d <= 10.0 {
+                            flank_bonus = flank_bonus.max(4.5 * prio);
+                        } else if !is_in_arc(e.pos, e.facing, dest, FiringArc::Forward) && d <= 10.0
+                        {
+                            flank_bonus = flank_bonus.max(1.5 * prio);
+                        }
+                        let e_elev = state.board.get(e.pos).map(|h| h.elev as f32).unwrap_or(0.0);
+                        elev_bonus += (elev - e_elev).clamp(-2.0, 3.0) * 0.6;
+                    }
+                    score += best_range_term;
+                    score += elev_bonus / (enemies.len() as f32);
+                    score += flank_bonus;
+                    if any_fwd {
+                        score += 3.8;
+                    } else {
+                        score -= 3.0;
+                    }
+                    score -= 5.5 * (rear_exposed as f32);
+                }
+
+                leaves.push(MoveLeaf {
+                    path: [su_idx, mh_idx, mp_idx],
+                    unit_idx: ui as usize,
+                    dest,
+                    final_facing,
+                    hexes_moved,
+                    mode,
+                    ends_prone,
+                    coarse_score: score,
+                });
+            }
+        }
+    }
+
+    if leaves.is_empty() {
+        let mut passes = Vec::new();
+        for &su_idx in &unit_nodes {
+            for kid in tree.valid_children(tree.next_parent[su_idx], 0) {
+                if tree.next_parent[kid] == -2 {
+                    passes.push((0.0, vec![su_idx, kid]));
+                }
+            }
+        }
+        return pick_candidate(passes, temperature, rng).unwrap_or_default();
+    }
+
+    leaves.sort_by(|a, b| b.coarse_score.total_cmp(&a.coarse_score));
+    leaves.truncate(24);
+
+    let mut refined: Vec<(f32, Vec<usize>)> = Vec::with_capacity(leaves.len());
+    for leaf in leaves {
+        let mut sim_u = state.units[leaf.unit_idx].clone();
+        sim_u.pos = leaf.dest;
+        sim_u.facing = leaf.final_facing;
+        sim_u.secondary_facing = leaf.final_facing;
+        sim_u.moved_this_round = leaf.mode;
+        sim_u.hexes_moved = leaf.hexes_moved;
+        sim_u.prone = leaf.ends_prone;
+        let dest_water = state.board.get(leaf.dest).map(|h| h.water).unwrap_or(0);
+        sim_u.elevation = if dest_water > 0 {
+            -(dest_water as i32)
+        } else {
+            0
+        };
+
+        let mut best_offense = 0.0f32;
+        let mut incoming_threat = 0.0f32;
+
+        let twists: &[i8] = if sim_u.prone { &[0] } else { &[-1, 0, 1] };
+        for &tw in twists {
+            sim_u.secondary_facing = sim_u.facing.rotate(tw);
+            for e in &enemies {
+                let prio = target_priority(e);
+                let mut dmg_sum = 0.0f32;
+                let mut heat_sum = 0i32;
+                let heat_budget = (sim_u.heat_capacity_with_water(&state.board) + 6
+                    - sim_u.heat
+                    - movement_heat(leaf.mode, leaf.hexes_moved))
+                .max(0);
+                for (wi, wm) in sim_u.weapons.iter().enumerate() {
+                    if !sim_u.weapon_ready(wi) {
+                        continue;
+                    }
+                    let th = calc_weapon_to_hit(&state.board, &sim_u, e, wi, false, false);
+                    if th.is_valid() {
+                        let w_heat = wm.kind.spec().heat as i32;
+                        if heat_sum + w_heat <= heat_budget + 4 {
+                            dmg_sum += prob_2d6_gte(th.value) * expected_weapon_damage(wm.kind);
+                            heat_sum += w_heat;
+                        }
+                    }
+                }
+                let val = dmg_sum * prio;
+                if val > best_offense {
+                    best_offense = val;
+                }
+            }
+        }
+        sim_u.secondary_facing = sim_u.facing;
+
+        for e in &enemies {
+            let los = calculate_los(
+                &state.board,
+                e.pos,
+                e.elevation,
+                e.prone,
+                sim_u.pos,
+                sim_u.elevation,
+                sim_u.prone,
+            );
+            if !los.can_see {
+                continue;
+            }
+            let rear_mult = if is_in_arc(sim_u.pos, sim_u.facing, e.pos, FiringArc::Rear) {
+                1.55
+            } else {
+                1.0
+            };
+            let mut inc = 0.0f32;
+            for (wi, wm) in e.weapons.iter().enumerate() {
+                if !e.weapon_ready(wi) {
+                    continue;
+                }
+                let th = calc_weapon_to_hit(&state.board, e, &sim_u, wi, false, false);
+                if th.is_valid() {
+                    inc += prob_2d6_gte(th.value) * expected_weapon_damage(wm.kind);
+                }
+            }
+            incoming_threat += inc * rear_mult;
+        }
+
+        let final_score = 0.45 * leaf.coarse_score + 1.35 * best_offense - 0.85 * incoming_threat;
+        refined.push((final_score, leaf.path.to_vec()));
+    }
+
+    pick_candidate(refined, temperature, rng).unwrap_or_default()
+}
+
+/// Legacy Phase-3 Firing Phase heuristic (retained unchanged for regression benchmarking).
+fn choose_firing_path_legacy(
+    state: &GameState,
+    tree: &ActionTree,
+    rng: &mut impl RngSource,
+    temperature: f32,
+) -> Vec<usize> {
+    let mut plans: Vec<(f32, Vec<usize>)> = Vec::new();
+    let unit_nodes = tree.valid_children(-1, 0);
+
+    for &su_idx in &unit_nodes {
+        let ui = tree.source_unit_idx[su_idx];
+        if ui < 0 || (ui as usize) >= state.units.len() {
+            continue;
+        }
+        let u = &state.units[ui as usize];
+        let heat_cap = u.heat_capacity_with_water(&state.board) as f32;
+        let move_h = movement_heat(u.moved_this_round, u.hexes_moved) as f32;
+        let base_heat = u.heat as f32 + u.heat_buildup as f32 + move_h;
+        let has_explosive_ammo = u
+            .ammo_bins
+            .iter()
+            .any(|b| !b.destroyed && !b.exploded && b.shots_left > 0);
+
+        let su_group = tree.next_parent[su_idx];
+        for &tw_idx in &tree.valid_children(su_group, 0) {
+            if tree.action_type[tw_idx] == SubActionType::EndOrHoldFire as u8 {
+                let hold_bonus = if base_heat - heat_cap >= 10.0 {
+                    1.5
+                } else {
+                    0.1
+                };
+                plans.push((hold_bonus, vec![su_idx, tw_idx]));
+                continue;
+            }
+            if tree.action_type[tw_idx] != SubActionType::TorsoTwist as u8 {
+                continue;
+            }
+            let tw_group = tree.next_parent[tw_idx];
+            for &br_idx in &tree.valid_children(tw_group, 0) {
+                if tree.action_type[br_idx] == SubActionType::EndOrHoldFire as u8 {
+                    let hold_bonus = if base_heat - heat_cap >= 10.0 {
+                        1.5
+                    } else {
+                        0.1
+                    };
+                    plans.push((hold_bonus, vec![su_idx, tw_idx, br_idx]));
+                    continue;
+                }
+                if tree.action_type[br_idx] != SubActionType::SelectPrimaryTarget as u8 {
+                    continue;
+                }
+
+                let mut slot_groups: Vec<i32> = Vec::new();
+                let mut cur_g = tree.next_parent[br_idx];
+                while cur_g >= 0 {
+                    slot_groups.push(cur_g);
+                    let kids = tree.valid_children(cur_g, 1);
+                    if kids.is_empty() {
+                        break;
+                    }
+                    cur_g = tree.next_parent[kids[0]];
+                }
+                if slot_groups.is_empty() {
+                    continue;
+                }
+
+                struct SlotChoice {
+                    slot_idx: usize,
+                    skip_node: Option<usize>,
+                    best_fire_node: Option<usize>,
+                    best_primary_node: Option<usize>,
+                    best_fire_val: f32,
+                    best_fire_heat: f32,
+                    best_primary_val: f32,
+                    best_primary_heat: f32,
+                    is_last_primary: bool,
+                }
+
+                let mut slots: Vec<SlotChoice> = Vec::with_capacity(slot_groups.len());
+                for (si, &grp) in slot_groups.iter().enumerate() {
+                    let all_kids = tree.valid_children(grp, 1);
+                    let mut skip_node = None;
+                    let mut best_fire_node = None;
+                    let mut best_fire_val = -1.0f32;
+                    let mut best_fire_heat = 0.0f32;
+                    let mut best_primary_node = None;
+                    let mut best_primary_val = -1.0f32;
+                    let mut best_primary_heat = 0.0f32;
+                    let mut is_last_prim = false;
+
+                    for &nid in &all_kids {
+                        if tree.is_last_primary_slot[nid] {
+                            is_last_prim = true;
+                        }
+                        if tree.action_type[nid] == SubActionType::WeaponSkip as u8 {
+                            skip_node = Some(nid);
+                            continue;
+                        }
+                        if tree.action_type[nid] == SubActionType::WeaponAssignTarget as u8 {
+                            let base_f = nid * 16;
+                            let exp_dmg = tree.action_x[base_f + 12] * 20.0;
+                            let heat_cost = tree.weapon_heat_delta[nid];
+                            let ti = tree.target_node_idx[nid];
+                            let prio = if ti >= 0 && (ti as usize) < state.units.len() {
+                                target_priority(&state.units[ti as usize])
+                            } else {
+                                1.0
+                            };
+                            let val = exp_dmg * prio;
+                            if val > best_fire_val {
+                                best_fire_val = val;
+                                best_fire_heat = heat_cost;
+                                best_fire_node = Some(nid);
+                            }
+                            if tree.hits_primary_target[nid] && val > best_primary_val {
+                                best_primary_val = val;
+                                best_primary_heat = heat_cost;
+                                best_primary_node = Some(nid);
+                            }
+                        }
+                    }
+                    slots.push(SlotChoice {
+                        slot_idx: si,
+                        skip_node,
+                        best_fire_node,
+                        best_primary_node,
+                        best_fire_val,
+                        best_fire_heat,
+                        best_primary_val,
+                        best_primary_heat,
+                        is_last_primary: is_last_prim,
+                    });
+                }
+
+                let mut order: Vec<usize> = (0..slots.len())
+                    .filter(|&i| slots[i].best_fire_node.is_some())
+                    .collect();
+                order.sort_by(|&a, &b| {
+                    let eff_a = slots[a].best_fire_val / (slots[a].best_fire_heat + 1.5);
+                    let eff_b = slots[b].best_fire_val / (slots[b].best_fire_heat + 1.5);
+                    eff_b.total_cmp(&eff_a)
+                });
+
+                let heat_penalty = |proj_end_heat: f32| -> f32 {
+                    let mut pen = 0.0f32;
+                    if proj_end_heat >= 5.0 {
+                        pen += 0.35 * (proj_end_heat - 4.0);
+                    }
+                    if proj_end_heat >= 8.0 {
+                        pen += 0.9 * (proj_end_heat - 7.0);
+                    }
+                    if proj_end_heat >= 14.0 {
+                        pen += 2.8 * (proj_end_heat - 13.0);
+                    }
+                    if proj_end_heat >= 19.0 && has_explosive_ammo {
+                        pen += 8.0 * (proj_end_heat - 18.0);
+                    }
+                    if proj_end_heat >= 24.0 {
+                        pen += 12.0 * (proj_end_heat - 23.0);
+                    }
+                    pen
+                };
+
+                let mut chosen_nodes: Vec<Option<usize>> = vec![None; slots.len()];
+                let mut committed_heat = 0.0f32;
+                let mut total_val = 0.0f32;
+                let mut primary_hits = 0u32;
+
+                let best_prim_slot = (0..slots.len())
+                    .filter(|&i| slots[i].best_primary_node.is_some())
+                    .max_by(|&a, &b| {
+                        let ea = slots[a].best_primary_val / (slots[a].best_primary_heat + 1.5);
+                        let eb = slots[b].best_primary_val / (slots[b].best_primary_heat + 1.5);
+                        ea.total_cmp(&eb)
+                    });
+                if let Some(psi) = best_prim_slot {
+                    chosen_nodes[psi] = slots[psi].best_primary_node;
+                    committed_heat += slots[psi].best_primary_heat;
+                    total_val += slots[psi].best_primary_val;
+                    primary_hits += 1;
+                }
+
+                for si in order {
+                    if chosen_nodes[si].is_some() {
+                        continue;
+                    }
+                    let Some(fnode) = slots[si].best_fire_node else {
+                        continue;
+                    };
+                    let val = slots[si].best_fire_val;
+                    let h = slots[si].best_fire_heat;
+                    let cur_end = (base_heat + committed_heat - heat_cap).max(0.0);
+                    let new_end = (base_heat + committed_heat + h - heat_cap).max(0.0);
+                    let marginal_pen = heat_penalty(new_end) - heat_penalty(cur_end);
+                    if val > marginal_pen + 0.35 {
+                        chosen_nodes[si] = Some(fnode);
+                        committed_heat += h;
+                        total_val += val;
+                        if tree.hits_primary_target[fnode] {
+                            primary_hits += 1;
+                        }
+                    }
+                }
+
+                let mut full_path = Vec::with_capacity(3 + slots.len());
+                full_path.push(su_idx);
+                full_path.push(tw_idx);
+                full_path.push(br_idx);
+
+                let mut shots_so_far = 0u32;
+                let mut valid = true;
+                for sc in &slots {
+                    let picked = if let Some(nid) = chosen_nodes[sc.slot_idx] {
+                        nid
+                    } else if shots_so_far == 0 && sc.is_last_primary {
+                        if let Some(pnode) = sc.best_primary_node {
+                            pnode
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    } else if let Some(snode) = sc.skip_node {
+                        snode
+                    } else if let Some(fnode) = sc.best_fire_node {
+                        fnode
+                    } else {
+                        valid = false;
+                        break;
+                    };
+                    if tree.hits_primary_target[picked] {
+                        shots_so_far += 1;
+                    }
+                    full_path.push(picked);
+                }
+
+                if valid && shots_so_far > 0 && primary_hits > 0 {
+                    let final_end = (base_heat + committed_heat - heat_cap).max(0.0);
+                    let net_score = total_val - heat_penalty(final_end);
+                    plans.push((net_score, full_path));
+                }
+            }
+        }
+    }
+
+    pick_candidate(plans, temperature, rng).unwrap_or_default()
+}
+
+/// Physical Phase heuristic: kick/punch when expected damage (+ forced enemy PSR on kick) beats
+/// self-PSR risk.
+fn choose_physical_path(
+    state: &GameState,
+    tree: &ActionTree,
+    rng: &mut impl RngSource,
+    temperature: f32,
+    use_princess: bool,
+) -> Vec<usize> {
+    let mut plans: Vec<(f32, Vec<usize>)> = Vec::new();
+    let unit_nodes = tree.valid_children(-1, 0);
+
+    for &su_idx in &unit_nodes {
+        let su_group = tree.next_parent[su_idx];
+        for &kid in &tree.valid_children(su_group, 0) {
+            if tree.action_type[kid] == SubActionType::EndOrHoldFire as u8 {
+                plans.push((0.5, vec![su_idx, kid]));
+                continue;
+            }
+            if tree.action_type[kid] != SubActionType::SelectPhysicalTarget as u8 {
+                continue;
+            }
+            let ti = tree.target_node_idx[kid];
+            let prio = if ti >= 0 && (ti as usize) < state.units.len() {
+                let t = &state.units[ti as usize];
+                if use_princess {
+                    princess_target_priority(t)
+                } else {
+                    target_priority(t)
+                }
+            } else {
+                1.0
+            };
+            let tgt_group = tree.next_parent[kid];
+            for &pa_idx in &tree.valid_children(tgt_group, 0) {
+                if tree.action_type[pa_idx] != SubActionType::PhysicalAttack as u8 {
+                    continue;
+                }
+                let base_f = pa_idx * 16;
+                let p_hit = tree.action_x[base_f + 10];
+                let exp_dmg = tree.action_x[base_f + 12] * 20.0;
+                let self_psr = tree.action_x[base_f + 13];
+                let risk_pen = self_psr * (1.0 - p_hit) * 3.0;
+                // Successful kick forces enemy PSR (+0 mod -> ~28-42% fall chance for free damage!)
+                let enemy_psr_bonus = if use_princess && self_psr > 0.5 {
+                    p_hit * 2.2
+                } else {
+                    0.0
+                };
+                let score = exp_dmg * prio + enemy_psr_bonus - risk_pen;
+                plans.push((score, vec![su_idx, kid, pa_idx]));
+            }
+        }
+    }
+
+    pick_candidate(plans, temperature, rng).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action_tree::{build_graph_and_action_tree, CachedBoardGraph};
+    use crate::board::Board;
+    use crate::mtf::MechTemplate;
+    use crate::rng::FastRng;
+
+    #[test]
+    fn test_bot_crushes_random_in_1v1() {
+        let board = Board::new_clear(16, 17);
+        let cached = CachedBoardGraph::from_board(&board);
+        let hbk_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mm-data/data/mekfiles/meks/3039u/Hunchback HBK-4G.mtf"
+        );
+        if !std::path::Path::new(hbk_path).exists() {
+            return;
+        }
+        let tpl = MechTemplate::from_file(hbk_path).unwrap();
+        let mut bot_wins = 0usize;
+        let matches = 20usize;
+
+        for m in 0..matches {
+            let mut rng = FastRng::from_seed(5000 + m as u64);
+            let mut state = GameState::new_skirmish(
+                board.clone(),
+                "clear".to_string(),
+                &[(tpl.clone(), hbk_path.to_string())],
+                &[(tpl.clone(), hbk_path.to_string())],
+                30,
+                false,
+                &mut rng,
+            );
+            let bot_side = (m % 2) as u8;
+            let mut steps = 0usize;
+            while !state.done && steps < 400 {
+                let (_, tree) = build_graph_and_action_tree(&state, &cached, state.active_player);
+                let path = if state.active_player == bot_side {
+                    choose_bot_action_path(&state, &tree, &mut rng, 0.0)
+                } else {
+                    let mut cur = -1i32;
+                    let mut shots = 0u32;
+                    let mut p = Vec::new();
+                    for _ in 0..32 {
+                        let kids = tree.valid_children(cur, shots);
+                        if kids.is_empty() {
+                            break;
+                        }
+                        let pick = kids[rng.random_int(kids.len() as u32) as usize];
+                        p.push(pick);
+                        if tree.hits_primary_target[pick] {
+                            shots += 1;
+                        }
+                        let np = tree.next_parent[pick];
+                        if np == -2 {
+                            break;
+                        }
+                        cur = np;
+                    }
+                    p
+                };
+                let act = tree.decode_path(&path).unwrap();
+                state.apply_macro_action(act, &mut rng).unwrap();
+                steps += 1;
+            }
+            if state.winner == Some(bot_side) {
+                bot_wins += 1;
+            }
+        }
+        assert!(
+            bot_wins >= 18,
+            "Expected Rust tactical bot to win >=18/20 vs random, won {bot_wins}/20"
+        );
+    }
+
+    #[test]
+    fn test_princess_profile_valid_in_2v2_and_beats_legacy() {
+        let board = Board::new_clear(16, 17);
+        let cached = CachedBoardGraph::from_board(&board);
+        let base = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mm-data/data/mekfiles/meks/3039u/"
+        );
+        let hbk_p = format!("{base}Hunchback HBK-4G.mtf");
+        let wvr_p = format!("{base}Wolverine WVR-6R.mtf");
+        let cn9_p = format!("{base}Centurion CN9-A.mtf");
+        let shd_p = format!("{base}Shadow Hawk SHD-2H.mtf");
+        if !std::path::Path::new(&hbk_p).exists() || !std::path::Path::new(&cn9_p).exists() {
+            return;
+        }
+        let hbk = MechTemplate::from_file(&hbk_p).unwrap();
+        let wvr = MechTemplate::from_file(&wvr_p).unwrap();
+        let cn9 = MechTemplate::from_file(&cn9_p).unwrap();
+        let shd = MechTemplate::from_file(&shd_p).unwrap();
+        let t_a = vec![(hbk, hbk_p), (cn9, cn9_p)];
+        let t_b = vec![(wvr, wvr_p), (shd, shd_p)];
+
+        let mut p_wins = 0usize;
+        let matches = 16usize;
+        for m in 0..matches {
+            let mut rng = FastRng::from_seed(9100 + m as u64);
+            // Symmetric mirror teams on balanced sides to isolate heuristic strength
+            let team = if m % 4 < 2 { &t_a } else { &t_b };
+            let mut state = GameState::new_skirmish(
+                board.clone(),
+                "clear".to_string(),
+                team,
+                team,
+                30,
+                false,
+                &mut rng,
+            );
+            let p_side = (m % 2) as u8;
+            let mut steps = 0usize;
+            while !state.done && steps < 600 {
+                let (_, tree) = build_graph_and_action_tree(&state, &cached, state.active_player);
+                let prof = if state.active_player == p_side {
+                    BotProfile::Princess
+                } else {
+                    BotProfile::Legacy
+                };
+                let path = choose_bot_action_path_with_profile(&state, &tree, &mut rng, 0.0, prof);
+                let act = tree.decode_path(&path).unwrap();
+                state.apply_macro_action(act, &mut rng).unwrap();
+                steps += 1;
+            }
+            if state.winner == Some(p_side) {
+                p_wins += 1;
+            }
+        }
+        assert!(
+            p_wins >= 8,
+            "Expected Princess profile to at least match Legacy in 2v2 mirrors, won {p_wins}/{matches}"
+        );
+    }
+}

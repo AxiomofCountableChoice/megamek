@@ -178,7 +178,7 @@ def test_bc_and_inference_parsing():
 def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon_payload, phys_payload):
     print("=== Test 2: Exact Log-Probability Equivalence (get_action vs evaluate_actions) ===")
     torch.manual_seed(42)
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8)
+    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, schema_version="v1")
     agent.eval()
 
     reconstructed_graphs = []
@@ -260,7 +260,7 @@ def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon
 def test_bidirectional_gradients_and_ensemble_vtrace(g_move, g_weap, g_phys):
     print("=== Test 3: Bidirectional HGT Gradients & Per-Head V-Trace Ensemble ===")
     torch.manual_seed(123)
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8)
+    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, schema_version="v1")
     agent.train()
     agent.zero_grad()
 
@@ -272,9 +272,9 @@ def test_bidirectional_gradients_and_ensemble_vtrace(g_move, g_weap, g_phys):
     loss = -pi_lp.mean() + 0.5 * ((v_preds - 1.5) ** 2 * boot_mask).mean()
     loss.backward()
 
-    hex_grad_norm = agent.encoder.node_proj["hex"].weight.grad.norm().item()
-    unit_grad_norm = agent.encoder.node_proj["unit"].weight.grad.norm().item()
-    weapon_grad_norm = agent.encoder.node_proj["weapon"].weight.grad.norm().item()
+    hex_grad_norm = agent.encoder.node_proj["hex"][1].weight.grad.norm().item()
+    unit_grad_norm = agent.encoder.node_proj["unit"][1].weight.grad.norm().item()
+    weapon_grad_norm = agent.encoder.node_proj["weapon"][1].weight.grad.norm().item()
     print(f"  Gradient norms -> hex_proj: {hex_grad_norm:.6e}, unit_proj: {unit_grad_norm:.6e}, weapon_proj: {weapon_grad_norm:.6e}")
     assert hex_grad_norm > 0.0, "Hex node projection received zero gradient! Reverse HGT edges are not connected."
     assert unit_grad_norm > 0.0, "Unit node projection received zero gradient!"
@@ -395,7 +395,7 @@ def test_inspection_ui_and_lifecycle(parser, move_payload, weapon_payload, phys_
     from validations.render_game_state import generate_interactive_html
     from validations.inspect_gamelog import inspect_trajectory_file
 
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8)
+    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, schema_version="v1")
     agent.eval()
 
     # 1. Test compute_ui_action_probabilities across Movement, Weapon, Physical

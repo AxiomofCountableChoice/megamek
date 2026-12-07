@@ -16,7 +16,8 @@ use crate::action_tree::{
     build_graph_and_action_tree, ActionTree, CachedBoardGraph, StateGraph, ACTION_FEAT_DIM,
     EDGE_TYPE_NAMES, HEX_FEAT_DIM, UNIT_FEAT_DIM, WEAPON_FEAT_DIM,
 };
-use crate::board::Board;
+use crate::board::{Board, Hex};
+use crate::bot::{choose_bot_action_path_with_profile, BotProfile};
 use crate::combat::{
     calc_weapon_to_hit, resolve_firing_batch, resolve_weapon_attack, WeaponAttackRequest,
 };
@@ -28,8 +29,8 @@ use crate::physical::{
     calc_physical_to_hit, resolve_physical_batch, PhysicalAttackRequest,
 };
 use crate::rng::{FastRng, RngSource, TapeRng};
-use crate::state::GameState;
-use crate::types::{Coords, Facing, Location, MoveMode, PhysicalKind};
+use crate::state::{GameState, MacroAction, PendingWeaponAttack};
+use crate::types::{Coords, Facing, Location, MoveMode, Phase, PhysicalKind};
 use crate::unit::Unit;
 
 /// Sample a valid terminal path through `tree` uniformly at random (enforcing bijection guard).
@@ -246,6 +247,23 @@ impl BattleTechEnv {
         sample_valid_path_rust(&self.cur_tree, &mut self.rng)
     }
 
+    #[pyo3(signature = (temperature=0.0, profile="princess"))]
+    fn bot_action_path(&mut self, temperature: f32, profile: &str) -> PyResult<Vec<usize>> {
+        let prof = BotProfile::parse_str(profile).map_err(PyValueError::new_err)?;
+        Ok(choose_bot_action_path_with_profile(
+            &self.state,
+            &self.cur_tree,
+            &mut self.rng,
+            temperature,
+            prof,
+        ))
+    }
+
+    fn set_shaping_weights(&mut self, bv_weight: f32, tp_weight: f32) {
+        self.state.bv_weight = bv_weight;
+        self.state.tp_weight = tp_weight;
+    }
+
     fn step_action_path<'py>(
         &mut self,
         py: Python<'py>,
@@ -297,6 +315,9 @@ struct EnvWorker {
     cur_graph: StateGraph,
     cur_tree: ActionTree,
     episodes_completed: usize,
+    /// In-memory mid-game PSI snapshot ring buffer `(board_idx, GameState)`
+    psi_pool: Vec<(usize, GameState)>,
+    psi_cursor: usize,
 }
 
 /// Multi-threaded vectorized BattleTech environment powered by `rayon`.
@@ -306,17 +327,45 @@ pub struct VecBattleTechEnv {
     mechs: Vec<Arc<(MechTemplate, String)>>,
     team_size: usize,
     max_rounds: u16,
+    bv_weight: f32,
+    tp_weight: f32,
+    psi_prob: f32,
+    psi_max_pool: usize,
+    bot_profile: BotProfile,
     workers: Vec<EnvWorker>,
 }
 
 impl VecBattleTechEnv {
+    #[allow(clippy::too_many_arguments)]
     fn reset_worker(
         worker: &mut EnvWorker,
         boards: &[Arc<(Board, String, CachedBoardGraph)>],
         mechs: &[Arc<(MechTemplate, String)>],
         team_size: usize,
         max_rounds: u16,
+        bv_weight: f32,
+        tp_weight: f32,
+        psi_prob: f32,
     ) {
+        let use_psi = psi_prob > 0.0
+            && !worker.psi_pool.is_empty()
+            && (worker.rng.random_int(10_000) as f32 / 10_000.0) < psi_prob;
+
+        if use_psi {
+            let pick = worker.rng.random_int(worker.psi_pool.len() as u32) as usize;
+            let (bi, snap) = &worker.psi_pool[pick];
+            worker.board_idx = *bi;
+            worker.state = snap.clone();
+            worker.state.bv_weight = bv_weight;
+            worker.state.tp_weight = tp_weight;
+            let b_arc = &boards[*bi];
+            let (g, t) =
+                build_graph_and_action_tree(&worker.state, &b_arc.2, worker.state.active_player);
+            worker.cur_graph = g;
+            worker.cur_tree = t;
+            return;
+        }
+
         let bi = worker.rng.random_int(boards.len() as u32) as usize;
         worker.board_idx = bi;
         worker.team0_indices.clear();
@@ -341,10 +390,72 @@ impl VecBattleTechEnv {
             false,
             &mut worker.rng,
         );
+        worker.state.bv_weight = bv_weight;
+        worker.state.tp_weight = tp_weight;
         let (g, t) =
             build_graph_and_action_tree(&worker.state, &b_arc.2, worker.state.active_player);
         worker.cur_graph = g;
         worker.cur_tree = t;
+    }
+
+    fn maybe_store_psi(worker: &mut EnvWorker, psi_max_pool: usize) {
+        if psi_max_pool == 0 || worker.state.done || worker.state.round < 2 {
+            return;
+        }
+        // Only store competitive mid-game states (both sides still in contention)
+        if worker.state.round + 2 < worker.state.max_rounds && worker.rng.random_int(12) == 0 {
+            let cur = worker.state.team_surviving_bv();
+            let r0 = cur[0] / worker.state.initial_team_bv[0].max(1.0);
+            let r1 = cur[1] / worker.state.initial_team_bv[1].max(1.0);
+            if (r0 - r1).abs() > 0.30 || r0 < 0.25 || r1 < 0.25 {
+                return;
+            }
+            let entry = (worker.board_idx, worker.state.clone());
+            if worker.psi_pool.len() < psi_max_pool {
+                worker.psi_pool.push(entry);
+            } else {
+                let idx = worker.psi_cursor % psi_max_pool;
+                worker.psi_pool[idx] = entry;
+                worker.psi_cursor = worker.psi_cursor.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Advance intervening opponent turns using the native Rust tactical heuristic bot until it
+    /// is `policy_side`'s turn again (or the game ends). Returns accumulated policy-side reward.
+    fn advance_bot_turns(
+        worker: &mut EnvWorker,
+        boards: &[Arc<(Board, String, CachedBoardGraph)>],
+        policy_side: u8,
+        bot_temperature: f32,
+        bot_profile: BotProfile,
+    ) -> Result<f32, String> {
+        let mut accum_r = 0.0f32;
+        let mut guard = 0usize;
+        while !worker.state.done && worker.state.active_player != policy_side && guard < 128 {
+            let bot_path = choose_bot_action_path_with_profile(
+                &worker.state,
+                &worker.cur_tree,
+                &mut worker.rng,
+                bot_temperature,
+                bot_profile,
+            );
+            let act = worker.cur_tree.decode_path(&bot_path)?;
+            let out = worker.state.apply_macro_action(act, &mut worker.rng)?;
+            accum_r += out.rewards[policy_side as usize];
+            if !worker.state.done {
+                let b_arc = &boards[worker.board_idx];
+                let (g, t) = build_graph_and_action_tree(
+                    &worker.state,
+                    &b_arc.2,
+                    worker.state.active_player,
+                );
+                worker.cur_graph = g;
+                worker.cur_tree = t;
+            }
+            guard += 1;
+        }
+        Ok(accum_r)
     }
 }
 
@@ -425,6 +536,8 @@ impl VecBattleTechEnv {
                     cur_graph,
                     cur_tree,
                     episodes_completed: 0,
+                    psi_pool: Vec::new(),
+                    psi_cursor: 0,
                 }
             })
             .collect();
@@ -434,6 +547,11 @@ impl VecBattleTechEnv {
             mechs,
             team_size,
             max_rounds,
+            bv_weight: 1.0,
+            tp_weight: 0.05,
+            psi_prob: 0.0,
+            psi_max_pool: 0,
+            bot_profile: BotProfile::Princess,
             workers,
         })
     }
@@ -442,14 +560,51 @@ impl VecBattleTechEnv {
         self.workers.len()
     }
 
+    fn active_players(&self) -> Vec<u8> {
+        self.workers.iter().map(|w| w.state.active_player).collect()
+    }
+
+    fn set_shaping_weights(&mut self, bv_weight: f32, tp_weight: f32) {
+        self.bv_weight = bv_weight;
+        self.tp_weight = tp_weight;
+        for w in &mut self.workers {
+            w.state.bv_weight = bv_weight;
+            w.state.tp_weight = tp_weight;
+        }
+    }
+
+    #[pyo3(signature = (psi_prob, max_pool=64))]
+    fn set_psi(&mut self, psi_prob: f32, max_pool: usize) {
+        self.psi_prob = psi_prob.clamp(0.0, 1.0);
+        self.psi_max_pool = max_pool;
+    }
+
+    fn psi_pool_sizes(&self) -> Vec<usize> {
+        self.workers.iter().map(|w| w.psi_pool.len()).collect()
+    }
+
+    fn set_bot_profile(&mut self, profile: &str) -> PyResult<()> {
+        self.bot_profile = BotProfile::parse_str(profile).map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    fn bot_profile(&self) -> &'static str {
+        self.bot_profile.as_str()
+    }
+
     fn reset_all<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let boards = &self.boards;
         let mechs = &self.mechs;
         let team_size = self.team_size;
         let max_rounds = self.max_rounds;
+        let bv_weight = self.bv_weight;
+        let tp_weight = self.tp_weight;
+        let psi_prob = self.psi_prob;
         py.allow_threads(|| {
             self.workers.par_iter_mut().for_each(|w| {
-                Self::reset_worker(w, boards, mechs, team_size, max_rounds);
+                Self::reset_worker(
+                    w, boards, mechs, team_size, max_rounds, bv_weight, tp_weight, psi_prob,
+                );
             });
         });
         let out = PyList::empty(py);
@@ -464,6 +619,198 @@ impl VecBattleTechEnv {
             .par_iter_mut()
             .map(|w| sample_valid_path_rust(&w.cur_tree, &mut w.rng))
             .collect()
+    }
+
+    #[pyo3(signature = (temperature=0.0, profile=None))]
+    fn bot_action_paths(
+        &mut self,
+        temperature: f32,
+        profile: Option<&str>,
+    ) -> PyResult<Vec<Vec<usize>>> {
+        let prof = match profile {
+            Some(p) => BotProfile::parse_str(p).map_err(PyValueError::new_err)?,
+            None => self.bot_profile,
+        };
+        Ok(self
+            .workers
+            .par_iter_mut()
+            .map(|w| {
+                choose_bot_action_path_with_profile(
+                    &w.state,
+                    &w.cur_tree,
+                    &mut w.rng,
+                    temperature,
+                    prof,
+                )
+            })
+            .collect())
+    }
+
+    /// Reset all `N` envs and immediately advance any leading bot turns so every returned
+    /// observation is guaranteed to have `active_player == policy_sides[i]`.
+    #[pyo3(signature = (policy_sides, bot_temperature=0.0))]
+    fn reset_vs_bot<'py>(
+        &mut self,
+        py: Python<'py>,
+        policy_sides: Vec<u8>,
+        bot_temperature: f32,
+    ) -> PyResult<Bound<'py, PyList>> {
+        if policy_sides.len() != self.workers.len() {
+            return Err(PyValueError::new_err(format!(
+                "Expected {} policy_sides, got {}",
+                self.workers.len(),
+                policy_sides.len()
+            )));
+        }
+        let boards = &self.boards;
+        let mechs = &self.mechs;
+        let team_size = self.team_size;
+        let max_rounds = self.max_rounds;
+        let bv_weight = self.bv_weight;
+        let tp_weight = self.tp_weight;
+        let psi_prob = self.psi_prob;
+        let bot_profile = self.bot_profile;
+
+        let res: Vec<Result<(), String>> = py.allow_threads(|| {
+            self.workers
+                .par_iter_mut()
+                .zip(policy_sides.par_iter())
+                .map(|(w, &pside)| {
+                    loop {
+                        Self::reset_worker(
+                            w, boards, mechs, team_size, max_rounds, bv_weight, tp_weight, psi_prob,
+                        );
+                        Self::advance_bot_turns(w, boards, pside, bot_temperature, bot_profile)?;
+                        if !w.state.done {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })
+                .collect()
+        });
+        for r in res {
+            r.map_err(PyValueError::new_err)?;
+        }
+        let out = PyList::empty(py);
+        for w in &self.workers {
+            out.append(pack_observation(py, &w.state, &w.cur_graph, &w.cur_tree)?)?;
+        }
+        Ok(out)
+    }
+
+    /// Stationary-MDP vectorized step against the native Rust tactical heuristic bot:
+    /// applies each env's policy path, advances all intervening Rust-bot opponent turns inside
+    /// `rayon` (accumulating exact policy-side reward), auto-resets finished matches (with PSI
+    /// when enabled), and returns `(obs_list, policy_rewards[N], dones[N], winners[N])`.
+    #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (policy_paths, policy_sides, bot_temperature=0.0))]
+    fn step_batch_vs_bot<'py>(
+        &mut self,
+        py: Python<'py>,
+        policy_paths: Vec<Vec<usize>>,
+        policy_sides: Vec<u8>,
+        bot_temperature: f32,
+    ) -> PyResult<(
+        Bound<'py, PyList>,
+        Bound<'py, PyArray1<f32>>,
+        Bound<'py, PyArray1<bool>>,
+        Vec<Option<u8>>,
+    )> {
+        let n = self.workers.len();
+        if policy_paths.len() != n || policy_sides.len() != n {
+            return Err(PyValueError::new_err(format!(
+                "Expected {n} paths & policy_sides, got {} / {}",
+                policy_paths.len(),
+                policy_sides.len()
+            )));
+        }
+
+        let boards = &self.boards;
+        let mechs = &self.mechs;
+        let team_size = self.team_size;
+        let max_rounds = self.max_rounds;
+        let bv_weight = self.bv_weight;
+        let tp_weight = self.tp_weight;
+        let psi_prob = self.psi_prob;
+        let psi_max_pool = self.psi_max_pool;
+        let bot_profile = self.bot_profile;
+
+        let step_results: Vec<Result<(f32, bool, Option<u8>), String>> = py.allow_threads(|| {
+            self.workers
+                .par_iter_mut()
+                .zip(policy_paths.par_iter())
+                .zip(policy_sides.par_iter())
+                .map(|((w, path), &pside)| {
+                    let action = w.cur_tree.decode_path(path)?;
+                    let out = w.state.apply_macro_action(action, &mut w.rng)?;
+                    let mut total_r = out.rewards[pside as usize];
+                    let mut done = out.done;
+                    let mut winner = out.winner;
+
+                    if !done {
+                        Self::maybe_store_psi(w, psi_max_pool);
+                        let b_arc = &boards[w.board_idx];
+                        let (g, t) = build_graph_and_action_tree(
+                            &w.state,
+                            &b_arc.2,
+                            w.state.active_player,
+                        );
+                        w.cur_graph = g;
+                        w.cur_tree = t;
+
+                        // Advance all intervening bot opponent turns inside rayon
+                        let bot_r = Self::advance_bot_turns(
+                            w,
+                            boards,
+                            pside,
+                            bot_temperature,
+                            bot_profile,
+                        )?;
+                        total_r += bot_r;
+                        done = w.state.done;
+                        winner = w.state.winner;
+                    }
+
+                    if done {
+                        w.episodes_completed += 1;
+                        loop {
+                            Self::reset_worker(
+                                w, boards, mechs, team_size, max_rounds, bv_weight, tp_weight,
+                                psi_prob,
+                            );
+                            Self::advance_bot_turns(
+                                w,
+                                boards,
+                                pside,
+                                bot_temperature,
+                                bot_profile,
+                            )?;
+                            if !w.state.done {
+                                break;
+                            }
+                        }
+                    }
+                    Ok((total_r, done, winner))
+                })
+                .collect()
+        });
+
+        let mut rewards = Vec::with_capacity(n);
+        let mut dones = Vec::with_capacity(n);
+        let mut winners = Vec::with_capacity(n);
+        for res in step_results {
+            let (r, d, win) = res.map_err(PyValueError::new_err)?;
+            rewards.push(r);
+            dones.push(d);
+            winners.push(win);
+        }
+
+        let obs_list = PyList::empty(py);
+        for w in &self.workers {
+            obs_list.append(pack_observation(py, &w.state, &w.cur_graph, &w.cur_tree)?)?;
+        }
+        Ok((obs_list, rewards.into_pyarray(py), dones.into_pyarray(py), winners))
     }
 
     /// Step all `N` environments in parallel via `rayon` (releasing the GIL), auto-resetting
@@ -491,6 +838,10 @@ impl VecBattleTechEnv {
         let mechs = &self.mechs;
         let team_size = self.team_size;
         let max_rounds = self.max_rounds;
+        let bv_weight = self.bv_weight;
+        let tp_weight = self.tp_weight;
+        let psi_prob = self.psi_prob;
+        let psi_max_pool = self.psi_max_pool;
 
         let step_results: Vec<Result<([f32; 2], bool, Option<u8>), String>> = py.allow_threads(|| {
             self.workers
@@ -501,8 +852,11 @@ impl VecBattleTechEnv {
                     let out = w.state.apply_macro_action(action, &mut w.rng)?;
                     if out.done {
                         w.episodes_completed += 1;
-                        Self::reset_worker(w, boards, mechs, team_size, max_rounds);
+                        Self::reset_worker(
+                            w, boards, mechs, team_size, max_rounds, bv_weight, tp_weight, psi_prob,
+                        );
                     } else {
+                        Self::maybe_store_psi(w, psi_max_pool);
                         let b_arc = &boards[w.board_idx];
                         let (g, t) =
                             build_graph_and_action_tree(&w.state, &b_arc.2, w.state.active_player);
@@ -543,6 +897,9 @@ impl VecBattleTechEnv {
         let mechs = &self.mechs;
         let team_size = self.team_size;
         let max_rounds = self.max_rounds;
+        let bv_weight = self.bv_weight;
+        let tp_weight = self.tp_weight;
+        let psi_prob = self.psi_prob;
         let total_eps: usize = py.allow_threads(|| {
             self.workers
                 .par_iter_mut()
@@ -555,7 +912,66 @@ impl VecBattleTechEnv {
                         if out.done {
                             eps += 1;
                             w.episodes_completed += 1;
-                            Self::reset_worker(w, boards, mechs, team_size, max_rounds);
+                            Self::reset_worker(
+                                w, boards, mechs, team_size, max_rounds, bv_weight, tp_weight,
+                                psi_prob,
+                            );
+                        } else {
+                            let b_arc = &boards[w.board_idx];
+                            let (g, t) = build_graph_and_action_tree(
+                                &w.state,
+                                &b_arc.2,
+                                w.state.active_player,
+                            );
+                            w.cur_graph = g;
+                            w.cur_tree = t;
+                        }
+                    }
+                    eps
+                })
+                .sum()
+        });
+        (self.workers.len() * steps_per_env, total_eps)
+    }
+
+    /// Pure Rust `rayon` tactical heuristic bot vs bot throughput benchmark.
+    #[pyo3(signature = (steps_per_env, temperature=0.0))]
+    fn bench_bot_rollout(
+        &mut self,
+        py: Python<'_>,
+        steps_per_env: usize,
+        temperature: f32,
+    ) -> (usize, usize) {
+        let boards = &self.boards;
+        let mechs = &self.mechs;
+        let team_size = self.team_size;
+        let max_rounds = self.max_rounds;
+        let bv_weight = self.bv_weight;
+        let tp_weight = self.tp_weight;
+        let psi_prob = self.psi_prob;
+        let bot_profile = self.bot_profile;
+        let total_eps: usize = py.allow_threads(|| {
+            self.workers
+                .par_iter_mut()
+                .map(|w| {
+                    let mut eps = 0usize;
+                    for _ in 0..steps_per_env {
+                        let path = choose_bot_action_path_with_profile(
+                            &w.state,
+                            &w.cur_tree,
+                            &mut w.rng,
+                            temperature,
+                            bot_profile,
+                        );
+                        let action = w.cur_tree.decode_path(&path).unwrap();
+                        let out = w.state.apply_macro_action(action, &mut w.rng).unwrap();
+                        if out.done {
+                            eps += 1;
+                            w.episodes_completed += 1;
+                            Self::reset_worker(
+                                w, boards, mechs, team_size, max_rounds, bv_weight, tp_weight,
+                                psi_prob,
+                            );
                         } else {
                             let b_arc = &boards[w.board_idx];
                             let (g, t) = build_graph_and_action_tree(
@@ -704,6 +1120,20 @@ fn hydrate_unit(board: &Board, v: &serde_json::Value) -> Result<Unit, String> {
                 }
             }
         }
+    }
+    if let Some(d) = v.get("destroyed").and_then(|b| b.as_bool()) {
+        if d {
+            u.destroyed = true;
+        }
+    }
+    if let Some(hm) = v.get("has_moved_phase").and_then(|b| b.as_bool()) {
+        u.has_moved_phase = hm;
+    }
+    if let Some(hf) = v.get("has_fired_phase").and_then(|b| b.as_bool()) {
+        u.has_fired_phase = hf;
+    }
+    if let Some(hp) = v.get("has_physical_phase").and_then(|b| b.as_bool()) {
+        u.has_physical_phase = hp;
     }
     Ok(u)
 }
@@ -1088,6 +1518,348 @@ fn run_monte_carlo_salvo_json(
     serde_json::to_string(&out).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+/// Fast `rayon`-parallel head-to-head matchup comparing two `BotProfile` heuristics.
+/// Returns JSON `{matches, wins_a, wins_b, draws, win_rate_a, avg_rounds, total_steps, steps_per_sec}`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (board_paths, mech_paths, num_matches=128, team_size=2, profile_a="princess", profile_b="legacy", mirror=true, seed=42, max_rounds=30))]
+fn bench_bot_matchup_json(
+    py: Python<'_>,
+    board_paths: Vec<String>,
+    mech_paths: Vec<String>,
+    num_matches: usize,
+    team_size: usize,
+    profile_a: &str,
+    profile_b: &str,
+    mirror: bool,
+    seed: u64,
+    max_rounds: u16,
+) -> PyResult<String> {
+    let pa = BotProfile::parse_str(profile_a).map_err(PyValueError::new_err)?;
+    let pb = BotProfile::parse_str(profile_b).map_err(PyValueError::new_err)?;
+    if mech_paths.is_empty() {
+        return Err(PyValueError::new_err("mech_paths must be non-empty"));
+    }
+    let mut boards = Vec::new();
+    if board_paths.is_empty() {
+        let b = Board::new_clear(16, 17);
+        let c = CachedBoardGraph::from_board(&b);
+        boards.push(Arc::new((b, String::new(), c)));
+    } else {
+        for bp in board_paths {
+            let b = Board::from_file(&bp).map_err(PyValueError::new_err)?;
+            let c = CachedBoardGraph::from_board(&b);
+            boards.push(Arc::new((b, bp, c)));
+        }
+    }
+    let mut mechs = Vec::new();
+    for mp in mech_paths {
+        let tpl = MechTemplate::from_file(&mp).map_err(PyValueError::new_err)?;
+        mechs.push(Arc::new((tpl, mp)));
+    }
+
+    let t0 = std::time::Instant::now();
+    let outcomes: Vec<(Option<u8>, u8, u16, usize)> = py.allow_threads(|| {
+        (0..num_matches)
+            .into_par_iter()
+            .map(|m| {
+                // Pair even/odd seeds identically with swapped sides so side bias cancels cleanly!
+                let pair_id = (m / 2) as u64;
+                let a_side = (m % 2) as u8;
+                let mut setup_rng = FastRng::from_seed(
+                    seed.wrapping_add(pair_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                );
+                let bi = setup_rng.random_int(boards.len() as u32) as usize;
+                let mut t0_vec = Vec::with_capacity(team_size);
+                let mut t1_vec = Vec::with_capacity(team_size);
+                for _ in 0..team_size {
+                    let m0 = setup_rng.random_int(mechs.len() as u32) as usize;
+                    let m1 = if mirror {
+                        m0
+                    } else {
+                        setup_rng.random_int(mechs.len() as u32) as usize
+                    };
+                    t0_vec.push((mechs[m0].0.clone(), mechs[m0].1.clone()));
+                    t1_vec.push((mechs[m1].0.clone(), mechs[m1].1.clone()));
+                }
+                let mut rng = FastRng::from_seed(
+                    seed.wrapping_add((m as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                );
+                let b_arc = &boards[bi];
+                let (team0, team1) = if a_side == 0 {
+                    (&t0_vec, &t1_vec)
+                } else {
+                    (&t1_vec, &t0_vec)
+                };
+                let mut state = GameState::new_skirmish(
+                    b_arc.0.clone(),
+                    b_arc.1.clone(),
+                    team0,
+                    team1,
+                    max_rounds,
+                    false,
+                    &mut rng,
+                );
+                let mut steps = 0usize;
+                while !state.done && steps < 800 {
+                    let (_, tree) =
+                        build_graph_and_action_tree(&state, &b_arc.2, state.active_player);
+                    let prof = if state.active_player == a_side { pa } else { pb };
+                    let path =
+                        choose_bot_action_path_with_profile(&state, &tree, &mut rng, 0.0, prof);
+                    let act = tree.decode_path(&path).unwrap();
+                    state.apply_macro_action(act, &mut rng).unwrap();
+                    steps += 1;
+                }
+                (state.winner, a_side, state.round, steps)
+            })
+            .collect()
+    });
+    let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+
+    let mut wins_a = 0usize;
+    let mut wins_b = 0usize;
+    let mut draws = 0usize;
+    let mut rounds_sum = 0u64;
+    let mut steps_sum = 0usize;
+    for (w, a_side, rnd, st) in outcomes {
+        rounds_sum += rnd as u64;
+        steps_sum += st;
+        match w {
+            Some(s) if s == a_side => wins_a += 1,
+            Some(_) => wins_b += 1,
+            None => draws += 1,
+        }
+    }
+    let out = serde_json::json!({
+        "matches": num_matches,
+        "profile_a": pa.as_str(),
+        "profile_b": pb.as_str(),
+        "team_size": team_size,
+        "mirror": mirror,
+        "wins_a": wins_a,
+        "wins_b": wins_b,
+        "draws": draws,
+        "win_rate_a": wins_a as f64 / (num_matches.max(1) as f64),
+        "score_rate_a": (wins_a as f64 + 0.5 * draws as f64) / (num_matches.max(1) as f64),
+        "avg_rounds": rounds_sum as f64 / (num_matches.max(1) as f64),
+        "total_steps": steps_sum,
+        "steps_per_sec": steps_sum as f64 / elapsed,
+    });
+    serde_json::to_string(&out).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// Evaluate our exact compiled Rust tactical bot directly on a live MegaMek game snapshot
+/// (serialized by `ParityStateSerializer` + `RLDataPipeline` `TOPOLOGY` hex array) so `bot.rs`
+/// can play directly against real headless MegaMek Princess via `RLBotClient`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (width, height, hexes_json, units_json, phase_str, active_player, selectable_ids, pending_attacks_json="[]", temperature=0.0, profile="princess", seed=42))]
+fn choose_bot_action_from_parity_json(
+    width: u16,
+    height: u16,
+    hexes_json: &str,
+    units_json: &str,
+    phase_str: &str,
+    active_player: u8,
+    selectable_ids: Vec<u32>,
+    pending_attacks_json: &str,
+    temperature: f32,
+    profile: &str,
+    seed: u64,
+) -> PyResult<String> {
+    let prof = BotProfile::parse_str(profile).map_err(PyValueError::new_err)?;
+    let raw_hexes: Vec<Vec<f32>> =
+        serde_json::from_str(hexes_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let expected = (width as usize) * (height as usize);
+    if raw_hexes.len() != expected {
+        return Err(PyValueError::new_err(format!(
+            "Expected {expected} hexes for {width}x{height}, got {}",
+            raw_hexes.len()
+        )));
+    }
+    let mut hexes = Vec::with_capacity(expected);
+    for h in &raw_hexes {
+        let elev = h.first().copied().unwrap_or(0.0).round() as i8;
+        let woods = h.get(1).copied().unwrap_or(0.0).round().clamp(0.0, 3.0) as u8;
+        let water = h.get(2).copied().unwrap_or(0.0).round().clamp(0.0, 4.0) as u8;
+        let pavement = h.get(3).copied().unwrap_or(0.0) > 0.5;
+        let rough = h.get(5).copied().unwrap_or(0.0) > 0.5;
+        hexes.push(Hex {
+            elev,
+            woods,
+            foliage_elev: if woods > 0 { 2 } else { 0 },
+            water,
+            rough,
+            pavement,
+            road: false,
+            road_exits: 0,
+            has_unsupported_terrain: false,
+        });
+    }
+    let mean_elev = if hexes.is_empty() {
+        0.0
+    } else {
+        hexes.iter().map(|hx| hx.elev as f32).sum::<f32>() / (hexes.len() as f32)
+    };
+    let board = Board {
+        width,
+        height,
+        hexes,
+        is_clean_v1: true,
+        mean_elev,
+    };
+    let cached = CachedBoardGraph::from_board(&board);
+
+    let uv: Vec<serde_json::Value> =
+        serde_json::from_str(units_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let mut units = Vec::with_capacity(uv.len());
+    for v in &uv {
+        let mut u = hydrate_unit(&board, v).map_err(PyValueError::new_err)?;
+        // Enforce exact selectable set reported by live MegaMek
+        if u.player == active_player {
+            let is_sel = selectable_ids.contains(&u.id);
+            match phase_str.to_ascii_uppercase().as_str() {
+                "MOVEMENT" | "MOVEMENT_INFERENCE" => u.has_moved_phase = !is_sel,
+                "FIRING" | "WEAPON_INFERENCE" => u.has_fired_phase = !is_sel,
+                "PHYSICAL" | "PHYSICAL_INFERENCE" => u.has_physical_phase = !is_sel,
+                _ => {}
+            }
+        }
+        units.push(u);
+    }
+
+    let phase = match phase_str.to_ascii_uppercase().as_str() {
+        "MOVEMENT" | "MOVEMENT_INFERENCE" => Phase::Movement,
+        "FIRING" | "WEAPON_INFERENCE" => Phase::Firing,
+        "PHYSICAL" | "PHYSICAL_INFERENCE" => Phase::Physical,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unsupported phase '{other}'"
+            )));
+        }
+    };
+
+    let mut pending_weapon_attacks = Vec::new();
+    let pv: Vec<serde_json::Value> = serde_json::from_str(pending_attacks_json)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    for a in &pv {
+        if let (Some(aid), Some(tid), Some(widx)) = (
+            a.get("attacker_id").and_then(|n| n.as_u64()),
+            a.get("target_id").and_then(|n| n.as_u64()),
+            a.get("weapon_idx").and_then(|n| n.as_u64()),
+        ) {
+            pending_weapon_attacks.push(PendingWeaponAttack {
+                attacker_id: aid as u32,
+                target_id: tid as u32,
+                weapon_idx: widx as usize,
+                is_secondary: a
+                    .get("is_secondary")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false),
+                other_arm_fired_while_prone: false,
+            });
+        }
+    }
+
+    let mut rng = FastRng::from_seed(seed);
+    let mut state = GameState::new(board, "live_megamek".to_string(), units, 30, false, &mut rng);
+    state.phase = phase;
+    state.active_player = active_player;
+    state.pending_weapon_attacks = pending_weapon_attacks;
+    // Restore per-unit phase flags after `GameState::new` rolled Round 1 start
+    for v in &uv {
+        if let Some(id) = v.get("id").and_then(|n| n.as_u64()).map(|n| n as u32) {
+            if let Some(ui) = state.unit_index(id) {
+                if let Some(hm) = v.get("has_moved_phase").and_then(|b| b.as_bool()) {
+                    state.units[ui].has_moved_phase = hm;
+                }
+                if let Some(hf) = v.get("has_fired_phase").and_then(|b| b.as_bool()) {
+                    state.units[ui].has_fired_phase = hf;
+                }
+                if let Some(hp) = v.get("has_physical_phase").and_then(|b| b.as_bool()) {
+                    state.units[ui].has_physical_phase = hp;
+                }
+                if state.units[ui].player == active_player {
+                    let is_sel = selectable_ids.contains(&id);
+                    match phase {
+                        Phase::Movement => state.units[ui].has_moved_phase = !is_sel,
+                        Phase::Firing => state.units[ui].has_fired_phase = !is_sel,
+                        Phase::Physical => state.units[ui].has_physical_phase = !is_sel,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let (_, tree) = build_graph_and_action_tree(&state, &cached, active_player);
+    if tree.num_nodes == 0 {
+        return Ok(serde_json::json!({"kind": "pass", "unit_id": selectable_ids.first().copied().unwrap_or(0)}).to_string());
+    }
+    let path = choose_bot_action_path_with_profile(&state, &tree, &mut rng, temperature, prof);
+    let action = tree
+        .decode_path(&path)
+        .map_err(PyValueError::new_err)?;
+
+    let out = match action {
+        MacroAction::Move {
+            unit_id,
+            dest,
+            final_facing,
+            mp_used,
+            hexes_moved,
+            mode,
+            ends_prone,
+            ..
+        } => serde_json::json!({
+            "kind": "move",
+            "unit_id": unit_id,
+            "dest_x": dest.x,
+            "dest_y": dest.y,
+            "final_facing": final_facing.as_u8(),
+            "mp_used": mp_used,
+            "hexes_moved": hexes_moved,
+            "mode": mode.as_megamek_str(),
+            "ends_prone": ends_prone,
+        }),
+        MacroAction::Fire {
+            unit_id,
+            torso_twist,
+            primary_target,
+            weapon_targets,
+            ..
+        } => serde_json::json!({
+            "kind": "fire",
+            "unit_id": unit_id,
+            "twist": torso_twist,
+            "primary_target": primary_target,
+            "attacks": weapon_targets.into_iter().map(|(wi, tid)| serde_json::json!({"weapon_idx": wi, "target_id": tid})).collect::<Vec<_>>(),
+        }),
+        MacroAction::Physical {
+            unit_id,
+            target_id,
+            kind,
+        } => serde_json::json!({
+            "kind": "physical",
+            "unit_id": unit_id,
+            "target_id": target_id,
+            "attack_type": kind.map(|k| match k {
+                PhysicalKind::PunchLeft => "punch_left",
+                PhysicalKind::PunchRight => "punch_right",
+                PhysicalKind::KickLeft => "kick_left",
+                PhysicalKind::KickRight => "kick_right",
+                PhysicalKind::Push => "push",
+            }),
+        }),
+        MacroAction::Pass { unit_id } => serde_json::json!({
+            "kind": "pass",
+            "unit_id": unit_id,
+        }),
+    };
+    Ok(out.to_string())
+}
+
 #[pymodule]
 pub fn rust_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BattleTechEnv>()?;
@@ -1103,5 +1875,7 @@ pub fn rust_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resolve_firing_atomic_json, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_physical_atomic_json, m)?)?;
     m.add_function(wrap_pyfunction!(run_monte_carlo_salvo_json, m)?)?;
+    m.add_function(wrap_pyfunction!(bench_bot_matchup_json, m)?)?;
+    m.add_function(wrap_pyfunction!(choose_bot_action_from_parity_json, m)?)?;
     Ok(())
 }

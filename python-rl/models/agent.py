@@ -1,65 +1,105 @@
+import math
+import numpy as np
 import torch
 import torch.nn as nn
-from models.encoder import MegaMekHGTEncoder
+
 from models.actor import ActionConditionedPointer
+from models.encoder import MegaMekHGTEncoder
 from state_parser import StateParser
 
 
 class MegaMekAgent(nn.Module):
     """
-    Main IMPALA Actor-Critic Module defined in ARCHITECTURE.md (Sections 3c & 3d).
-    Contains:
-      - The HGT + Perceiver Spatial Encoder.
-      - The Value Ensemble (E=8 by default for Epistemic Exploration).
-      - The Autoregressive Pointer Decoder (Action head) operating over the
-        Unified Hierarchical Action Tree on HeteroData['action'].
+    v2 Actor-Critic Architecture defined in ARCHITECTURE.md §2:
+      - Multi-Stage Pre-Norm Residual HGT + Interstitial Full-Board Perceiver Read-Process-Write
+        Encoder producing both macro summary `z_global` and fixed 33-token Actor Memory `M_t`.
+      - Bootstrapped Epistemic Value Ensemble (`E = 8` independent MLP heads over `z_global`).
+      - 3-Slot ActionMLP + 2-Layer Causal `nn.TransformerDecoder` Pointer Actor over `M_t`,
+        operating over the v2 Canonical Weapon-Ordered Action Tree (with `last_primary_capable_slot`
+        1-to-1 bijection guard and dynamic committed heat injection).
     """
 
-    def __init__(self, hidden_dim=128, ensemble_size=8, action_feature_dim=12):
+    def __init__(
+        self,
+        hidden_dim: int = 128,
+        ensemble_size: int = 8,
+        action_feature_dim: int | None = None,
+        num_latent_queries: int = 32,
+        hgt_stages: tuple[int, ...] = (4, 2),
+        num_heads: int = 4,
+        num_process_layers: int = 2,
+        num_decoder_layers: int = 2,
+        feature_dims=None,
+        context_dim: int | None = None,
+        schema_version: str = "v2",
+    ):
         super().__init__()
-        num_latent_queries = 32
+        self.hidden_dim = hidden_dim
+        self.ensemble_size = ensemble_size
+        self.schema_version = schema_version
+
+        if action_feature_dim is None:
+            action_feature_dim = 12 if schema_version == "v1" else 16
+        self.action_feature_dim = int(action_feature_dim)
+
         self.encoder = MegaMekHGTEncoder(
-            hidden_dim=hidden_dim, num_latent_queries=num_latent_queries, num_layers=4
+            hidden_dim=hidden_dim,
+            feature_dims=feature_dims,
+            context_dim=context_dim,
+            num_latent_queries=num_latent_queries,
+            hgt_stages=hgt_stages,
+            num_heads=num_heads,
+            num_process_layers=num_process_layers,
+            schema_version=schema_version,
         )
 
-        # 1. Epistemic Value Ensemble (Critic)
-        # Branching from z (dim = (num_latent_queries * hidden_dim) + hidden_dim)
-        latent_dim = (num_latent_queries * hidden_dim) + hidden_dim
+        # 1. Bootstrapped Epistemic Value Ensemble (E independent MLP heads over z_global)
+        latent_dim = self.encoder.latent_dim
+        self.ensembles = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(latent_dim),
+                    nn.Linear(latent_dim, hidden_dim),
+                    nn.GELU(),
+                    nn.Linear(hidden_dim, 1),
+                )
+                for _ in range(ensemble_size)
+            ]
+        )
 
-        self.ensembles = nn.ModuleList([
-            nn.Sequential(
-                nn.Linear(latent_dim, hidden_dim),
-                nn.ReLU(),
-                nn.Linear(hidden_dim, 1),
-            )
-            for _ in range(ensemble_size)
-        ])
-
-        # 2. Autoregressive Transformer Decoder (Teacher Forcing & Action Scoring)
+        # 2. Latent-Memory Autoregressive Pointer Actor (3-slot ActionMLP + 2-layer TransformerDecoder)
         self.actor_pointer = ActionConditionedPointer(
             hidden_dim=hidden_dim,
-            action_feature_dim=action_feature_dim,
-            latent_dim=latent_dim,
+            action_feature_dim=self.action_feature_dim,
+            num_heads=num_heads,
+            num_decoder_layers=num_decoder_layers,
         )
 
-    def compute_values(self, z, return_all=False):
-        """
-        Computes the V-Trace Value Ensembles (Section 2c).
-        """
-        v_preds = torch.stack([critic(z) for critic in self.ensembles], dim=-1)
-        # v_preds shape: [batch, 1, E]
-        v_mean = v_preds.mean(dim=-1)
-        v_var = v_preds.var(dim=-1, unbiased=False)
+    def compute_values(self, z: torch.Tensor, return_all: bool = False):
+        """Evaluate all E=8 Critic heads -> `(v_mean, v_var)` or `(v_mean, v_var, v_preds[B, E])`."""
+        v_preds = torch.stack([critic(z) for critic in self.ensembles], dim=-1)  # (B, 1, E)
+        v_mean = v_preds.mean(dim=-1)  # (B, 1)
+        v_var = v_preds.var(dim=-1, unbiased=False)  # (B, 1)
         if return_all:
             return v_mean, v_var, v_preds.squeeze(1)
         return v_mean, v_var
 
     @staticmethod
-    def _get_valid_step_mask(parent_idx, next_parent_idx, exclusivity_group, chosen_seq_indices):
+    def _get_valid_step_mask(
+        parent_idx: torch.Tensor,
+        next_parent_idx: torch.Tensor,
+        exclusivity_group: torch.Tensor | None,
+        chosen_seq_indices,
+        is_last_primary_slot: torch.Tensor | None = None,
+        hits_primary_target: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
-        Phase-agnostic topological mask computation over the Unified Hierarchical Action Tree.
-        Returns a boolean tensor of shape (num_actions,) indicating which action nodes are
-        valid candidates at step k = len(chosen_seq_indices).
+        Phase-agnostic topological mask computation over the Canonical Action Tree:
+          - Enforces `parent_idx == active_parent` (`-1` at root, `-2` at terminal leaf).
+          - Enforces v2 `last_primary_capable_slot` 1-to-1 bijection guard: if zero shots have
+            fired at the primary target upon reaching `is_last_primary_slot`, masks out
+            `WEAPON_SKIP` and secondary targets (`~hits_primary_target`).
+          - Retains v1 `exclusivity_group` pruning when `exclusivity_group >= 0` is present.
         """
         num_actions = parent_idx.size(0)
         device = parent_idx.device
@@ -75,189 +115,702 @@ class MegaMekAgent(nn.Module):
 
         active_parent = int(next_parent_idx[last_idx].item())
         if active_parent == -2:
-            # Terminal leaf reached
             return torch.zeros(num_actions, dtype=torch.bool, device=device)
 
         valid_mask = (parent_idx == active_parent).clone()
         if not valid_mask.any():
             return valid_mask
 
-        used_groups = set()
-        for idx in chosen_seq_indices:
-            eg = int(exclusivity_group[int(idx)].item())
-            if eg >= 0:
-                used_groups.add(eg)
+        # v2 Canonical Weapon-Ordered 1-to-1 Bijection Guard
+        if is_last_primary_slot is not None and hits_primary_target is not None:
+            shots_on_primary = 0
+            for idx in chosen_seq_indices:
+                if bool(hits_primary_target[int(idx)].item()):
+                    shots_on_primary += 1
+            if shots_on_primary == 0:
+                valid_mask = valid_mask & ~(is_last_primary_slot & (~hits_primary_target))
 
-        if used_groups:
-            candidate_indices = torch.where(valid_mask)[0].tolist()
-            for c in candidate_indices:
-                eg_c = int(exclusivity_group[c].item())
-                if eg_c >= 0 and eg_c in used_groups:
-                    valid_mask[c] = False
-                elif int(next_parent_idx[c].item()) == c:
-                    # Internal branch node (e.g. SELECT_TARGET): prune if all children are exhausted
-                    child_mask = parent_idx == c
-                    if child_mask.any():
-                        child_egs = exclusivity_group[child_mask].tolist()
-                        if all(eg >= 0 and eg in used_groups for eg in child_egs):
-                            valid_mask[c] = False
+        # v1 Legacy exclusivity-group pruning (no-op when all entries are -1)
+        if exclusivity_group is not None and exclusivity_group.numel() == num_actions:
+            used_groups = set()
+            for idx in chosen_seq_indices:
+                eg = int(exclusivity_group[int(idx)].item())
+                if eg >= 0:
+                    used_groups.add(eg)
+            if used_groups:
+                candidate_indices = torch.where(valid_mask)[0].tolist()
+                for c in candidate_indices:
+                    eg_c = int(exclusivity_group[c].item())
+                    if eg_c >= 0 and eg_c in used_groups:
+                        valid_mask[c] = False
+                    elif int(next_parent_idx[c].item()) == c:
+                        child_mask = parent_idx == c
+                        if child_mask.any():
+                            child_egs = exclusivity_group[child_mask].tolist()
+                            if all(eg >= 0 and eg in used_groups for eg in child_egs):
+                                valid_mask[c] = False
 
         return valid_mask
 
+    @staticmethod
+    def _compute_history_heat_feats(
+        seq_indices,
+        weapon_heat_delta: torch.Tensor | None,
+        source_unit_idx: torch.Tensor | None,
+        unit_x_graph: torch.Tensor | None,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """
+        Compute exact 2-dim dynamic committed heat covariates for each chosen prefix step:
+          `[committed_heat / 30.0, unit_heat_norm + committed_heat / 30.0 - heat_cap_norm]`
+        Returns `(len(seq_indices), 2)` tensor on `device`, or `None` if `weapon_heat_delta` is absent.
+        """
+        if weapon_heat_delta is None or not seq_indices:
+            return None
+
+        unit_heat_norm = 0.0
+        unit_cap_norm = 0.0
+        if (
+            source_unit_idx is not None
+            and unit_x_graph is not None
+            and unit_x_graph.size(0) > 0
+            and unit_x_graph.size(1) >= 9
+        ):
+            src_u = int(source_unit_idx[int(seq_indices[0])].item())
+            if 0 <= src_u < unit_x_graph.size(0):
+                # schema/v2_schema.json unit feature indices 7 (heat/30) and 8 (heat_capacity/30)
+                unit_heat_norm = float(unit_x_graph[src_u, 7].item())
+                unit_cap_norm = float(unit_x_graph[src_u, 8].item())
+
+        rows = []
+        committed = 0.0
+        for idx in seq_indices:
+            committed += float(weapon_heat_delta[int(idx)].item())
+            c_norm = committed / 30.0
+            rows.append((c_norm, unit_heat_norm + c_norm - unit_cap_norm))
+        return torch.tensor(rows, dtype=torch.float32, device=device)
+
+    @staticmethod
+    def _graph_slice_bounds(store, b: int, total_n: int):
+        if hasattr(store, "ptr") and store.ptr is not None and store.ptr.numel() > b + 1:
+            return int(store.ptr[b].item()), int(store.ptr[b + 1].item())
+        if hasattr(store, "batch") and store.batch is not None:
+            idx = torch.where(store.batch == b)[0]
+            if idx.numel() == 0:
+                return 0, 0
+            return int(idx[0].item()), int(idx[-1].item()) + 1
+        return 0, total_n
+
     def _score_step(
         self,
-        z,
-        e_actions,
+        memory: torch.Tensor,
+        e_actions: torch.Tensor,
         hetero_data,
-        x_dict,
         seq_indices,
-        batch_idx=None,
         parent_idx=None,
         next_parent_idx=None,
         exclusivity_group=None,
+        is_last_primary_slot=None,
+        hits_primary_target=None,
+        weapon_heat_delta=None,
+        source_unit_idx=None,
+        unit_x_graph=None,
     ):
         """
-        Core single-step pointer scoring primitive shared across rollout sampling,
-        beam search, teacher-forced batch evaluation, and UI probability tree traversal.
-        Returns (cand_indices, logits, log_probs) for all valid next action nodes given `seq_indices`.
+        Single-step autoregressive pointer scoring primitive (used by `get_action`, beam search,
+        and UI recursive tree scoring). Matches parallel `evaluate_actions` to `< 1e-6`.
         """
-        action_store = hetero_data["action"]
-        p_idx = parent_idx if parent_idx is not None else action_store.parent_idx
-        np_idx = next_parent_idx if next_parent_idx is not None else action_store.next_parent_idx
-        eg_idx = exclusivity_group if exclusivity_group is not None else action_store.exclusivity_group
+        act_store = hetero_data["action"]
+        p_idx = parent_idx if parent_idx is not None else act_store.parent_idx
+        np_idx = next_parent_idx if next_parent_idx is not None else act_store.next_parent_idx
+        eg_idx = (
+            exclusivity_group
+            if exclusivity_group is not None
+            else getattr(act_store, "exclusivity_group", None)
+        )
+        lps = (
+            is_last_primary_slot
+            if is_last_primary_slot is not None
+            else getattr(act_store, "is_last_primary_slot", None)
+        )
+        hpt = (
+            hits_primary_target
+            if hits_primary_target is not None
+            else getattr(act_store, "hits_primary_target", None)
+        )
+        whd = (
+            weapon_heat_delta
+            if weapon_heat_delta is not None
+            else getattr(act_store, "weapon_heat_delta", None)
+        )
+        sui = (
+            source_unit_idx
+            if source_unit_idx is not None
+            else getattr(act_store, "source_unit_idx", None)
+        )
+        ux = unit_x_graph if unit_x_graph is not None else hetero_data["unit"].x
 
-        valid_mask = self._get_valid_step_mask(p_idx, np_idx, eg_idx, seq_indices)
+        valid_mask = self._get_valid_step_mask(p_idx, np_idx, eg_idx, seq_indices, lps, hpt)
         if not valid_mask.any():
-            empty = torch.empty((0,), device=z.device)
+            empty = torch.empty((0,), device=memory.device)
             return empty.long(), empty, empty
 
-        hist = None if not seq_indices else e_actions[seq_indices].unsqueeze(0)
-        s_k = self.actor_pointer.decode_sequence(z, hist)
-        cand_indices = torch.where(valid_mask)[0]
-        if isinstance(batch_idx, int):
-            cand_batch = torch.full((cand_indices.size(0),), batch_idx, dtype=torch.long, device=z.device)
-        elif batch_idx is not None:
-            cand_batch = batch_idx[cand_indices]
+        if seq_indices:
+            idx_t = torch.tensor(seq_indices, dtype=torch.long, device=memory.device)
+            hist = e_actions[idx_t].unsqueeze(0)
+            heat = self._compute_history_heat_feats(seq_indices, whd, sui, ux, memory.device)
+            heat_b = heat.unsqueeze(0) if heat is not None else None
         else:
-            cand_batch = None
+            hist = None
+            heat_b = None
 
-        logits = self.actor_pointer.score_actions(
-            s_k, e_actions[cand_indices], cand_batch, x_dict, hetero_data
-        )
+        s_k = self.actor_pointer.decode_step(memory, hist, heat_b)  # (1, d)
+        cand_indices = torch.where(valid_mask)[0]
+        logits = self.actor_pointer.score_candidates(s_k, e_actions[cand_indices])
         log_probs = torch.log_softmax(logits, dim=-1)
         return cand_indices, logits, log_probs
 
-    def evaluate_actions(self, batch, return_random_baseline=False):
-        """
-        Evaluates a HeteroData batch containing teacher-forcing y_sequence target actions.
-        Uses the exact same _score_step tree traversal as get_action().
-        """
-        z, x_dict = self.encoder(batch)
+    @staticmethod
+    def _valid_cands_cpu(
+        p_b: np.ndarray,
+        np_b: np.ndarray,
+        eg_b: np.ndarray | None,
+        lps_b: np.ndarray | None,
+        hpt_b: np.ndarray | None,
+        chosen_prefix: list[int],
+    ) -> np.ndarray:
+        """Pure-CPU NumPy exact mirror of `_get_valid_step_mask` (zero CUDA syncs)."""
+        n_a = p_b.shape[0]
+        if n_a == 0:
+            return np.empty(0, dtype=np.int64)
+        if not chosen_prefix:
+            return np.flatnonzero(p_b == -1)
 
-        v_preds = torch.stack([critic(z) for critic in self.ensembles], dim=-1).squeeze(1)  # [B, E]
-        v_mean = v_preds.mean(dim=-1)  # [B]
-        v_variance = v_preds.var(dim=-1, unbiased=False)  # [B]
+        last_idx = chosen_prefix[-1]
+        if last_idx < 0 or last_idx >= n_a:
+            return np.empty(0, dtype=np.int64)
+
+        active_parent = int(np_b[last_idx])
+        if active_parent == -2:
+            return np.empty(0, dtype=np.int64)
+
+        cands = np.flatnonzero(p_b == active_parent)
+        if cands.size == 0:
+            return cands
+
+        # v2 Canonical Weapon-Ordered 1-to-1 Bijection Guard
+        if lps_b is not None and hpt_b is not None:
+            shots_on_primary = 0
+            for idx in chosen_prefix:
+                if bool(hpt_b[idx]):
+                    shots_on_primary += 1
+            if shots_on_primary == 0:
+                keep = ~(lps_b[cands] & (~hpt_b[cands]))
+                cands = cands[keep]
+                if cands.size == 0:
+                    return cands
+
+        # v1 Legacy exclusivity-group pruning (fast short-circuit when all -1)
+        if eg_b is not None and eg_b.size == n_a:
+            used_groups = set()
+            for idx in chosen_prefix:
+                eg = int(eg_b[idx])
+                if eg >= 0:
+                    used_groups.add(eg)
+            if used_groups:
+                kept = []
+                for c in cands.tolist():
+                    eg_c = int(eg_b[c])
+                    if eg_c >= 0 and eg_c in used_groups:
+                        continue
+                    if int(np_b[c]) == c:
+                        child_idx = np.flatnonzero(p_b == c)
+                        if child_idx.size > 0 and all(
+                            int(eg_b[ci]) >= 0 and int(eg_b[ci]) in used_groups
+                            for ci in child_idx.tolist()
+                        ):
+                            continue
+                    kept.append(c)
+                cands = np.asarray(kept, dtype=np.int64)
+
+        return cands
+
+    @staticmethod
+    def _extract_ptr_cpu(store, batch_size: int, total_n: int) -> np.ndarray:
+        if hasattr(store, "ptr") and store.ptr is not None and store.ptr.numel() >= batch_size + 1:
+            return store.ptr.detach().cpu().numpy().astype(np.int64, copy=False)
+        if hasattr(store, "batch") and store.batch is not None and store.batch.numel() == total_n:
+            b_np = store.batch.detach().cpu().numpy()
+            counts = np.bincount(b_np, minlength=batch_size)
+            ptr = np.zeros(batch_size + 1, dtype=np.int64)
+            np.cumsum(counts, out=ptr[1:])
+            return ptr
+        ptr = np.zeros(batch_size + 1, dtype=np.int64)
+        ptr[1:] = total_n
+        return ptr
+
+    def evaluate_actions(
+        self,
+        batch,
+        return_random_baseline: bool = False,
+        return_per_step_log_probs: bool = False,
+        return_top3: bool = False,
+    ):
+        """
+        Fully vectorized Parallel Teacher-Forcing evaluation over a batched `HeteroData`:
+          1. Encodes all `B` graphs in ONE GPU pass -> `(z_global, memory[B, 33, d], x_dict)`.
+          2. Computes all `B x E` Critic ensemble predictions & 3-slot ActionMLP embeddings in ONE pass.
+          3. Runs the 2-layer causal `nn.TransformerDecoder` ONCE in parallel for all `(B, max_len)` steps.
+          4. Scores ALL valid masked candidates across ALL `(b, k)` steps in ONE fused bilinear
+             dot-product + ONE segmented `log_softmax` (zero per-step Python autograd loops or
+             CUDA syncs).
+        """
+        z, memory, x_dict = self.encoder(batch)
+
+        v_mean, v_variance, v_preds = self.compute_values(z, return_all=True)
+        v_mean = v_mean.squeeze(-1)  # (B,)
+        v_variance = v_variance.squeeze(-1)  # (B,)
 
         batch_size = z.size(0)
-        pi_log_prob_total = torch.zeros(batch_size, device=z.device)
-        entropy_total = torch.zeros(batch_size, device=z.device)
-        correct_total = torch.zeros(batch_size, device=z.device)
-        steps_total = torch.zeros(batch_size, device=z.device)
-        random_correct_total = torch.zeros(batch_size, device=z.device)
+        device = z.device
+        pi_log_prob_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        entropy_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        correct_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        top3_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        steps_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        random_correct_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        per_step_lps = [[] for _ in range(batch_size)]
 
         y_seq_concat = getattr(batch, "y_sequence", None)
         y_lens = getattr(batch, "y_len", None)
 
-        if y_seq_concat is None or y_seq_concat.size(0) == 0:
-            ret = [pi_log_prob_total, entropy_total, v_mean, v_variance, v_preds, correct_total, steps_total]
+        def _pack_ret():
+            ret = [
+                pi_log_prob_total,
+                entropy_total,
+                v_mean,
+                v_variance,
+                v_preds,
+                correct_total,
+                steps_total,
+            ]
             if return_random_baseline:
                 ret.append(random_correct_total)
+            if return_per_step_log_probs:
+                ret.append(per_step_lps)
+            if return_top3:
+                ret.append(top3_total)
             return tuple(ret)
+
+        if y_seq_concat is None or y_seq_concat.size(0) == 0:
+            return _pack_ret()
 
         e_actions_batched = self.actor_pointer.compute_action_embeddings(x_dict, batch)
-        if e_actions_batched.size(0) == 0:
-            ret = [pi_log_prob_total, entropy_total, v_mean, v_variance, v_preds, correct_total, steps_total]
-            if return_random_baseline:
-                ret.append(random_correct_total)
-            return tuple(ret)
+        total_a = e_actions_batched.size(0)
+        if total_a == 0:
+            return _pack_ret()
 
-        action_batch_idx = (
-            batch["action"].batch
-            if hasattr(batch["action"], "batch") and batch["action"].batch is not None
-            else torch.zeros(e_actions_batched.size(0), dtype=torch.long, device=z.device)
+        # Pull lightweight integer topology arrays to CPU ONCE (zero inner-loop CUDA syncs)
+        act_store = batch["action"]
+        p_all = act_store.parent_idx.detach().cpu().numpy()
+        np_all = act_store.next_parent_idx.detach().cpu().numpy()
+        eg_t = getattr(act_store, "exclusivity_group", None)
+        eg_all = eg_t.detach().cpu().numpy() if eg_t is not None else None
+        lps_t = getattr(act_store, "is_last_primary_slot", None)
+        lps_all = lps_t.detach().cpu().numpy() if lps_t is not None else None
+        hpt_t = getattr(act_store, "hits_primary_target", None)
+        hpt_all = hpt_t.detach().cpu().numpy() if hpt_t is not None else None
+        whd_t = getattr(act_store, "weapon_heat_delta", None)
+        whd_all = whd_t.detach().cpu().numpy() if whd_t is not None else None
+        sui_t = getattr(act_store, "source_unit_idx", None)
+        sui_all = sui_t.detach().cpu().numpy() if sui_t is not None else None
+        has_heat = whd_all is not None
+
+        unit_x_all = batch["unit"].x
+        total_u = unit_x_all.size(0)
+        unit_heat_np = (
+            unit_x_all[:, 7:9].detach().cpu().numpy()
+            if (has_heat and total_u > 0 and unit_x_all.size(1) >= 9)
+            else None
         )
-        parent_idx_concat = batch["action"].parent_idx
-        next_parent_idx_concat = batch["action"].next_parent_idx
-        exclusivity_group_concat = batch["action"].exclusivity_group
 
-        y_offset = 0
+        act_ptr = self._extract_ptr_cpu(act_store, batch_size, total_a)
+        unit_ptr = self._extract_ptr_cpu(batch["unit"], batch_size, total_u)
+        y_seq_np = y_seq_concat.detach().cpu().numpy()
+        if y_lens is not None:
+            y_lens_np = y_lens.detach().cpu().numpy()
+        else:
+            y_lens_np = np.array([y_seq_np.shape[0]] + [0] * (batch_size - 1), dtype=np.int64)
+
+        seqs_per_b: list[list[int]] = []
+        y_off = 0
         for b in range(batch_size):
-            y_len = (
-                int(y_lens[b].item())
-                if y_lens is not None
-                else (y_seq_concat.size(0) if y_seq_concat.dim() > 0 else 0)
+            yl = int(y_lens_np[b])
+            seqs_per_b.append(y_seq_np[y_off : y_off + yl].tolist() if yl > 0 else [])
+            y_off += yl
+
+        max_len = max((len(s) for s in seqs_per_b), default=0)
+        if max_len == 0:
+            return _pack_ret()
+
+        # 1. Build padded history gather indices & dynamic heat features on CPU -> single H2D
+        hist_len = max_len - 1
+        if hist_len > 0:
+            hist_global_np = np.zeros((batch_size, hist_len), dtype=np.int64)
+            heat_np = np.zeros((batch_size, hist_len, 2), dtype=np.float32) if has_heat else None
+            tgt_kpm_np = np.ones((batch_size, max_len), dtype=np.bool_)
+            tgt_kpm_np[:, 0] = False
+
+            for b, seq_b in enumerate(seqs_per_b):
+                yl = len(seq_b)
+                if yl <= 1:
+                    continue
+                a_start = int(act_ptr[b])
+                for k in range(yl - 1):
+                    hist_global_np[b, k] = a_start + seq_b[k]
+                tgt_kpm_np[b, 1:yl] = False
+
+                if has_heat:
+                    uh_norm, cap_norm = 0.0, 0.0
+                    if sui_all is not None and unit_heat_np is not None:
+                        u_start, u_end = int(unit_ptr[b]), int(unit_ptr[b + 1])
+                        src_u = int(sui_all[a_start + seq_b[0]])
+                        if 0 <= src_u < (u_end - u_start):
+                            uh_norm = float(unit_heat_np[u_start + src_u, 0])
+                            cap_norm = float(unit_heat_np[u_start + src_u, 1])
+                    committed = 0.0
+                    for k in range(yl - 1):
+                        committed += float(whd_all[a_start + seq_b[k]])
+                        c_norm = committed / 30.0
+                        heat_np[b, k, 0] = c_norm
+                        heat_np[b, k, 1] = uh_norm + c_norm - cap_norm
+
+            hist_idx_t = torch.from_numpy(hist_global_np).to(device=device, non_blocking=True)
+            hist_padded = e_actions_batched[hist_idx_t]  # (B, hist_len, d)
+            heat_t = (
+                torch.from_numpy(heat_np).to(device=device, non_blocking=True)
+                if heat_np is not None
+                else None
             )
-            if y_len == 0:
+            tgt_kpm_t = torch.from_numpy(tgt_kpm_np).to(device=device, non_blocking=True)
+
+            all_states = self.actor_pointer.decode_all_steps(
+                memory=memory,
+                history_embeddings=hist_padded,
+                heat_feats=heat_t,
+                tgt_key_padding_mask=tgt_kpm_t,
+            )  # (B, max_len, d)
+        else:
+            all_states = self.actor_pointer.decode_all_steps(memory=memory)  # (B, 1, d)
+
+        # 2. Precompute flat valid-candidate segments across ALL (b, k) steps on CPU
+        step_b_list: list[int] = []
+        step_k_list: list[int] = []
+        target_cand_pos_list: list[int] = []
+        cand_global_parts: list[np.ndarray] = []
+        cand_step_parts: list[np.ndarray] = []
+        cand_graph_parts: list[np.ndarray] = []
+        step_cand_bounds: list[tuple[int, int, int, int]] = []  # (b, start, end, rel_target)
+        rand_corr_np = np.zeros(batch_size, dtype=np.float32)
+        steps_np = np.zeros(batch_size, dtype=np.float32)
+
+        cand_cursor = 0
+        for b, seq_b in enumerate(seqs_per_b):
+            if not seq_b:
                 continue
+            a_start, a_end = int(act_ptr[b]), int(act_ptr[b + 1])
+            p_b = p_all[a_start:a_end]
+            np_b = np_all[a_start:a_end]
+            eg_b = eg_all[a_start:a_end] if eg_all is not None else None
+            lps_b = lps_all[a_start:a_end] if lps_all is not None else None
+            hpt_b = hpt_all[a_start:a_end] if hpt_all is not None else None
 
-            y_seq = y_seq_concat[y_offset : y_offset + y_len]
-            y_offset += y_len
-
-            mask_b = action_batch_idx == b
-            e_actions = e_actions_batched[mask_b]
-            parent_idx = parent_idx_concat[mask_b]
-            next_parent_idx = next_parent_idx_concat[mask_b]
-            exclusivity_group = exclusivity_group_concat[mask_b]
-
-            chosen_seq_indices = []
-            for k in range(y_len):
-                target_idx = int(y_seq[k].item())
-                cands, logits, log_probs = self._score_step(
-                    z[b : b + 1],
-                    e_actions,
-                    batch,
-                    x_dict,
-                    chosen_seq_indices,
-                    batch_idx=b,
-                    parent_idx=parent_idx,
-                    next_parent_idx=next_parent_idx,
-                    exclusivity_group=exclusivity_group,
-                )
-                if cands.numel() == 0:
+            chosen_prefix: list[int] = []
+            for k, target_idx in enumerate(seq_b):
+                cands = self._valid_cands_cpu(p_b, np_b, eg_b, lps_b, hpt_b, chosen_prefix)
+                if cands.size == 0:
                     break
-
-                relative_target = (cands == target_idx).nonzero(as_tuple=True)[0]
-                if relative_target.numel() == 0:
+                matches = np.flatnonzero(cands == target_idx)
+                if matches.size == 0:
                     break
+                rel_idx = int(matches[0])
+                step_id = len(step_b_list)
+                n_c = int(cands.size)
 
-                rel_idx = int(relative_target.item())
-                probs = log_probs.exp()
-                random_correct_total[b] += 1.0 / cands.numel()
-                pi_log_prob_total[b] += log_probs[rel_idx]
-                entropy_total[b] += -(probs * log_probs).sum()
+                step_b_list.append(b)
+                step_k_list.append(k)
+                target_cand_pos_list.append(cand_cursor + rel_idx)
+                cand_global_parts.append(cands + a_start)
+                cand_step_parts.append(np.full(n_c, step_id, dtype=np.int64))
+                cand_graph_parts.append(np.full(n_c, b, dtype=np.int64))
+                step_cand_bounds.append((b, cand_cursor, cand_cursor + n_c, rel_idx))
 
-                if int(logits.argmax().item()) == rel_idx:
-                    correct_total[b] += 1
-                steps_total[b] += 1
-                chosen_seq_indices.append(target_idx)
+                rand_corr_np[b] += 1.0 / n_c
+                steps_np[b] += 1.0
+                cand_cursor += n_c
+                chosen_prefix.append(target_idx)
 
-        ret = [pi_log_prob_total, entropy_total, v_mean, v_variance, v_preds, correct_total, steps_total]
-        if return_random_baseline:
-            ret.append(random_correct_total)
-        return tuple(ret)
+        num_steps_tot = len(step_b_list)
+        if num_steps_tot == 0:
+            return _pack_ret()
 
-    def _sample_agnostic_trajectory(
-        self, z, e_actions, batch_idx, hetero_data, x_dict, deterministic=False, beam_width=3, max_steps=32
+        # 3. Single fused GPU bilinear scoring + exact float32 segmented log_softmax
+        step_b_t = torch.tensor(step_b_list, dtype=torch.long, device=device)
+        step_k_t = torch.tensor(step_k_list, dtype=torch.long, device=device)
+        target_pos_t = torch.tensor(target_cand_pos_list, dtype=torch.long, device=device)
+        cand_global_t = torch.from_numpy(np.concatenate(cand_global_parts)).to(
+            device=device, non_blocking=True
+        )
+        cand_step_t = torch.from_numpy(np.concatenate(cand_step_parts)).to(
+            device=device, non_blocking=True
+        )
+        cand_graph_t = torch.from_numpy(np.concatenate(cand_graph_parts)).to(
+            device=device, non_blocking=True
+        )
+
+        step_states = all_states[step_b_t, step_k_t]  # (S_tot, d)
+        step_q = torch.matmul(step_states, self.actor_pointer.W_pointer) / math.sqrt(self.hidden_dim)
+        all_logits = (step_q[cand_step_t] * e_actions_batched[cand_global_t]).sum(dim=-1).float()
+
+        # Numerically stable segmented log_softmax over `cand_step_t` (0..S_tot-1)
+        max_l = torch.full((num_steps_tot,), -1e9, device=device, dtype=torch.float32)
+        max_l = max_l.scatter_reduce(0, cand_step_t, all_logits, reduce="amax", include_self=False)
+        shifted = all_logits - max_l[cand_step_t]
+        exp_l = shifted.exp()
+        sum_exp = torch.zeros((num_steps_tot,), device=device, dtype=torch.float32)
+        sum_exp = sum_exp.scatter_add(0, cand_step_t, exp_l)
+        denom = sum_exp[cand_step_t].clamp(min=1e-12)
+        log_probs = shifted - denom.log()
+        probs = exp_l / denom
+
+        step_target_lp = log_probs[target_pos_t]
+        pi_log_prob_total = pi_log_prob_total.scatter_add(0, step_b_t, step_target_lp)
+        entropy_total = entropy_total.scatter_add(0, cand_graph_t, -(probs * log_probs))
+
+        if return_per_step_log_probs:
+            for s_id, b_idx in enumerate(step_b_list):
+                per_step_lps[b_idx].append(step_target_lp[s_id])
+
+        # Compute Top-1 (and optional Top-3) accuracy on CPU in ONE transfer
+        logits_cpu = all_logits.detach().cpu().numpy()
+        corr1_np = np.zeros(batch_size, dtype=np.float32)
+        corr3_np = np.zeros(batch_size, dtype=np.float32)
+        for b_idx, c_s, c_e, rel_idx in step_cand_bounds:
+            seg = logits_cpu[c_s:c_e]
+            if int(np.argmax(seg)) == rel_idx:
+                corr1_np[b_idx] += 1.0
+            if return_top3:
+                if seg.size <= 3:
+                    corr3_np[b_idx] += 1.0
+                else:
+                    top3_idx = np.argpartition(seg, -3)[-3:]
+                    if rel_idx in top3_idx:
+                        corr3_np[b_idx] += 1.0
+
+        correct_total = torch.from_numpy(corr1_np).to(device=device)
+        top3_total = torch.from_numpy(corr3_np).to(device=device)
+        steps_total = torch.from_numpy(steps_np).to(device=device)
+        random_correct_total = torch.from_numpy(rand_corr_np).to(device=device)
+
+        return _pack_ret()
+
+    @torch.no_grad()
+    def act_batch(
+        self,
+        batch,
+        deterministic: bool = False,
+        temperature: float = 1.0,
+        max_steps: int = 32,
     ):
         """
-        Phase-agnostically generates an action sequence over the Unified Hierarchical Action Tree:
-          - When `deterministic=False`: samples autoregressively from Categorical(logits) at each step.
-          - When `deterministic=True`: runs top-`beam_width` beam search starting from a single root beam.
+        High-throughput batched GPU rollout sampling for `VecBattleTechEnv`:
+          - Encodes all `B` graphs in ONE forward pass.
+          - At each tree depth `k`, runs ONE batched `nn.TransformerDecoder` call and ONE fused
+            segmented bilinear scoring call across all active envs (zero per-env CUDA syncs).
+        Returns:
+          `paths: list[list[int]]`, `log_probs: Tensor[B]`, `v_mean: Tensor[B]`,
+          `v_var: Tensor[B]`, `v_preds: Tensor[B, E]`.
+        """
+        z, memory, x_dict = self.encoder(batch)
+        v_mean, v_var, v_preds = self.compute_values(z, return_all=True)
+        v_mean = v_mean.squeeze(-1)
+        v_var = v_var.squeeze(-1)
+
+        batch_size = z.size(0)
+        device = z.device
+        e_actions_batched = self.actor_pointer.compute_action_embeddings(x_dict, batch)
+        total_a = e_actions_batched.size(0)
+
+        act_store = batch["action"]
+        p_all = act_store.parent_idx.detach().cpu().numpy()
+        np_all = act_store.next_parent_idx.detach().cpu().numpy()
+        eg_t = getattr(act_store, "exclusivity_group", None)
+        eg_all = eg_t.detach().cpu().numpy() if eg_t is not None else None
+        lps_t = getattr(act_store, "is_last_primary_slot", None)
+        lps_all = lps_t.detach().cpu().numpy() if lps_t is not None else None
+        hpt_t = getattr(act_store, "hits_primary_target", None)
+        hpt_all = hpt_t.detach().cpu().numpy() if hpt_t is not None else None
+        whd_t = getattr(act_store, "weapon_heat_delta", None)
+        whd_all = whd_t.detach().cpu().numpy() if whd_t is not None else None
+        sui_t = getattr(act_store, "source_unit_idx", None)
+        sui_all = sui_t.detach().cpu().numpy() if sui_t is not None else None
+        has_heat = whd_all is not None
+
+        unit_x_all = batch["unit"].x
+        total_u = unit_x_all.size(0)
+        unit_heat_np = (
+            unit_x_all[:, 7:9].detach().cpu().numpy()
+            if (has_heat and total_u > 0 and unit_x_all.size(1) >= 9)
+            else None
+        )
+        act_ptr = self._extract_ptr_cpu(act_store, batch_size, total_a)
+        unit_ptr = self._extract_ptr_cpu(batch["unit"], batch_size, total_u)
+
+        unit_base_heat = [(0.0, 0.0) for _ in range(batch_size)]
+        committed_heat = [0.0 for _ in range(batch_size)]
+
+        paths: list[list[int]] = [[] for _ in range(batch_size)]
+        total_lps_np = np.zeros(batch_size, dtype=np.float32)
+        active_envs = [b for b in range(batch_size) if int(act_ptr[b + 1]) > int(act_ptr[b])]
+
+        hist_global_ids: list[list[int]] = [[] for _ in range(batch_size)]
+        heat_rows_list: list[list[tuple[float, float]]] = [[] for _ in range(batch_size)]
+        scale = 1.0 / math.sqrt(self.hidden_dim)
+        inv_temp = 1.0 / max(temperature, 1e-4)
+
+        for k in range(max_steps):
+            if not active_envs:
+                break
+
+            # Precompute valid candidates on CPU for every active env at depth k
+            step_cands_list: list[tuple[int, int, np.ndarray]] = []  # (pos, b, local_cands)
+            cand_global_parts: list[np.ndarray] = []
+            cand_pos_parts: list[np.ndarray] = []
+            bounds: list[tuple[int, int]] = []
+            cur = 0
+            valid_active_envs: list[int] = []
+
+            for b in active_envs:
+                a_s, a_e = int(act_ptr[b]), int(act_ptr[b + 1])
+                cands = self._valid_cands_cpu(
+                    p_all[a_s:a_e],
+                    np_all[a_s:a_e],
+                    eg_all[a_s:a_e] if eg_all is not None else None,
+                    lps_all[a_s:a_e] if lps_all is not None else None,
+                    hpt_all[a_s:a_e] if hpt_all is not None else None,
+                    paths[b],
+                )
+                if cands.size == 0:
+                    continue
+                pos = len(valid_active_envs)
+                valid_active_envs.append(b)
+                step_cands_list.append((pos, b, cands))
+                cand_global_parts.append(cands + a_s)
+                cand_pos_parts.append(np.full(cands.size, pos, dtype=np.int64))
+                bounds.append((cur, cur + int(cands.size)))
+                cur += int(cands.size)
+
+            if not valid_active_envs:
+                break
+
+            active_idx_t = torch.tensor(valid_active_envs, dtype=torch.long, device=device)
+            mem_active = memory[active_idx_t]
+
+            if k == 0:
+                s_k_active = self.actor_pointer.decode_step(mem_active)
+            else:
+                hist_idx_t = torch.tensor(
+                    [hist_global_ids[b] for b in valid_active_envs],
+                    dtype=torch.long,
+                    device=device,
+                )
+                hist_t = e_actions_batched[hist_idx_t]
+                heat_t = (
+                    torch.tensor(
+                        [heat_rows_list[b] for b in valid_active_envs],
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                    if has_heat
+                    else None
+                )
+                s_k_active = self.actor_pointer.decode_step(mem_active, hist_t, heat_t)
+
+            # ONE fused bilinear scoring pass across ALL active envs' candidates -> ONE CPU transfer
+            cand_global_t = torch.from_numpy(np.concatenate(cand_global_parts)).to(
+                device=device, non_blocking=True
+            )
+            cand_pos_t = torch.from_numpy(np.concatenate(cand_pos_parts)).to(
+                device=device, non_blocking=True
+            )
+            q_active = torch.matmul(s_k_active, self.actor_pointer.W_pointer) * scale
+            all_logits = (q_active[cand_pos_t] * e_actions_batched[cand_global_t]).sum(dim=-1).float()
+            logits_cpu = all_logits.cpu().numpy()
+
+            next_active: list[int] = []
+            for (pos, b, cands), (c_s, c_e) in zip(step_cands_list, bounds):
+                seg = logits_cpu[c_s:c_e]
+                if not deterministic and temperature != 1.0:
+                    seg = seg * inv_temp
+                # Stable log-softmax in float64 for clean categorical probabilities
+                m_val = float(np.max(seg))
+                shifted = seg - m_val
+                exps = np.exp(shifted)
+                sum_exps = float(np.sum(exps))
+                lps = shifted - math.log(max(sum_exps, 1e-30))
+
+                if deterministic:
+                    rel_idx = int(np.argmax(seg))
+                else:
+                    probs = exps / sum_exps
+                    probs = probs / probs.sum()
+                    rel_idx = int(np.random.choice(len(cands), p=probs))
+
+                node_idx = int(cands[rel_idx])
+                a_start = int(act_ptr[b])
+                paths[b].append(node_idx)
+                total_lps_np[b] += float(lps[rel_idx])
+                hist_global_ids[b].append(a_start + node_idx)
+
+                if has_heat:
+                    if k == 0 and sui_all is not None and unit_heat_np is not None:
+                        u_start, u_end = int(unit_ptr[b]), int(unit_ptr[b + 1])
+                        src_u = int(sui_all[a_start + node_idx])
+                        if 0 <= src_u < (u_end - u_start):
+                            unit_base_heat[b] = (
+                                float(unit_heat_np[u_start + src_u, 0]),
+                                float(unit_heat_np[u_start + src_u, 1]),
+                            )
+                    committed_heat[b] += float(whd_all[a_start + node_idx])
+                    c_norm = committed_heat[b] / 30.0
+                    uh_norm, cap_norm = unit_base_heat[b]
+                    heat_rows_list[b].append((c_norm, uh_norm + c_norm - cap_norm))
+
+                if int(np_all[a_start + node_idx]) != -2:
+                    next_active.append(b)
+
+            active_envs = next_active
+
+        total_lps = torch.from_numpy(total_lps_np).to(device=device)
+        return paths, total_lps, v_mean, v_var, v_preds
+
+    def _sample_agnostic_trajectory(
+        self,
+        memory: torch.Tensor,
+        e_actions: torch.Tensor,
+        hetero_data,
+        deterministic: bool = False,
+        beam_width: int = 3,
+        max_steps: int = 32,
+    ):
+        """
+        Single-graph autoregressive sampling (`deterministic=False`) or top-K Beam Search
+        (`deterministic=True`) over the Canonical Action Tree.
         """
         if not deterministic:
             seq, total_log_prob = [], 0.0
             for _ in range(max_steps):
-                cands, logits, log_probs = self._score_step(z, e_actions, hetero_data, x_dict, seq, batch_idx)
+                cands, logits, log_probs = self._score_step(memory, e_actions, hetero_data, seq)
                 if cands.numel() == 0:
                     break
                 rel_idx = int(torch.distributions.Categorical(logits=logits).sample().item())
@@ -265,7 +818,6 @@ class MegaMekAgent(nn.Module):
                 total_log_prob += float(log_probs[rel_idx].item())
             return seq, total_log_prob
 
-        # Deterministic Beam Search: each beam is (log_prob_sum, seq_indices, is_done)
         next_parent_idx = hetero_data["action"].next_parent_idx
         beams = [(0.0, [], False)]
         for _ in range(max_steps):
@@ -276,7 +828,7 @@ class MegaMekAgent(nn.Module):
                 if done:
                     next_beams.append((lp_sum, seq, True))
                     continue
-                cands, _, log_probs = self._score_step(z, e_actions, hetero_data, x_dict, seq, batch_idx)
+                cands, _, log_probs = self._score_step(memory, e_actions, hetero_data, seq)
                 if cands.numel() == 0:
                     next_beams.append((lp_sum, seq, True))
                     continue
@@ -294,24 +846,27 @@ class MegaMekAgent(nn.Module):
     @staticmethod
     def _decode_trajectory(hetero_data, chosen_seq_indices):
         """
-        Decodes a sequence of chosen action node indices into the MegaMek RLActionResponse dict.
+        Decodes a sequence of chosen action node indices into a MegaMek RLActionResponse dict
+        (for v1 MegaMek live bridge) or returns `chosen_seq_indices` directly for v2 `rust_sim`.
         """
+        act_store = hetero_data["action"]
+        if not hasattr(act_store, "raw_meta") or act_store.raw_meta is None:
+            return {"action_path": list(chosen_seq_indices)}
+
         phase_type = int(round(float(hetero_data.global_context[0, 2].item())))
-        if not chosen_seq_indices or hetero_data["action"].x.size(0) == 0:
+        if not chosen_seq_indices or act_store.x.size(0) == 0:
             if phase_type == 1:
                 return {"selected_entity_id": -1, "twist": 0, "attacks": []}
             if phase_type == 2:
                 return {"selected_entity_id": -1, "attack": None}
             return {"selected_entity_id": -1, "selected_path_index": -1}
 
-        action_store = hetero_data["action"]
-        action_types = action_store.action_type_id
-        source_units = action_store.source_unit_idx
-        raw_meta = action_store.raw_meta
-
+        action_types = act_store.action_type_id
+        source_units = act_store.source_unit_idx
+        raw_meta = act_store.raw_meta
         selected_entity_id = int(source_units[chosen_seq_indices[0]].item())
 
-        if phase_type == 0:  # MOVEMENT or DEPLOYMENT
+        if phase_type == 0:
             selected_path_index = -1
             for idx in chosen_seq_indices:
                 if int(action_types[idx].item()) == StateParser.ACTION_MOVE_PATH:
@@ -322,7 +877,7 @@ class MegaMekAgent(nn.Module):
                 "selected_path_index": selected_path_index,
             }
 
-        if phase_type == 1:  # WEAPON
+        if phase_type == 1:
             twist = 0
             attacks = []
             for idx in chosen_seq_indices:
@@ -330,17 +885,19 @@ class MegaMekAgent(nn.Module):
                 if act_type == StateParser.ACTION_TORSO_TWIST:
                     twist = int(raw_meta[idx, 1].item())
                 elif act_type == StateParser.ACTION_FIRE_WEAPON:
-                    attacks.append({
-                        "target_id": int(raw_meta[idx, 2].item()),
-                        "weapon_id": int(raw_meta[idx, 3].item()),
-                    })
+                    attacks.append(
+                        {
+                            "target_id": int(raw_meta[idx, 2].item()),
+                            "weapon_id": int(raw_meta[idx, 3].item()),
+                        }
+                    )
             return {
                 "selected_entity_id": selected_entity_id,
                 "twist": twist,
                 "attacks": attacks,
             }
 
-        if phase_type == 2:  # PHYSICAL
+        if phase_type == 2:
             attack = None
             for idx in chosen_seq_indices:
                 act_type = int(action_types[idx].item())
@@ -359,14 +916,7 @@ class MegaMekAgent(nn.Module):
 
     @torch.no_grad()
     def _score_tree_recursive(self, hetero_data, chosen_seq=None):
-        """
-        Phase-agnostically scores the Unified Hierarchical Action Tree via recursive descent
-        starting from `chosen_seq` (default `[]`).
-
-        Returns:
-            cond_probs: dict[int, float] mapping each reachable `node_idx` to P(node_idx | parent_seq)
-            joint_probs: dict[int, float] mapping each reachable `node_idx` to P(seq_to_node_idx | chosen_seq)
-        """
+        """Recursively scores reachable nodes in the Action Tree for UI debugger inspection."""
         if (
             hetero_data is None
             or "action" not in hetero_data.node_types
@@ -375,7 +925,7 @@ class MegaMekAgent(nn.Module):
         ):
             return {}, {}
 
-        z, x_dict = self.encoder(hetero_data)
+        _, memory, x_dict = self.encoder(hetero_data)
         e_actions = self.actor_pointer.compute_action_embeddings(x_dict, hetero_data)
         next_parent_idx = hetero_data["action"].next_parent_idx
 
@@ -383,15 +933,11 @@ class MegaMekAgent(nn.Module):
         joint_probs = {}
 
         def _traverse(seq, prefix_prob=1.0):
-            cands, _, log_probs = self._score_step(z, e_actions, hetero_data, x_dict, seq)
+            cands, _, log_probs = self._score_step(memory, e_actions, hetero_data, seq)
             for node_idx, c_prob in zip(cands.tolist(), log_probs.exp().tolist()):
                 j_prob = prefix_prob * c_prob
                 cond_probs[node_idx] = c_prob
                 joint_probs[node_idx] = j_prob
-
-                # Recurse into structural tree children whenever `node_idx` is its own next parent
-                # (SELECT_UNIT, MOVE_HEX, TORSO_TWIST, SELECT_TARGET). Terminal leaves (-2) and
-                # cyclic multi-weapon loop-backs (FIRE_WEAPON -> twist_node_idx) stop automatically.
                 if int(next_parent_idx[node_idx].item()) == node_idx:
                     _traverse(seq + [node_idx], j_prob)
 
@@ -400,15 +946,13 @@ class MegaMekAgent(nn.Module):
 
     @classmethod
     def _annotate_mask_recursive(cls, obj, cond_probs, joint_probs):
-        """
-        Recursively walks `mask_tree` and populates probability fields on any dictionary
-        that was tagged with `node_idx` by `StateParser.parse_to_heterodata`.
-        """
         if isinstance(obj, dict):
             if "node_idx" in obj:
                 n_idx = obj["node_idx"]
                 is_joint_node = ("unit_node_idx" in obj) or ("tier0_node_idx" in obj)
-                obj["prob"] = joint_probs.get(n_idx, 0.0) if is_joint_node else cond_probs.get(n_idx, 0.0)
+                obj["prob"] = (
+                    joint_probs.get(n_idx, 0.0) if is_joint_node else cond_probs.get(n_idx, 0.0)
+                )
                 obj["cond_prob"] = cond_probs.get(n_idx, 0.0)
             if "unit_node_idx" in obj:
                 obj["unit_prob"] = joint_probs.get(obj["unit_node_idx"], 0.0)
@@ -424,9 +968,6 @@ class MegaMekAgent(nn.Module):
                 cls._annotate_mask_recursive(item, cond_probs, joint_probs)
 
     def compute_ui_action_probabilities(self, hetero_data, mask_tree):
-        """
-        Recursively scores the Unified Action Tree and annotates `mask_tree` in-place.
-        """
         cond_probs, joint_probs = self._score_tree_recursive(hetero_data, chosen_seq=[])
         if not cond_probs:
             return []
@@ -436,15 +977,15 @@ class MegaMekAgent(nn.Module):
         return {str(k): v for k, v in cond_probs.items()}
 
     def score_partial_weapon_trajectory(self, state_graph, mask_tree, hetero_data, partial_action):
-        """
-        Resolves a partial action prefix `chosen_seq` and delegates to `_score_tree_recursive`
-        to compute conditional probabilities for all valid next steps and their immediate children.
-        """
         target_graph = state_graph if hasattr(state_graph, "node_types") else hetero_data
-        chosen_seq = list(partial_action.get("chosen_seq", [])) if isinstance(partial_action, dict) else []
+        chosen_seq = (
+            list(partial_action.get("chosen_seq", [])) if isinstance(partial_action, dict) else []
+        )
 
         if not chosen_seq and isinstance(partial_action, dict) and isinstance(mask_tree, dict):
-            req_unit = partial_action.get("selected_entity_id", partial_action.get("selected_entity_index"))
+            req_unit = partial_action.get(
+                "selected_entity_id", partial_action.get("selected_entity_index")
+            )
             req_twist = partial_action.get("twist")
             twist_dict = next(
                 (
@@ -461,11 +1002,22 @@ class MegaMekAgent(nn.Module):
                     t_id = int(att.get("target_id", -1))
                     w_id = int(att.get("weapon_id", -1))
                     t_dict = next(
-                        (tg for tg in twist_dict.get("valid_targets", []) if int(tg.get("target_entity_index", -1)) == t_id),
+                        (
+                            tg
+                            for tg in twist_dict.get("valid_targets", [])
+                            if int(tg.get("target_entity_index", -1)) == t_id
+                        ),
                         None,
                     )
                     w_dict = (
-                        next((wp for wp in t_dict.get("valid_weapons", []) if int(wp.get("weapon_id", -1)) == w_id), None)
+                        next(
+                            (
+                                wp
+                                for wp in t_dict.get("valid_weapons", [])
+                                if int(wp.get("weapon_id", -1)) == w_id
+                            ),
+                            None,
+                        )
                         if t_dict
                         else None
                     )
@@ -475,13 +1027,12 @@ class MegaMekAgent(nn.Module):
         cond_probs, _ = self._score_tree_recursive(target_graph, chosen_seq=chosen_seq)
         return {str(k): v for k, v in cond_probs.items()}
 
-    def get_action(self, hetero_data, mask_tree, deterministic=False, beam_width=3):
+    def get_action(self, hetero_data, mask_tree=None, deterministic: bool = False, beam_width: int = 3):
         """
-        Forward pass of the agent for inference/sampling.
-        Supports deterministic (beam search) and stochastic (categorical) action selection.
-        Returns: response_dict, v_mean, probs, mu_log_prob
+        Single-graph inference / sampling entrypoint.
+        Returns: `(response_dict, v_mean, probs, mu_log_prob)`.
         """
-        z, x_dict = self.encoder(hetero_data)
+        z, memory, x_dict = self.encoder(hetero_data)
         v_mean, _ = self.compute_values(z)
 
         if (
@@ -492,16 +1043,13 @@ class MegaMekAgent(nn.Module):
             return {"selected_entity_id": -1, "selected_path_index": -1}, v_mean, torch.empty((0,)), 0.0
 
         e_actions = self.actor_pointer.compute_action_embeddings(x_dict, hetero_data)
-        batch_idx = (
-            hetero_data["action"].batch
-            if hasattr(hetero_data["action"], "batch") and getattr(hetero_data["action"], "batch") is not None
-            else None
-        )
-
         chosen_seq_indices, mu_log_prob = self._sample_agnostic_trajectory(
-            z, e_actions, batch_idx, hetero_data, x_dict, deterministic=deterministic, beam_width=beam_width
+            memory,
+            e_actions,
+            hetero_data,
+            deterministic=deterministic,
+            beam_width=beam_width,
         )
-
         response_dict = self._decode_trajectory(hetero_data, chosen_seq_indices)
         probs = torch.empty((0,), device=z.device)
         return response_dict, v_mean, probs, mu_log_prob

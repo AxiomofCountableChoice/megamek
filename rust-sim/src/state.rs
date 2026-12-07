@@ -134,6 +134,10 @@ pub struct GameState {
     pub pending_physical_attacks: Vec<PendingPhysicalAttack>,
     pub initial_team_bv: [f32; 2],
     pub prev_team_bv: [f32; 2],
+    /// Annealable BV shaping weight (`\beta_BV` in ARCHITECTURE.md §1.4; default 1.0)
+    pub bv_weight: f32,
+    /// Annealable Tertiary Penalty shaping weight (`\beta_TP` in ARCHITECTURE.md §1.4; default 0.05)
+    pub tp_weight: f32,
     pub winner: Option<u8>,
     pub done: bool,
     pub record_replay: bool,
@@ -175,6 +179,8 @@ impl GameState {
             pending_physical_attacks: Vec::new(),
             initial_team_bv: init_bv,
             prev_team_bv: init_bv,
+            bv_weight: 1.0,
+            tp_weight: 0.05,
             winner: None,
             done: false,
             record_replay,
@@ -835,15 +841,48 @@ impl GameState {
             self.turn_cursor += 1;
         }
 
+        let prev_round = self.round;
         if self.turn_cursor >= self.turn_queue.len() {
             self.finish_current_phase(rng, &mut reports);
         }
 
-        // Compute strict zero-sum BV-ratio delta + terminal win/loss reward
+        // Compute strict zero-sum reward matching ARCHITECTURE.md §1.4:
+        // R^(0)_t = dVP + bv_weight * 2*(dBV_0 - dBV_1)/(BV_init_0 + BV_init_1) + tp_weight * (TP_1 - TP_0)
         let cur_bv = self.team_surviving_bv();
-        let d0 = (cur_bv[0] - self.prev_team_bv[0]) / self.initial_team_bv[0].max(1.0);
-        let d1 = (cur_bv[1] - self.prev_team_bv[1]) / self.initial_team_bv[1].max(1.0);
-        let mut r0 = d0 - d1;
+        let total_init_bv = (self.initial_team_bv[0] + self.initial_team_bv[1]).max(1.0);
+        let d_bv0 = cur_bv[0] - self.prev_team_bv[0];
+        let d_bv1 = cur_bv[1] - self.prev_team_bv[1];
+        let mut r0 = self.bv_weight * (2.0 * (d_bv0 - d_bv1) / total_init_bv);
+
+        // Tertiary heat penalties evaluated once per round after Heat Phase completes
+        if self.round > prev_round && self.tp_weight > 0.0 {
+            let mut tp = [0.0f32; 2];
+            for u in &self.units {
+                if !u.is_alive() || u.player >= 2 {
+                    continue;
+                }
+                let mut u_tp = 0.0f32;
+                if u.heat >= 5 {
+                    u_tp += 0.25;
+                }
+                if u.heat >= 8 {
+                    u_tp += 0.50;
+                }
+                if u.heat >= 14 {
+                    u_tp += 1.00;
+                }
+                if u.heat >= 19
+                    && u.ammo_bins
+                        .iter()
+                        .any(|b| !b.destroyed && !b.exploded && b.shots_left > 0)
+                {
+                    u_tp += 1.50;
+                }
+                tp[u.player as usize] += u_tp;
+            }
+            r0 += self.tp_weight * (tp[1] - tp[0]);
+        }
+
         if self.done {
             match self.winner {
                 Some(0) => r0 += 1.0,

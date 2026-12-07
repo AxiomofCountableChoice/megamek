@@ -325,11 +325,14 @@ class ImpalaLearner:
         lam_epistemic_final=0.0,
         epistemic_decay_steps=10000,
         bootstrap_prob=0.63,
+        schema_version="v1",
     ):
         self.device = device
         self.batch_size = batch_size
         self.expert_batch_size = expert_batch_size
-        self.agent = MegaMekAgent(hidden_dim=128, ensemble_size=8).to(self.device)
+        self.agent = MegaMekAgent(
+            hidden_dim=128, ensemble_size=8, schema_version=schema_version
+        ).to(self.device)
         self.optimizer = Adam(self.agent.parameters(), lr=1e-4)
         self.writer = SummaryWriter(log_dir="runs/impala_master")
 

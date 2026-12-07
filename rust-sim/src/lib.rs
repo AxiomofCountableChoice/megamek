@@ -2,6 +2,7 @@
 
 pub mod action_tree;
 pub mod board;
+pub mod bot;
 pub mod bv;
 pub mod combat;
 pub mod heat;

@@ -1,0 +1,245 @@
+"""
+Zero-copy / fast batch collation adapter bridging `rust_sim` NumPy observations
+directly into PyTorch Geometric `HeteroData` batches conforming to `schema/v2_schema.json`.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
+import torch
+from torch_geometric.data import HeteroData
+
+from models.encoder import DEFAULT_METADATA
+
+# Precomputed mapping from Rust's `src__rel__dst` edge keys to PyG 3-tuples
+EDGE_KEY_TO_TUPLE = {f"{s}__{r}__{d}": (s, r, d) for (s, r, d) in DEFAULT_METADATA[1]}
+EDGE_TUPLES = list(DEFAULT_METADATA[1])
+EDGE_KEYS = [f"{s}__{r}__{d}" for (s, r, d) in EDGE_TUPLES]
+
+
+def obs_to_heterodata(
+    obs: Dict[str, Any],
+    y_sequence: Optional[Sequence[int]] = None,
+    device: Optional[torch.device | str] = None,
+) -> HeteroData:
+    """Convert a single `rust_sim` observation dict into a PyG `HeteroData` graph."""
+    data = HeteroData()
+    data["hex"].x = torch.from_numpy(np.ascontiguousarray(obs["hex_x"], dtype=np.float32))
+    data["unit"].x = torch.from_numpy(np.ascontiguousarray(obs["unit_x"], dtype=np.float32))
+    data["weapon"].x = torch.from_numpy(np.ascontiguousarray(obs["weapon_x"], dtype=np.float32))
+    data.global_context = torch.from_numpy(
+        np.ascontiguousarray(obs["global_context"], dtype=np.float32)
+    ).unsqueeze(0)
+
+    edges = obs["edges"]
+    for key, etuple in zip(EDGE_KEYS, EDGE_TUPLES):
+        arr = edges.get(key)
+        if arr is not None and arr.size > 0:
+            data[etuple].edge_index = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.int64))
+        else:
+            data[etuple].edge_index = torch.empty((2, 0), dtype=torch.long)
+
+    data["action"].x = torch.from_numpy(np.ascontiguousarray(obs["action_x"], dtype=np.float32))
+    num_a = data["action"].x.size(0)
+    data["action"].action_type_id = torch.from_numpy(
+        np.ascontiguousarray(obs["action_type"], dtype=np.int64)
+    )
+    data["action"].parent_idx = torch.from_numpy(
+        np.ascontiguousarray(obs["parent_idx"], dtype=np.int64)
+    )
+    data["action"].next_parent_idx = torch.from_numpy(
+        np.ascontiguousarray(obs["next_parent"], dtype=np.int64)
+    )
+    data["action"].source_unit_idx = torch.from_numpy(
+        np.ascontiguousarray(obs["source_unit_idx"], dtype=np.int64)
+    )
+    data["action"].target_node_idx = torch.from_numpy(
+        np.ascontiguousarray(obs["target_node_idx"], dtype=np.int64)
+    )
+    data["action"].target_node_kind = torch.from_numpy(
+        np.ascontiguousarray(obs["target_node_kind"], dtype=np.int64)
+    )
+    data["action"].target_weapon_idx = torch.from_numpy(
+        np.ascontiguousarray(obs["target_weapon_idx"], dtype=np.int64)
+    )
+    data["action"].weapon_heat_delta = torch.from_numpy(
+        np.ascontiguousarray(obs["weapon_heat_delta"], dtype=np.float32)
+    )
+    data["action"].is_last_primary_slot = torch.from_numpy(
+        np.ascontiguousarray(obs["is_last_primary_slot"], dtype=np.bool_)
+    )
+    data["action"].hits_primary_target = torch.from_numpy(
+        np.ascontiguousarray(obs["hits_primary_target"], dtype=np.bool_)
+    )
+    data["action"].exclusivity_group = torch.full((num_a,), -1, dtype=torch.long)
+
+    if y_sequence is not None:
+        seq = list(y_sequence)
+        data.y_sequence = torch.tensor(seq, dtype=torch.long)
+        data.y_len = torch.tensor([len(seq)], dtype=torch.long)
+
+    if device is not None:
+        data = data.to(device)
+    return data
+
+
+def collate_rust_obs_batch(
+    obs_list: Sequence[Dict[str, Any]],
+    y_sequences: Optional[Sequence[Sequence[int]]] = None,
+    device: Optional[torch.device | str] = None,
+) -> HeteroData:
+    """
+    Fast flat batch collator for a sequence of `N` `rust_sim` observation dicts.
+
+    Produces a single batched `HeteroData` with exact PyG `.batch` and `.ptr` attributes
+    and offset `edge_index` tensors — ~10x faster than `Batch.from_data_list` because it
+    avoids constructing `N` intermediate Python `HeteroData` objects.
+    """
+    n = len(obs_list)
+    if n == 0:
+        raise ValueError("obs_list must be non-empty")
+
+    batch = HeteroData()
+
+    # 1. Node feature concatenation + ptr / batch vectors
+    node_counts = {"hex": [], "unit": [], "weapon": [], "action": []}
+    for obs in obs_list:
+        node_counts["hex"].append(obs["hex_x"].shape[0])
+        node_counts["unit"].append(obs["unit_x"].shape[0])
+        node_counts["weapon"].append(obs["weapon_x"].shape[0])
+        node_counts["action"].append(obs["action_x"].shape[0])
+
+    ptrs: Dict[str, np.ndarray] = {}
+    for nt, counts in node_counts.items():
+        ptr = np.zeros(n + 1, dtype=np.int64)
+        np.cumsum(counts, out=ptr[1:])
+        ptrs[nt] = ptr
+        batch[nt].ptr = torch.from_numpy(ptr)
+        batch[nt].batch = torch.from_numpy(
+            np.repeat(np.arange(n, dtype=np.int64), counts)
+        )
+
+    batch["hex"].x = torch.from_numpy(
+        np.concatenate([obs["hex_x"] for obs in obs_list], axis=0).astype(np.float32, copy=False)
+    )
+    batch["unit"].x = torch.from_numpy(
+        np.concatenate([obs["unit_x"] for obs in obs_list], axis=0).astype(np.float32, copy=False)
+    )
+    batch["weapon"].x = torch.from_numpy(
+        np.concatenate([obs["weapon_x"] for obs in obs_list], axis=0).astype(np.float32, copy=False)
+    )
+    batch.global_context = torch.from_numpy(
+        np.stack([obs["global_context"] for obs in obs_list], axis=0).astype(np.float32, copy=False)
+    )
+
+    # 2. Offset & concatenate all 28 bidirectional HGT edges
+    for key, (src_t, rel, dst_t) in zip(EDGE_KEYS, EDGE_TUPLES):
+        src_ptr = ptrs[src_t]
+        dst_ptr = ptrs[dst_t]
+        src_parts = []
+        dst_parts = []
+        for i, obs in enumerate(obs_list):
+            arr = obs["edges"].get(key)
+            if arr is not None and arr.shape[1] > 0:
+                src_parts.append(arr[0] + src_ptr[i])
+                dst_parts.append(arr[1] + dst_ptr[i])
+        if src_parts:
+            ei = np.stack(
+                [np.concatenate(src_parts, axis=0), np.concatenate(dst_parts, axis=0)],
+                axis=0,
+            ).astype(np.int64, copy=False)
+            batch[(src_t, rel, dst_t)].edge_index = torch.from_numpy(ei)
+        else:
+            batch[(src_t, rel, dst_t)].edge_index = torch.empty((2, 0), dtype=torch.long)
+
+    # 3. Concatenate ActionTree tensors (indices remain graph-local; actor adds ptr[batch])
+    total_a = int(ptrs["action"][-1])
+    if total_a > 0:
+        batch["action"].x = torch.from_numpy(
+            np.concatenate([obs["action_x"] for obs in obs_list], axis=0).astype(
+                np.float32, copy=False
+            )
+        )
+        batch["action"].action_type_id = torch.from_numpy(
+            np.concatenate([obs["action_type"] for obs in obs_list], axis=0).astype(
+                np.int64, copy=False
+            )
+        )
+        batch["action"].parent_idx = torch.from_numpy(
+            np.concatenate([obs["parent_idx"] for obs in obs_list], axis=0).astype(
+                np.int64, copy=False
+            )
+        )
+        batch["action"].next_parent_idx = torch.from_numpy(
+            np.concatenate([obs["next_parent"] for obs in obs_list], axis=0).astype(
+                np.int64, copy=False
+            )
+        )
+        batch["action"].source_unit_idx = torch.from_numpy(
+            np.concatenate([obs["source_unit_idx"] for obs in obs_list], axis=0).astype(
+                np.int64, copy=False
+            )
+        )
+        batch["action"].target_node_idx = torch.from_numpy(
+            np.concatenate([obs["target_node_idx"] for obs in obs_list], axis=0).astype(
+                np.int64, copy=False
+            )
+        )
+        batch["action"].target_node_kind = torch.from_numpy(
+            np.concatenate([obs["target_node_kind"] for obs in obs_list], axis=0).astype(
+                np.int64, copy=False
+            )
+        )
+        batch["action"].target_weapon_idx = torch.from_numpy(
+            np.concatenate([obs["target_weapon_idx"] for obs in obs_list], axis=0).astype(
+                np.int64, copy=False
+            )
+        )
+        batch["action"].weapon_heat_delta = torch.from_numpy(
+            np.concatenate([obs["weapon_heat_delta"] for obs in obs_list], axis=0).astype(
+                np.float32, copy=False
+            )
+        )
+        batch["action"].is_last_primary_slot = torch.from_numpy(
+            np.concatenate([obs["is_last_primary_slot"] for obs in obs_list], axis=0).astype(
+                np.bool_, copy=False
+            )
+        )
+        batch["action"].hits_primary_target = torch.from_numpy(
+            np.concatenate([obs["hits_primary_target"] for obs in obs_list], axis=0).astype(
+                np.bool_, copy=False
+            )
+        )
+        batch["action"].exclusivity_group = torch.full((total_a,), -1, dtype=torch.long)
+    else:
+        batch["action"].x = torch.empty((0, 16), dtype=torch.float32)
+        for attr in (
+            "action_type_id",
+            "parent_idx",
+            "next_parent_idx",
+            "source_unit_idx",
+            "target_node_idx",
+            "target_node_kind",
+            "target_weapon_idx",
+            "exclusivity_group",
+        ):
+            setattr(batch["action"], attr, torch.empty((0,), dtype=torch.long))
+        batch["action"].weapon_heat_delta = torch.empty((0,), dtype=torch.float32)
+        batch["action"].is_last_primary_slot = torch.empty((0,), dtype=torch.bool)
+        batch["action"].hits_primary_target = torch.empty((0,), dtype=torch.bool)
+
+    if y_sequences is not None:
+        flat_y: List[int] = []
+        lens: List[int] = []
+        for seq in y_sequences:
+            s = list(seq)
+            flat_y.extend(s)
+            lens.append(len(s))
+        batch.y_sequence = torch.tensor(flat_y, dtype=torch.long)
+        batch.y_len = torch.tensor(lens, dtype=torch.long)
+
+    if device is not None:
+        batch = batch.to(device, non_blocking=True)
+    return batch
