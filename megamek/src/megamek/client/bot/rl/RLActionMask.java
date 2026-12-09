@@ -39,6 +39,11 @@ public class RLActionMask {
         public Integer dest_index;
         public Integer dest_facing;
         public Integer mp_used;
+        public Integer hexes_moved;
+        public Integer move_mode;
+        public Integer tmm;
+        public Boolean ends_prone;
+        public Boolean psr_risk;
         public Boolean is_walk;
         public Boolean is_run;
         public Boolean is_jump;
@@ -50,21 +55,37 @@ public class RLActionMask {
         public Integer source_entity_index;
         public Integer target_entity_index;
         public Integer target_entity_id;
+        public Integer target_dist;
+        public Float target_armor_ratio;
+        public Boolean target_is_prone;
+        public Boolean in_forward_arc;
+        public Boolean is_rear_arc;
         public List<RLWeaponMask> valid_weapons;
         public List<RLPhysicalMask> valid_attacks;
     }
 
     public static class RLWeaponMask {
         public Integer weapon_id;
+        public Integer weapon_ord;
         public String weapon_name;
         public Integer to_hit;
         public Integer secondary_to_hit;
+        public Float weapon_heat;
+        public Float ammo_ratio;
+        public Float base_damage;
+        public Boolean is_cluster;
+        public Boolean is_lrm;
+        public Boolean is_srm;
+        public Integer rack_size;
     }
 
     public static class RLPhysicalMask {
         public Integer action_type;
+        public Integer atk_kind_idx;
         public String name;
         public Integer to_hit;
+        public Float base_damage;
+        public Boolean self_psr_risk;
     }
 
     // --- Behavioral Cloning Trajectory Classes ---

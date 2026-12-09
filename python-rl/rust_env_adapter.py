@@ -73,7 +73,6 @@ def obs_to_heterodata(
     data["action"].hits_primary_target = torch.from_numpy(
         np.ascontiguousarray(obs["hits_primary_target"], dtype=np.bool_)
     )
-    data["action"].exclusivity_group = torch.full((num_a,), -1, dtype=torch.long)
 
     if y_sequence is not None:
         seq = list(y_sequence)
@@ -212,7 +211,6 @@ def collate_rust_obs_batch(
                 np.bool_, copy=False
             )
         )
-        batch["action"].exclusivity_group = torch.full((total_a,), -1, dtype=torch.long)
     else:
         batch["action"].x = torch.empty((0, 16), dtype=torch.float32)
         for attr in (
@@ -223,7 +221,6 @@ def collate_rust_obs_batch(
             "target_node_idx",
             "target_node_kind",
             "target_weapon_idx",
-            "exclusivity_group",
         ):
             setattr(batch["action"], attr, torch.empty((0,), dtype=torch.long))
         batch["action"].weapon_heat_delta = torch.empty((0,), dtype=torch.float32)

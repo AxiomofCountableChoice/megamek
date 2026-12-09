@@ -38,7 +38,9 @@ public class RLDataCollectionPrincess extends Princess {
         setBehaviorSettings(bs);
         
         this.dataPipeline = new RLDataPipeline(this);
-        this.dataPipeline.listenForPython(listenPort);
+        if (listenPort > 0) {
+            this.dataPipeline.listenForPython(listenPort);
+        }
     }
     
     @Override

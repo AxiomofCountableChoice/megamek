@@ -22,8 +22,8 @@ pub mod py_bindings;
 #[cfg(kani)]
 mod kani_proofs;
 
-/// Frozen v2 tensor & action-tree contract version matching `schema/v2_schema.json`.
-pub const SCHEMA_VERSION: &str = "2.0";
+/// Frozen v2.1 tensor & action-tree contract version matching `schema/v2_schema.json`.
+pub const SCHEMA_VERSION: &str = "2.1";
 
 pub fn schema_version() -> &'static str {
     SCHEMA_VERSION
@@ -40,7 +40,7 @@ mod tests {
 
     #[test]
     fn test_schema_version_matches_v2() {
-        assert_eq!(schema_version(), "2.0");
+        assert_eq!(schema_version(), "2.1");
     }
 
     #[test]

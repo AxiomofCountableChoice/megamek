@@ -203,11 +203,11 @@ class ExpertReplayBuffer:
     def _is_valid_expert_graph(g) -> bool:
         if getattr(g, "y_sequence", None) is None or g.y_sequence.numel() == 0:
             return False
-        if "action" not in g.node_types or g["action"].x is None or g["action"].x.dim() != 2 or g["action"].x.size(1) != 12:
+        if "action" not in g.node_types or g["action"].x is None or g["action"].x.dim() != 2 or g["action"].x.size(1) != 16:
             return False
         if ("hex", "occupied_by", "unit") not in g.edge_types:
             return False
-        if getattr(g, "global_context", None) is None or g.global_context.size(-1) != 12:
+        if getattr(g, "global_context", None) is None or g.global_context.size(-1) != 14:
             return False
         return True
 
@@ -325,7 +325,7 @@ class ImpalaLearner:
         lam_epistemic_final=0.0,
         epistemic_decay_steps=10000,
         bootstrap_prob=0.63,
-        schema_version="v1",
+        schema_version="2.1",
     ):
         self.device = device
         self.batch_size = batch_size

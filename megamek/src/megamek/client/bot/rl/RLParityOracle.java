@@ -58,9 +58,11 @@ import megamek.common.net.packets.Packet;
 import megamek.common.pathfinder.ShortestPathFinder;
 import megamek.common.rolls.TargetRoll;
 import megamek.common.units.BipedMek;
+import megamek.common.units.EjectedCrew;
 import megamek.common.units.Entity;
 import megamek.common.units.EntityMovementType;
 import megamek.common.units.Mek;
+import megamek.common.units.Tank;
 import megamek.common.units.Terrains;
 import megamek.server.Server;
 import megamek.server.totalWarfare.TWGameManager;
@@ -207,6 +209,7 @@ public class RLParityOracle {
             case "calc_weapon_to_hit" -> handleCalcWeaponToHit(req);
             case "calc_physical_to_hit" -> handleCalcPhysicalToHit(req);
             case "resolve_atomic_phase" -> handleResolveAtomicPhase(req);
+            case "extract_v2_obs" -> handleExtractV2Obs(req);
             default -> throw new IllegalArgumentException("Unknown command: " + cmd);
         };
     }
@@ -437,6 +440,7 @@ public class RLParityOracle {
         if (unitSpecs != null) {
             for (Map<String, Object> us : unitSpecs) {
                 Entity e = parseEntity((String) us.get("mtf"));
+                int pristineBv = e.calculateBattleValue(true, true);
                 int id = ((Number) us.get("id")).intValue();
                 int ownerIdx = us.get("player") instanceof Number n ? n.intValue() : 0;
                 Player owner = ownerIdx == 0 ? p0 : p1;
@@ -489,21 +493,108 @@ public class RLParityOracle {
                     if (us.get("piloting") instanceof Number pVal) {
                         e.getCrew().setPiloting(pVal.intValue(), 0);
                     }
+                    if (us.get("pilot_hits") instanceof Number phVal) {
+                        e.getCrew().setHits(phVal.intValue(), 0);
+                    }
+                    if (Boolean.TRUE.equals(us.get("pilot_unconscious"))) {
+                        e.getCrew().setUnconscious(true, 0);
+                    }
+                    if (Boolean.TRUE.equals(us.get("pilot_dead"))) {
+                        e.getCrew().setDead(true, 0);
+                        e.setDestroyed(true);
+                    }
+                }
+                if (e instanceof Tank tk) {
+                    if (Boolean.TRUE.equals(us.get("turret_locked")) && !tk.hasNoTurret()) {
+                        tk.lockTurret(tk.getLocTurret());
+                    }
+                    if (us.get("stunned_turns") instanceof Number stVal) {
+                        tk.setStunnedTurns(stVal.intValue());
+                    }
                 }
                 if (us.get("armor_front") instanceof List<?> afList) {
-                    for (int loc = 0; loc < Math.min(8, afList.size()); loc++) {
+                    for (int loc = 0; loc < Math.min(e.locations(), afList.size()); loc++) {
                         e.setArmor(((Number) afList.get(loc)).intValue(), loc, false);
                     }
                 }
                 if (us.get("armor_rear") instanceof List<?> arList) {
                     int[] rearLocs = new int[] { Mek.LOC_CENTER_TORSO, Mek.LOC_RIGHT_TORSO, Mek.LOC_LEFT_TORSO };
                     for (int i = 0; i < Math.min(3, arList.size()); i++) {
-                        e.setArmor(((Number) arList.get(i)).intValue(), rearLocs[i], true);
+                        if (rearLocs[i] < e.locations() && e.hasRearArmor(rearLocs[i])) {
+                            e.setArmor(((Number) arList.get(i)).intValue(), rearLocs[i], true);
+                        }
                     }
                 }
                 if (us.get("internal") instanceof List<?> intList) {
-                    for (int loc = 0; loc < Math.min(8, intList.size()); loc++) {
-                        e.setInternal(((Number) intList.get(loc)).intValue(), loc);
+                    boolean anyDestroyed = false;
+                    for (int loc = 0; loc < Math.min(e.locations(), intList.size()); loc++) {
+                        int iv = ((Number) intList.get(loc)).intValue();
+                        if (iv <= 0) {
+                            e.destroyLocation(loc);
+                            if (e instanceof Mek) {
+                                if (loc == Mek.LOC_RIGHT_TORSO) {
+                                    e.destroyLocation(Mek.LOC_RIGHT_ARM);
+                                } else if (loc == Mek.LOC_LEFT_TORSO) {
+                                    e.destroyLocation(Mek.LOC_LEFT_ARM);
+                                }
+                            }
+                            anyDestroyed = true;
+                        } else {
+                            e.setInternal(iv, loc);
+                        }
+                    }
+                    if (anyDestroyed) {
+                        e.applyDamage();
+                    }
+                }
+                if (us.get("ammo_shots") instanceof List<?> amList) {
+                    List<AmmoMounted> bins = e.getAmmo();
+                    boolean[] used = new boolean[bins.size()];
+                    for (Object obj : amList) {
+                        if (!(obj instanceof Map<?, ?> ab)) continue;
+                        int loc = ab.get("loc") instanceof Number n ? n.intValue() : -1;
+                        int shots = ab.get("shots") instanceof Number n ? n.intValue() : 0;
+                        boolean dest = Boolean.TRUE.equals(ab.get("destroyed"));
+                        String nameLc = ab.get("name") instanceof String s ? s.toLowerCase() : "";
+                        int match = -1;
+                        if (!nameLc.isEmpty()) {
+                            for (int bi = 0; bi < bins.size(); bi++) {
+                                if (!used[bi] && bins.get(bi).getLocation() == loc
+                                        && bins.get(bi).getName().toLowerCase().contains(nameLc)) {
+                                    match = bi;
+                                    break;
+                                }
+                            }
+                        }
+                        if (match < 0) {
+                            for (int bi = 0; bi < bins.size(); bi++) {
+                                if (!used[bi] && bins.get(bi).getLocation() == loc) {
+                                    match = bi;
+                                    break;
+                                }
+                            }
+                        }
+                        if (match >= 0) {
+                            bins.get(match).setShotsLeft(shots);
+                            if (dest) {
+                                bins.get(match).setDestroyed(true);
+                                bins.get(match).setHit(true);
+                            }
+                            used[match] = true;
+                        }
+                    }
+                }
+                if (us.get("weapons_status") instanceof List<?> wsList) {
+                    List<WeaponMounted> wms = RLV2TensorBuilder.canonicalWeaponList(e);
+                    for (int wi = 0; wi < Math.min(wms.size(), wsList.size()); wi++) {
+                        if (!(wsList.get(wi) instanceof Map<?, ?> ws)) continue;
+                        if (Boolean.TRUE.equals(ws.get("destroyed"))) {
+                            wms.get(wi).setDestroyed(true);
+                            wms.get(wi).setHit(true);
+                        }
+                        if (Boolean.TRUE.equals(ws.get("used_this_round"))) {
+                            wms.get(wi).setUsedThisRound(true);
+                        }
                     }
                 }
                 if (us.get("crits_hit") instanceof List<?> chList) {
@@ -524,8 +615,30 @@ public class RLParityOracle {
                     }
                     e.applyDamage();
                 }
-                game.addEntity(e);
+                if (Boolean.TRUE.equals(us.get("destroyed"))) {
+                    e.setDestroyed(true);
+                }
+                if (Boolean.TRUE.equals(us.get("done"))) {
+                    e.setDone(true);
+                }
+                if (Boolean.TRUE.equals(us.get("out_of_game"))) {
+                    e.setDestroyed(true);
+                    e.setPosition(null);
+                    game.getOutOfGameEntitiesVector().add(e);
+                } else {
+                    game.addEntity(e);
+                }
+                e.setInitialBV(pristineBv);
             }
+        }
+        if (Boolean.TRUE.equals(req.get("inject_ejected_crew"))) {
+            EjectedCrew crewEnt = new EjectedCrew();
+            crewEnt.setId(999);
+            crewEnt.setOwner(p0);
+            crewEnt.setGame(game);
+            crewEnt.setDeployed(true);
+            crewEnt.setPosition(new Coords(1, 1));
+            game.addEntity(crewEnt);
         }
         return game;
     }
@@ -780,6 +893,147 @@ public class RLParityOracle {
         res.put("rng_int_tape", tape.getIntTape());
         res.put("rng_int_consumed", tape.getIntCursor());
         res.put("reports", reports);
+        return res;
+    }
+
+    /**
+     * Layer 4 Parity Oracle command: hydrates a full game state and returns the exact {@code v2.1}
+     * {@code TOPOLOGY} + step payload produced by {@link RLV2TensorBuilder} so
+     * {@code test_schema_parity.py} can verify {@code torch.allclose(..., atol=1e-6)} against
+     * {@code rust_sim.extract_v2_obs_from_parity_json}.
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> handleExtractV2Obs(Map<String, Object> req) throws Exception {
+        Game game = buildHydratedGame(req);
+        String phaseStr = ((String) req.getOrDefault("phase", "MOVEMENT")).toUpperCase();
+        GamePhase gp;
+        String context;
+        switch (phaseStr) {
+            case "MOVEMENT", "MOVEMENT_INFERENCE" -> {
+                gp = GamePhase.MOVEMENT;
+                context = "MOVEMENT_INFERENCE";
+            }
+            case "FIRING", "WEAPON_INFERENCE" -> {
+                gp = GamePhase.FIRING;
+                context = "WEAPON_INFERENCE";
+            }
+            case "PHYSICAL", "PHYSICAL_INFERENCE" -> {
+                gp = GamePhase.PHYSICAL;
+                context = "PHYSICAL_INFERENCE";
+            }
+            default -> throw new IllegalArgumentException("Unsupported phase: " + phaseStr);
+        }
+        game.setPhase(gp);
+
+        int activePlayerId = req.get("active_player") instanceof Number n ? n.intValue() : 0;
+        Player localPlayer = game.getPlayer(activePlayerId);
+        int turnCounter = req.get("turn_counter") instanceof Number n ? n.intValue() : 0;
+        boolean initWinnerIsMe;
+        if (req.get("initiative_winner_is_me") instanceof Boolean b) {
+            initWinnerIsMe = b;
+        } else {
+            int initWinner = req.get("initiative_winner") instanceof Number n ? n.intValue() : 0;
+            initWinnerIsMe = (initWinner == activePlayerId);
+        }
+
+        double[] initBvOverride = null;
+        if (req.get("initial_team_bv") instanceof List<?> bvList && bvList.size() == 2) {
+            double b0 = ((Number) bvList.get(0)).doubleValue();
+            double b1 = ((Number) bvList.get(1)).doubleValue();
+            initBvOverride = activePlayerId == 0 ? new double[] { b0, b1 } : new double[] { b1, b0 };
+        }
+
+        // Preserve fallback positions for out-of-game destroyed units from unit spec
+        Map<Integer, Coords> lastKnownPos = new HashMap<>();
+        if (req.get("units") instanceof List<?> unitSpecs) {
+            for (Object uo : unitSpecs) {
+                if (uo instanceof Map<?, ?> us && us.get("id") instanceof Number idN
+                        && us.get("x") instanceof Number xN && us.get("y") instanceof Number yN) {
+                    lastKnownPos.put(idN.intValue(), new Coords(xN.intValue(), yN.intValue()));
+                }
+            }
+        }
+
+        // Add any already-declared pending weapon attacks in FIRING phase
+        if (req.get("pending_weapon_attacks") instanceof List<?> pendList) {
+            for (Object po : pendList) {
+                if (!(po instanceof Map<?, ?> pm)) continue;
+                int aid = ((Number) pm.get("attacker_id")).intValue();
+                int tid = ((Number) pm.get("target_id")).intValue();
+                int wOrd = ((Number) pm.get("weapon_idx")).intValue();
+                Entity ae = game.getEntity(aid);
+                Entity te = game.getEntity(tid);
+                if (ae != null && te != null) {
+                    List<WeaponMounted> awms = RLV2TensorBuilder.canonicalWeaponList(ae);
+                    if (wOrd >= 0 && wOrd < awms.size()) {
+                        int eqNum = ae.getEquipmentNum(awms.get(wOrd));
+                        game.addAction(new WeaponAttackAction(aid, te.getTargetType(), tid, eqNum));
+                    }
+                }
+            }
+        }
+
+        RLV2TensorBuilder.CanonicalRoster roster = RLV2TensorBuilder.collectCanonicalRoster(game);
+        Map<Integer, List<RLV2TensorBuilder.CanonicalMove>> movesById = new HashMap<>();
+        for (Entity u : roster.units) {
+            if (RLV2TensorBuilder.isUnitAlive(u) && !u.isImmobile()) {
+                movesById.put(u.getId(), RLV2TensorBuilder.computeCanonicalMoves(game, u));
+            }
+        }
+
+        // Determine selectable units (explicit `selectable_ids` or eligible owned units)
+        List<Entity> selectable = new ArrayList<>();
+        if (req.get("selectable_ids") instanceof List<?> selIds && !selIds.isEmpty()) {
+            Set<Integer> selSet = new HashSet<>();
+            for (Object sid : selIds) {
+                if (sid instanceof Number n) selSet.add(n.intValue());
+            }
+            for (Entity u : roster.units) {
+                if (RLV2TensorBuilder.isFriendly(u, localPlayer)) {
+                    boolean isSel = selSet.contains(u.getId()) && RLV2TensorBuilder.isUnitAlive(u);
+                    u.setDone(!isSel);
+                    if (isSel) {
+                        selectable.add(u);
+                    }
+                }
+            }
+        } else {
+            for (Entity u : roster.units) {
+                if (RLV2TensorBuilder.isFriendly(u, localPlayer)
+                        && RLV2TensorBuilder.isEligibleForCurrentPhase(game, roster, u)) {
+                    selectable.add(u);
+                }
+            }
+        }
+
+        Map<String, Object> topology = RLV2TensorBuilder.buildTopologyPayload(game.getBoard());
+        Map<String, Object> stateMap = RLV2TensorBuilder.buildStatePayload(
+                game, roster, localPlayer, turnCounter, lastKnownPos, movesById, initWinnerIsMe, initBvOverride);
+
+        RLActionMask maskData = new RLActionMask();
+        maskData.selectable_entities = RLV2TensorBuilder.extractSelectableV2Indices(roster, selectable);
+        if (gp == GamePhase.MOVEMENT) {
+            List<RLActionMask.RLPathMask> pmOut = new ArrayList<>();
+            RLV2TensorBuilder.buildMovementMaskV2(roster, selectable, movesById, pmOut);
+            maskData.valid_paths = pmOut;
+        } else if (gp == GamePhase.FIRING) {
+            maskData.valid_twists = RLV2TensorBuilder.buildFiringMaskV2(game, roster, selectable);
+        } else if (gp == GamePhase.PHYSICAL) {
+            maskData.valid_targets = RLV2TensorBuilder.buildPhysicalMaskV2(game, roster, selectable);
+        }
+
+        Map<String, Object> stepPayload = new LinkedHashMap<>();
+        stepPayload.put("schema_version", RLV2TensorBuilder.SCHEMA_VERSION);
+        stepPayload.put("context", context);
+        stepPayload.put("state", stateMap);
+        stepPayload.put("mask", maskData);
+        stepPayload.put("rewards", Map.of(
+                "bv1", 0.0, "bv2", 0.0, "initial_bv1", 0.0, "initial_bv2", 0.0,
+                "vp1", 0.0, "vp2", 0.0, "tp1", 0.0, "tp2", 0.0));
+
+        Map<String, Object> res = okMap();
+        res.put("topology", topology);
+        res.put("payload", stepPayload);
         return res;
     }
 }

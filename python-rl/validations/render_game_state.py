@@ -103,6 +103,7 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
             "total_reward": total_reward,
             "reports": raw.get("reports", []),
             "entities": state.get("entities", []),
+            "unit_positions": state.get("unit_positions", []),
             "weapons": state.get("weapons", []),
             "los_threats": state.get("los_threat_edges", []),
             "los_targets": state.get("los_target_edges", []),
@@ -316,14 +317,12 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
             for(let y=0; y<height; y++) {{
                 for(let x=0; x<width; x++) {{
                     let idx = y * width + x;
-                    let hexFeat = hexes[idx] || Array(14).fill(0);
-                    // 0:elev, 1:woods, 2:water, 3:pavement, 4:building, 5:rough, 6:rubble, 7:swamp, 8:mud, 9:ice, 10:snow, 11:fire, 12:smoke, 13:impassable
-                    
+                    let hexFeat = hexes[idx] || Array(16).fill(0);
+                    // v2.1: 0:elev/10, 1:rel_elev, 2:woods/2, 3:water/4, 4:rough, 5:pavement, 6:road, 7:rubble, 8:building, 9:swamp
                     let className = "hex hex-clear";
-                    if (hexFeat[13] > 0) className = "hex hex-impassable";
-                    else if (hexFeat[1] > 0) className = "hex hex-woods";
-                    else if (hexFeat[2] > 0) className = "hex hex-water";
-                    else if (hexFeat[7] > 0) className = "hex hex-swamp";
+                    if (hexFeat[2] > 0) className = "hex hex-woods";
+                    else if (hexFeat[3] > 0) className = "hex hex-water";
+                    else if (hexFeat[9] > 0) className = "hex hex-swamp";
                     
                     let px = SVG_PAD + x * HEX_WIDTH * 0.75;
                     let py = SVG_PAD + y * HEX_HEIGHT + (x % 2 !== 0 ? HEX_HEIGHT/2 : 0);
@@ -339,18 +338,31 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
                     poly.setAttribute("class", className);
                     svg.appendChild(poly);
                     
-                    if (hexFeat[0] > 0) {{
+                    let elevInt = Math.round((hexFeat[0] || 0) * 10);
+                    if (elevInt !== 0) {{
                         let txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
                         txt.setAttribute("x", px);
                         txt.setAttribute("y", py - HEX_SIZE/2 + 5);
                         txt.setAttribute("fill", "#888");
                         txt.setAttribute("font-size", "10");
                         txt.setAttribute("text-anchor", "middle");
-                        txt.textContent = hexFeat[0];
+                        txt.textContent = elevInt;
                         svg.appendChild(txt);
                     }}
                 }}
             }}
+        }}
+        
+        function getUnitXY(stepData, idx) {{
+            if (stepData.unit_positions && stepData.unit_positions[idx]) {{
+                return stepData.unit_positions[idx];
+            }}
+            const u = stepData.entities && stepData.entities[idx];
+            if (!u) return [-1, -1];
+            return [
+                Math.round(u[1] * Math.max(width - 1, 1)),
+                Math.round(u[2] * Math.max(height - 1, 1))
+            ];
         }}
         
         function getPxPy(x, y) {{
@@ -573,7 +585,8 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
                         if (selectedUnitIdx !== -1 && t[0] !== selectedUnitIdx) return;
                         let u = stepData.entities[t[0]];
                         if (!u) return;
-                        let uPos = getPxPy(u[1], u[2]);
+                        let uXY = getUnitXY(stepData, t[0]);
+                        let uPos = getPxPy(uXY[0], uXY[1]);
                         let hx = t[1] % width;
                         let hy = Math.floor(t[1] / width);
                         let hPos = getPxPy(hx, hy);
@@ -599,8 +612,10 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
                     let u1 = stepData.entities[t[0]];
                     let u2 = stepData.entities[t[1]];
                     if(!u1 || !u2) return;
-                    let uPos1 = getPxPy(u1[1], u1[2]);
-                    let uPos2 = getPxPy(u2[1], u2[2]);
+                    let uXY1 = getUnitXY(stepData, t[0]);
+                    let uXY2 = getUnitXY(stepData, t[1]);
+                    let uPos1 = getPxPy(uXY1[0], uXY1[1]);
+                    let uPos2 = getPxPy(uXY2[0], uXY2[1]);
                     
                     let line = document.createElementNS("http://www.w3.org/2000/svg", "line");
                     line.setAttribute("x1", uPos1[0]); line.setAttribute("y1", uPos1[1]);
@@ -612,9 +627,10 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
             
             if (stepData.entities) {{
                 stepData.entities.forEach((u, i) => {{
-                    if (u[1] < 0 || u[2] < 0) return; // Not on board
+                    let uXY = getUnitXY(stepData, i);
+                    if (uXY[0] < 0 || uXY[1] < 0 || u[19] > 0.5) return; // Not on board or destroyed
                     let isFriendly = u[0] > 0.5;
-                    let pos = getPxPy(u[1], u[2]);
+                    let pos = getPxPy(uXY[0], uXY[1]);
                     
                     let g = document.createElementNS("http://www.w3.org/2000/svg", "g");
                     
@@ -672,7 +688,8 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
                 
                 if (activeIdx !== -1 && stepData.entities[activeIdx]) {{
                     let shooter = stepData.entities[activeIdx];
-                    let shooterPos = getPxPy(shooter[1], shooter[2]);
+                    let sXY = getUnitXY(stepData, activeIdx);
+                    let shooterPos = getPxPy(sXY[0], sXY[1]);
                     
                     // Twist
                     if (stepData.action.twist !== undefined && stepData.action.twist !== 0) {{
@@ -707,7 +724,8 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
                         targetSet.forEach(tgtNodeIdx => {{
                             let targetIdx = tgtNodeIdx;
                             if (stepData.entities[targetIdx]) {{
-                                let targetPos = getPxPy(stepData.entities[targetIdx][1], stepData.entities[targetIdx][2]);
+                                let tXY = getUnitXY(stepData, targetIdx);
+                                let targetPos = getPxPy(tXY[0], tXY[1]);
                                 
                                 let line = document.createElementNS("http://www.w3.org/2000/svg", "line");
                                 line.setAttribute("x1", shooterPos[0]); line.setAttribute("y1", shooterPos[1]);
@@ -738,29 +756,31 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
             let locs = ["HD", "CT", "RT", "LT", "RA", "LA", "RL", "LL"];
             
             let statusHtml = [];
-            if(u[17]) statusHtml.push('PRONE');
-            if(u[18]) statusHtml.push('DESTROYED');
-            if(u[19]) statusHtml.push('IMMOBILE');
+            if(u[18] > 0.5) statusHtml.push('PRONE');
+            if(u[19] > 0.5) statusHtml.push('DESTROYED');
+            if(u[20] > 0.5) statusHtml.push('IMMOBILE');
+            if(u[21] > 0.5) statusHtml.push('SHUTDOWN');
             
             let html = `
                 <div style="font-weight:bold; font-size: 1.1em; margin-bottom: 5px; color:${{u[0]>0.5 ? '#2b70c9' : '#c92b2b'}}">Unit ${{selectedUnitIdx}} (${{u[0]>0.5 ? 'Friendly' : 'Enemy'}})</div>
                 <div style="color:orange; font-weight:bold;">${{statusHtml.join(' | ')}}</div>
                 <table style="margin-top: 5px;">
-                    <tr><th>Heat</th><td>${{u[5]}} / ${{u[6]}}</td></tr>
-                    <tr><th>MP</th><td>W:${{u[13]}} R:${{u[14]}} J:${{u[15]}}</td></tr>
-                    <tr><th>TMM</th><td>${{u[9]}}</td></tr>
-                    <tr><th>Crew</th><td>G:${{u[11]}} P:${{u[12]}}</td></tr>
-                    <tr><th>Stats</th><td>${{u[16]}}t, H:${{u[20]}}</td></tr>
+                    <tr><th>Heat</th><td>${{Math.round(u[7]*30)}} / ${{Math.round(u[8]*30)}}</td></tr>
+                    <tr><th>MP</th><td>W:${{Math.round(u[14]*10)}} R:${{Math.round(u[15]*15)}} J:${{Math.round(u[16]*10)}}</td></tr>
+                    <tr><th>TMM</th><td>${{Math.round(u[11]*5)}}</td></tr>
+                    <tr><th>Crew</th><td>G:${{Math.round(u[12]*8)}} P:${{Math.round(u[13]*8)}} Hits:${{Math.round((u[56]||0)*6)}}</td></tr>
+                    <tr><th>Stats</th><td>${{Math.round(u[17]*100)}}t | BV:${{Math.round((u[55]||0)*3000)}}</td></tr>
                 </table>
                 
                 <h4 style="margin:10px 0 5px 0">Armor / Structure</h4>
                 <table>
-                    <tr><th>Loc</th><th>Armor</th><th>Struct</th></tr>
+                    <tr><th>Loc</th><th>Armor</th><th>Rear</th><th>Struct</th></tr>
             `;
+            const rearMap = {{1: 44, 2: 45, 3: 46}};
             for(let i=0; i<8; i++) {{
-                let a = u[21+i] < 0 ? "DEST" : (u[21+i] * 100).toFixed(0) + "%";
-                let ra = u[29+i] < 0 ? "DEST" : (u[29+i] * 100).toFixed(0) + "%";
-                let s = u[37+i] < 0 ? "DEST" : (u[37+i] * 100).toFixed(0) + "%";
+                let a = (u[36+i] * 100).toFixed(0) + "%";
+                let ra = rearMap[i] !== undefined ? ((u[rearMap[i]] * 100).toFixed(0) + "%") : "-";
+                let s = (u[47+i] * 100).toFixed(0) + "%";
                 html += `<tr><td>${{locs[i]}}</td><td>${{a}}</td><td>${{ra}}</td><td>${{s}}</td></tr>`;
             }}
             html += `</table>`;

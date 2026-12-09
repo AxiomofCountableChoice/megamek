@@ -1,63 +1,47 @@
+"""
+Pure v2.1 StateParser translating MegaMek `RLDataPipeline` / `RLV2TensorBuilder` MessagePack
+payloads directly into PyTorch Geometric `HeteroData` graphs matching `schema/v2_schema.json`
+and `rust-sim/src/action_tree.rs` bit-for-bit (`torch.allclose(..., atol=1e-6)`).
+"""
+
+from __future__ import annotations
+
 import math
+from typing import Any, Dict, List, Optional, Tuple
+
 import torch
 from torch_geometric.data import HeteroData
 
 
 class StateParser:
     """
-    Converts dynamic dictionary state from MegaMek into PyTorch Geometric Graph representations.
-    Utilizes Delta Caching for static terrain geometries and constructs a phase-agnostic
-    Unified Hierarchical Action Tree on HeteroData['action'] with root SELECT_UNIT nodes.
+    Converts v2.1 MegaMek `TOPOLOGY` + step delta payloads into PyG `HeteroData` graphs with:
+      - `hex.x` `(N_hex, 16)`, `unit.x` `(N_unit, 66)`, `weapon.x` `(N_weapon, 14)`
+      - `global_context` `(1, 14)`
+      - All 28 canonically sorted bidirectional HGT edge types
+      - Canonical Weapon-Ordered ActionTree on `HeteroData['action']` (`action.x: 16`,
+        3-slot node bindings, `last_primary_capable_slot` + TW p. 109 bijection guard,
+        dynamic `weapon_heat_delta`, and `raw_meta` for live MegaMek decoding).
     """
-    # Unit/Entity Feature Indices
-    UNIT_FEAT_IS_FRIENDLY = 0
-    UNIT_FEAT_X = 1
-    UNIT_FEAT_Y = 2
-    UNIT_FEAT_SIN_FACING = 3
-    UNIT_FEAT_COS_FACING = 4
-    UNIT_FEAT_HEAT = 5
-    UNIT_FEAT_MAX_HEAT = 6
-    UNIT_FEAT_ARMOR = 7
-    UNIT_FEAT_STRUCTURE = 8
-    UNIT_FEAT_TMM = 9
-    UNIT_FEAT_SPEED_MODE = 10
-    UNIT_FEAT_GUNNERY = 11
-    UNIT_FEAT_PILOTING = 12
-    UNIT_FEAT_WALK_MP = 13
-    UNIT_FEAT_RUN_MP = 14
-    UNIT_FEAT_JUMP_MP = 15
-    UNIT_FEAT_WEIGHT = 16
-    UNIT_FEAT_IS_PRONE = 17
-    UNIT_FEAT_IS_DESTROYED = 18
-    UNIT_FEAT_IS_IMMOBILE = 19
-    UNIT_FEAT_HEIGHT = 20
 
-    UNIT_FEAT_LOCATIONS_ARMOR_OFFSET = 21
-    UNIT_FEAT_LOCATIONS_REAR_ARMOR_OFFSET = 29
-    UNIT_FEAT_LOCATIONS_INTERNAL_OFFSET = 37
+    SCHEMA_VERSION = "2.1"
+    HEX_FEAT_DIM = 16
+    UNIT_FEAT_DIM = 66
+    WEAPON_FEAT_DIM = 14
+    GLOBAL_CTX_DIM = 14
+    ACTION_FEAT_DIM = 16
 
-    # Weapon Feature Indices
-    WEAPON_FEAT_MIN_RANGE = 0
-    WEAPON_FEAT_SHORT_RANGE = 1
-    WEAPON_FEAT_MEDIUM_RANGE = 2
-    WEAPON_FEAT_LONG_RANGE = 3
-    WEAPON_FEAT_DAMAGE = 4
-    WEAPON_FEAT_IS_OPERATIONAL = 5
-    WEAPON_FEAT_IS_CLUSTER = 6
-    WEAPON_FEAT_NUM_CLUSTERS = 7
-    WEAPON_FEAT_SALVOS_REMAINING = 8
-    WEAPON_FEAT_HEAT = 9
-
-    # Unified Sub-Action Types (8 one-hot classes + 4 normalized continuous features = 12 dims)
+    # Canonical v2.1 Sub-Action Type IDs (0..9) matching schema/v2_schema.json
     ACTION_SELECT_UNIT = 0
     ACTION_MOVE_HEX = 1
     ACTION_MOVE_PATH = 2
     ACTION_TORSO_TWIST = 3
-    ACTION_SELECT_TARGET = 4
-    ACTION_FIRE_WEAPON = 5
-    ACTION_PHYSICAL_ATTACK = 6
-    ACTION_END_DECLARATION = 7
-    ACTION_FEATURE_DIM = 12
+    ACTION_SELECT_PRIMARY_TARGET = 4
+    ACTION_WEAPON_ASSIGN_TARGET = 5
+    ACTION_WEAPON_SKIP = 6
+    ACTION_SELECT_PHYSICAL_TARGET = 7
+    ACTION_PHYSICAL_ATTACK = 8
+    ACTION_END_OR_HOLD_FIRE = 9
 
     # Exact 2d6 cumulative probability table P(2d6 >= N) for target numbers 2..12
     _TWO_D6_PROBS = {
@@ -74,12 +58,44 @@ class StateParser:
         12: 1.0 / 36.0,
     }
 
-    def __init__(self, ablate_ephemeral=False):
+    # Exact MegaMek / rust-sim Compute.clusterHitsTable for rack sizes 1..=20 & 2d6 rolls 2..=12
+    _CLUSTER_TABLE = (
+        (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),      # 1
+        (1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2),      # 2
+        (1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3),      # 3
+        (1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4),      # 4
+        (1, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5),      # 5
+        (2, 2, 3, 3, 4, 4, 4, 5, 5, 6, 6),      # 6
+        (2, 2, 3, 4, 4, 4, 4, 6, 6, 7, 7),      # 7
+        (2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8),      # 8
+        (3, 3, 4, 5, 5, 5, 5, 7, 7, 9, 9),      # 9
+        (3, 3, 4, 6, 6, 6, 6, 8, 8, 10, 10),    # 10
+        (4, 4, 5, 7, 7, 7, 7, 9, 9, 11, 11),    # 11
+        (4, 4, 5, 8, 8, 8, 8, 10, 10, 12, 12),  # 12
+        (4, 4, 5, 8, 8, 8, 8, 11, 11, 13, 13),  # 13
+        (5, 5, 6, 9, 9, 9, 9, 11, 11, 14, 14),  # 14
+        (5, 5, 6, 9, 9, 9, 9, 12, 12, 15, 15),  # 15
+        (5, 5, 7, 10, 10, 10, 10, 13, 13, 16, 16),  # 16
+        (5, 5, 7, 10, 10, 10, 10, 14, 14, 17, 17),  # 17
+        (6, 6, 8, 11, 11, 11, 11, 14, 14, 18, 18),  # 18
+        (6, 6, 8, 11, 11, 11, 11, 15, 15, 19, 19),  # 19
+        (6, 6, 9, 12, 12, 12, 12, 16, 16, 20, 20),  # 20
+    )
+    _TWO_D6_WEIGHTS = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0)
+
+    def __init__(self, ablate_ephemeral: bool = False):
         self.ablate_ephemeral = ablate_ephemeral
-        self.static_hex_features = None
-        self.static_hex_adjacency_edges = None
-        self.board_width = 0
-        self.feature_dims = {"hex": 14, "unit": 45, "weapon": 10}
+        self.static_hex_features: Optional[torch.Tensor] = None
+        self.static_hex_adjacency_edges: Optional[torch.Tensor] = None
+        self.board_width: int = 0
+        self.board_height: int = 0
+        self.feature_dims: Dict[str, int] = {
+            "hex": self.HEX_FEAT_DIM,
+            "unit": self.UNIT_FEAT_DIM,
+            "weapon": self.WEAPON_FEAT_DIM,
+            "global_context": self.GLOBAL_CTX_DIM,
+            "action": self.ACTION_FEAT_DIM,
+        }
 
     @classmethod
     def to_hit_probability(cls, target_roll: float) -> float:
@@ -91,107 +107,106 @@ class StateParser:
         return cls._TWO_D6_PROBS.get(n, 0.0)
 
     @classmethod
-    def _make_action_feature(cls, action_type_id: int, f0: float = 0.0, f1: float = 0.0, f2: float = 0.0, f3: float = 0.0):
-        vec = [0.0] * cls.ACTION_FEATURE_DIM
-        if 0 <= action_type_id < 8:
+    def expected_cluster_hits(cls, rack_size: int) -> float:
+        r = int(rack_size)
+        if r <= 0:
+            return 0.0
+        if r > 20:
+            return float(r)
+        row = cls._CLUSTER_TABLE[r - 1]
+        return sum(w * h for w, h in zip(cls._TWO_D6_WEIGHTS, row)) / 36.0
+
+    @classmethod
+    def expected_weapon_damage(cls, w_mask: Dict[str, Any], to_hit: int) -> float:
+        p = cls.to_hit_probability(to_hit)
+        if bool(w_mask.get("is_cluster", False)):
+            rack = int(w_mask.get("rack_size", 1))
+            exp_hits = cls.expected_cluster_hits(rack)
+            if bool(w_mask.get("is_srm", False)):
+                dmg_on_hit = exp_hits * 2.0
+            else:
+                dmg_on_hit = exp_hits
+        else:
+            dmg_on_hit = float(w_mask.get("base_damage", 0.0))
+        return p * dmg_on_hit
+
+    @staticmethod
+    def coords_distance(x1: int, y1: int, x2: int, y2: int) -> int:
+        """Exact MegaMek `Coords.distance` / `rust-sim::board::coords_distance`."""
+        xd = abs(x1 - x2)
+        a_odd = (x1 & 1) != 0
+        b_odd = (x2 & 1) != 0
+        yo = (xd // 2) + (1 if (not a_odd and b_odd) else 0)
+        y_min = y1 - yo
+        y_max = y_min + xd
+        if y2 < y_min:
+            ym = y_min - y2
+        elif y2 > y_max:
+            ym = y2 - y_max
+        else:
+            ym = 0
+        return xd + ym
+
+    @staticmethod
+    def _sort_edge_pairs(pairs: List[List[int]] | List[Tuple[int, int]]) -> torch.Tensor:
+        if not pairs:
+            return torch.empty((2, 0), dtype=torch.long)
+        sp = sorted((int(a), int(b)) for a, b in pairs)
+        return torch.tensor(sp, dtype=torch.long).T.contiguous()
+
+    @staticmethod
+    def _sort_reversed_edge_index(edge_index: torch.Tensor) -> torch.Tensor:
+        if edge_index.numel() == 0:
+            return torch.empty((2, 0), dtype=torch.long)
+        src = edge_index[1].tolist()
+        dst = edge_index[0].tolist()
+        sp = sorted(zip(src, dst))
+        return torch.tensor(sp, dtype=torch.long).T.contiguous()
+
+    @classmethod
+    def _make_action_feature(
+        cls,
+        action_type_id: int,
+        f0: float = 0.0,
+        f1: float = 0.0,
+        f2: float = 0.0,
+        f3: float = 0.0,
+        f4: float = 0.0,
+        f5: float = 0.0,
+    ) -> List[float]:
+        vec = [0.0] * cls.ACTION_FEAT_DIM
+        if 0 <= action_type_id < 10:
             vec[action_type_id] = 1.0
-        vec[8] = float(f0)
-        vec[9] = float(f1)
-        vec[10] = float(f2)
-        vec[11] = float(f3)
+        vec[10] = float(f0)
+        vec[11] = float(f1)
+        vec[12] = float(f2)
+        vec[13] = float(f3)
+        vec[14] = float(f4)
+        vec[15] = float(f5)
         return vec
 
-    def handle_topology(self, payload):
-        self.board_width = payload.get("width", 0)
-        self.feature_dims = payload.get("feature_dims", self.feature_dims)
-        nodes = payload.get("hex_nodes", [])
-        edges = payload.get("hex_edges", [])
+    def handle_topology(self, payload: Dict[str, Any]) -> None:
+        self.board_width = int(payload.get("width", 0))
+        self.board_height = int(payload.get("height", 0))
+        if "feature_dims" in payload and isinstance(payload["feature_dims"], dict):
+            self.feature_dims.update(payload["feature_dims"])
+        nodes = payload.get("hex_nodes") or []
+        edges = payload.get("hex_edges") or []
         if nodes:
-            self.static_hex_features = torch.tensor(nodes, dtype=torch.float32)
+            t = torch.tensor(nodes, dtype=torch.float32)
+            if t.size(1) < self.HEX_FEAT_DIM:
+                pad = torch.zeros((t.size(0), self.HEX_FEAT_DIM - t.size(1)), dtype=torch.float32)
+                t = torch.cat([t, pad], dim=1)
+            self.static_hex_features = t[:, : self.HEX_FEAT_DIM].contiguous()
         else:
-            hex_dim = self.feature_dims.get("hex", 14)
-            self.static_hex_features = torch.empty((0, hex_dim), dtype=torch.float32)
+            self.static_hex_features = torch.empty((0, self.HEX_FEAT_DIM), dtype=torch.float32)
         if edges:
             self.static_hex_adjacency_edges = torch.tensor(edges, dtype=torch.long)
         else:
-            self.static_hex_adjacency_edges = torch.empty((2, 0), dtype=torch.long)
+            self.static_hex_adjacency_edges = torch.empty((0, 3), dtype=torch.long)
 
-    def _populate_action_nodes(
-        self,
-        data,
-        action_features,
-        step_indices,
-        parent_indices,
-        next_parent_indices,
-        exclusivity_groups,
-        action_type_ids,
-        raw_metas,
-        action_target_hex_idx,
-        action_target_unit_idx,
-        action_target_weapon_idx,
-        action_source_unit_idx,
-        action_path_idx,
-        true_sequence_indices,
-        target_action,
-    ):
-        """Consolidates PyG tensor construction for the Unified Hierarchical Action Tree."""
-        if action_features:
-            data["action"].x = torch.tensor(action_features, dtype=torch.float32)
-            data["action"].step_idx = torch.tensor(step_indices, dtype=torch.long)
-            data["action"].parent_idx = torch.tensor(parent_indices, dtype=torch.long)
-            data["action"].next_parent_idx = torch.tensor(next_parent_indices, dtype=torch.long)
-            data["action"].exclusivity_group = torch.tensor(exclusivity_groups, dtype=torch.long)
-            data["action"].action_type_id = torch.tensor(action_type_ids, dtype=torch.long)
-            data["action"].raw_meta = torch.tensor(raw_metas, dtype=torch.long)
-            data["action"].target_hex_idx = torch.tensor(action_target_hex_idx, dtype=torch.long)
-            data["action"].target_unit_idx = torch.tensor(action_target_unit_idx, dtype=torch.long)
-            data["action"].target_weapon_idx = torch.tensor(action_target_weapon_idx, dtype=torch.long)
-            data["action"].source_unit_idx = torch.tensor(action_source_unit_idx, dtype=torch.long)
-            data["action"].path_idx = torch.tensor(action_path_idx, dtype=torch.long)
-
-            if true_sequence_indices and target_action:
-                data.y_sequence = torch.tensor(true_sequence_indices, dtype=torch.long)
-            else:
-                data.y_sequence = torch.empty((0,), dtype=torch.long)
-            data.y_len = torch.tensor([data.y_sequence.size(0)], dtype=torch.long)
-        else:
-            data["action"].x = torch.empty((0, self.ACTION_FEATURE_DIM), dtype=torch.float32)
-            data["action"].step_idx = torch.empty((0,), dtype=torch.long)
-            data["action"].parent_idx = torch.empty((0,), dtype=torch.long)
-            data["action"].next_parent_idx = torch.empty((0,), dtype=torch.long)
-            data["action"].exclusivity_group = torch.empty((0,), dtype=torch.long)
-            data["action"].action_type_id = torch.empty((0,), dtype=torch.long)
-            data["action"].raw_meta = torch.empty((0, 4), dtype=torch.long)
-            data["action"].target_hex_idx = torch.empty((0,), dtype=torch.long)
-            data["action"].target_unit_idx = torch.empty((0,), dtype=torch.long)
-            data["action"].target_weapon_idx = torch.empty((0,), dtype=torch.long)
-            data["action"].source_unit_idx = torch.empty((0,), dtype=torch.long)
-            data["action"].path_idx = torch.empty((0,), dtype=torch.long)
-            data.y_sequence = torch.empty((0,), dtype=torch.long)
-            data.y_len = torch.tensor([0], dtype=torch.long)
-
-    @staticmethod
-    def _collect_selectable_units(mask, items_with_source, raw_entities, fallback_entity_idx=-1):
-        units = []
-        for u in (mask.get("selectable_entities") or []):
-            if u is not None and int(u) >= 0 and int(u) not in units:
-                units.append(int(u))
-        for item in (items_with_source or []):
-            if isinstance(item, dict):
-                u = item.get("source_entity_index", -1)
-                if u is not None and int(u) >= 0 and int(u) not in units:
-                    units.append(int(u))
-        if fallback_entity_idx is not None and int(fallback_entity_idx) >= 0 and int(fallback_entity_idx) not in units:
-            units.append(int(fallback_entity_idx))
-        if not units and raw_entities:
-            for idx, ent in enumerate(raw_entities):
-                if len(ent) > StateParser.UNIT_FEAT_IS_DESTROYED:
-                    if ent[StateParser.UNIT_FEAT_IS_FRIENDLY] > 0.5 and ent[StateParser.UNIT_FEAT_IS_DESTROYED] < 0.5:
-                        units.append(idx)
-        return units
-
-    def parse_to_heterodata(self, payload):
-        context = payload.get("context", "UNKNOWN")
+    def parse_to_heterodata(self, payload: Dict[str, Any]) -> Tuple[HeteroData, Dict[str, Any]]:
+        context = str(payload.get("context", "UNKNOWN"))
         raw_state = payload.get("state") or {}
         mask_raw = payload.get("mask")
         mask = mask_raw if isinstance(mask_raw, dict) else {}
@@ -200,21 +215,16 @@ class StateParser:
         data.context = context
 
         if context.startswith("MOVEMENT") or context.startswith("DEPLOYMENT"):
-            phase_type = 0.0
+            phase_id = 0
         elif context.startswith("WEAPON"):
-            phase_type = 1.0
+            phase_id = 1
         elif context.startswith("PHYSICAL"):
-            phase_type = 2.0
+            phase_id = 2
         else:
-            phase_type = -1.0
+            phase_id = 2
+        phase_norm = phase_id / 2.0
 
-        # 1. Global Phase Features (normalized for context_mlp) + Raw Rewards metadata
-        turn = float(raw_state.get("turn_number", 0))
-        round_num = float(raw_state.get("round_number", 0))
-        current_player_id = float(raw_state.get("current_player_id", 0))
-        my_activations_left = float(raw_state.get("my_activations_left", 0))
-        enemy_activations_left = float(raw_state.get("enemy_activations_left", 0))
-
+        # 1. Global context (14 dims) + raw rewards metadata
         rewards_dict = (payload.get("rewards") or {}) if payload else {}
         bv1 = float(rewards_dict.get("bv1", 0.0))
         bv2 = float(rewards_dict.get("bv2", 0.0))
@@ -224,590 +234,816 @@ class StateParser:
         vp2 = float(rewards_dict.get("vp2", 0.0))
         tp1 = float(rewards_dict.get("tp1", 0.0))
         tp2 = float(rewards_dict.get("tp2", 0.0))
+        cur_pid = float(raw_state.get("current_player_id", 0))
 
-        total_init_bv = (init_bv1 + init_bv2) if (init_bv1 + init_bv2) > 0.0 else max(bv1 + bv2, 1.0)
-        bv1_norm = bv1 / total_init_bv
-        bv2_norm = bv2 / total_init_bv
+        raw_gc = raw_state.get("global_context")
+        if raw_gc is not None and len(raw_gc) == self.GLOBAL_CTX_DIM:
+            data.global_context = torch.tensor([raw_gc], dtype=torch.float32)
+        else:
+            turn = float(raw_state.get("turn_number", 0))
+            round_num = float(raw_state.get("round_number", 1))
+            my_act = float(raw_state.get("my_activations_left", 0))
+            en_act = float(raw_state.get("enemy_activations_left", 0))
+            tot_ibv = (init_bv1 + init_bv2) if (init_bv1 + init_bv2) > 0.0 else max(bv1 + bv2, 1.0)
+            w_val = float(self.board_width or 16)
+            h_val = float(self.board_height or 17)
+            data.global_context = torch.tensor(
+                [[
+                    turn / 50.0,
+                    round_num / 30.0,
+                    phase_norm,
+                    1.0 if raw_state.get("is_initiative_winner", False) else 0.0,
+                    my_act / 12.0,
+                    en_act / 12.0,
+                    bv1 / tot_ibv,
+                    bv2 / tot_ibv,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    w_val / 32.0,
+                    h_val / 34.0,
+                ]],
+                dtype=torch.float32,
+            )
 
-        data.global_context = torch.tensor(
-            [[
-                turn / 50.0,
-                round_num / 50.0,
-                phase_type,
-                current_player_id,
-                my_activations_left / 12.0,
-                enemy_activations_left / 12.0,
-                bv1_norm,
-                bv2_norm,
-                vp1,
-                vp2,
-                tp1,
-                tp2,
-            ]],
-            dtype=torch.float32,
-        )
         data.raw_rewards = torch.tensor(
-            [[bv1, bv2, init_bv1, init_bv2, vp1, vp2, tp1, tp2, current_player_id]],
+            [[bv1, bv2, init_bv1, init_bv2, vp1, vp2, tp1, tp2, cur_pid]],
             dtype=torch.float32,
         )
 
-        # 2. Dynamic Entity Nodes
-        raw_entities = raw_state.get("entities") or []
-        unit_dim = self.feature_dims.get("unit", 45)
-        if raw_entities:
-            t = torch.tensor(raw_entities, dtype=torch.float32)
-            if t.size(1) < unit_dim:
-                pad = torch.zeros((t.size(0), unit_dim - t.size(1)), dtype=torch.float32)
-                data["unit"].x = torch.cat([t, pad], dim=1)
-            else:
-                data["unit"].x = t[:, :unit_dim]
-        else:
-            data["unit"].x = torch.empty((0, unit_dim), dtype=torch.float32)
-
-        # 3. Static Hex/Topology Cache
+        # 2. Hex nodes & 6 directional adjacency edges
         if self.static_hex_features is not None:
-            data["hex"].x = self.static_hex_features
+            data["hex"].x = self.static_hex_features.clone()
         else:
-            hex_dim = self.feature_dims.get("hex", 14)
-            data["hex"].x = torch.empty((0, hex_dim), dtype=torch.float32)
+            data["hex"].x = torch.empty((0, self.HEX_FEAT_DIM), dtype=torch.float32)
 
         if self.static_hex_adjacency_edges is not None and self.static_hex_adjacency_edges.numel() > 0:
             edge_arr = self.static_hex_adjacency_edges
             for dir_idx in range(6):
                 dir_mask = edge_arr[:, 2] == dir_idx
-                data["hex", f"hexAdj_{dir_idx}", "hex"].edge_index = edge_arr[dir_mask, :2].T.contiguous()
+                data["hex", f"hexAdj_{dir_idx}", "hex"].edge_index = (
+                    edge_arr[dir_mask, :2].T.contiguous()
+                )
         else:
             for dir_idx in range(6):
-                data["hex", f"hexAdj_{dir_idx}", "hex"].edge_index = torch.empty((2, 0), dtype=torch.long)
+                data["hex", f"hexAdj_{dir_idx}", "hex"].edge_index = torch.empty(
+                    (2, 0), dtype=torch.long
+                )
 
-        # 4. Weapon Nodes & Bidirectional Equipment Edges
+        # 3. Unit nodes (66 dims)
+        raw_entities = raw_state.get("entities") or []
+        entity_id_map = [int(x) for x in (raw_state.get("entity_id_map") or [])]
+        if raw_entities:
+            ut = torch.tensor(raw_entities, dtype=torch.float32)
+            if ut.size(1) < self.UNIT_FEAT_DIM:
+                pad = torch.zeros((ut.size(0), self.UNIT_FEAT_DIM - ut.size(1)), dtype=torch.float32)
+                ut = torch.cat([ut, pad], dim=1)
+            data["unit"].x = ut[:, : self.UNIT_FEAT_DIM].contiguous()
+        else:
+            data["unit"].x = torch.empty((0, self.UNIT_FEAT_DIM), dtype=torch.float32)
+
+        # 4. Weapon nodes (14 dims) & equips / targeted edges
         raw_weapons = raw_state.get("weapons") or []
-        weapon_dim = self.feature_dims.get("weapon", 10)
         if raw_weapons:
-            w_tensor = torch.tensor(raw_weapons, dtype=torch.float32)
-            w_tensor[w_tensor < 0] = 0.0
-            data["weapon"].x = w_tensor
+            wt = torch.tensor(raw_weapons, dtype=torch.float32)
+            if wt.size(1) < self.WEAPON_FEAT_DIM:
+                pad = torch.zeros((wt.size(0), self.WEAPON_FEAT_DIM - wt.size(1)), dtype=torch.float32)
+                wt = torch.cat([wt, pad], dim=1)
+            data["weapon"].x = wt[:, : self.WEAPON_FEAT_DIM].contiguous()
         else:
-            data["weapon"].x = torch.empty((0, weapon_dim), dtype=torch.float32)
+            data["weapon"].x = torch.empty((0, self.WEAPON_FEAT_DIM), dtype=torch.float32)
 
-        equips = raw_state.get("equips_edges") or []
-        if equips:
-            e_arr = torch.tensor(equips, dtype=torch.long).T.contiguous()
-            data["weapon", "equips", "unit"].edge_index = e_arr
-            data["unit", "equipped_with", "weapon"].edge_index = e_arr.flip(0).contiguous()
+        equips_ei = self._sort_edge_pairs(raw_state.get("equips_edges") or [])
+        data["weapon", "equips", "unit"].edge_index = equips_ei
+        data["unit", "equipped_with", "weapon"].edge_index = self._sort_reversed_edge_index(equips_ei)
+
+        data["weapon", "targeted", "unit"].edge_index = self._sort_edge_pairs(
+            raw_state.get("declared_attack_edges") or []
+        )
+
+        # 5. Occupies <-> occupied_by
+        occ_raw = raw_state.get("occupies_edges")
+        if occ_raw is not None:
+            occ_ei = self._sort_edge_pairs(occ_raw)
         else:
-            data["weapon", "equips", "unit"].edge_index = torch.empty((2, 0), dtype=torch.long)
-            data["unit", "equipped_with", "weapon"].edge_index = torch.empty((2, 0), dtype=torch.long)
+            # Derive from unit normalized coords for alive units
+            w_denom = max(self.board_width - 1, 1)
+            h_denom = max(self.board_height - 1, 1)
+            pairs = []
+            for ui, ent in enumerate(raw_entities):
+                if len(ent) > 20 and ent[20] > 0.5:
+                    continue
+                if self.board_width > 0 and self.board_height > 0:
+                    ux = int(round(float(ent[1]) * w_denom))
+                    uy = int(round(float(ent[2]) * h_denom))
+                    if 0 <= ux < self.board_width and 0 <= uy < self.board_height:
+                        pairs.append((ui, uy * self.board_width + ux))
+            occ_ei = self._sort_edge_pairs(pairs)
+        data["unit", "occupies", "hex"].edge_index = occ_ei
+        data["hex", "occupied_by", "unit"].edge_index = self._sort_reversed_edge_index(occ_ei)
 
-        declared_attacks = raw_state.get("declared_attack_edges") or []
-        if declared_attacks:
-            da_arr = torch.tensor(declared_attacks, dtype=torch.long).T.contiguous()
-            data["weapon", "targeted", "unit"].edge_index = da_arr
-        else:
-            data["weapon", "targeted", "unit"].edge_index = torch.empty((2, 0), dtype=torch.long)
-
-        # 5. Ephemeral Edges (Occupies <-> Occupied_by)
-        width = self.board_width
-        mech_indices = []
-        hex_indices = []
-
-        for i, ent in enumerate(raw_entities):
-            ex, ey = ent[StateParser.UNIT_FEAT_X], ent[StateParser.UNIT_FEAT_Y]
-            if ex >= 0 and ey >= 0 and width > 0:
-                hex_idx = int(ey * width + ex)
-                mech_indices.append(i)
-                hex_indices.append(hex_idx)
-
-        if mech_indices:
-            occ_edges = torch.tensor([mech_indices, hex_indices], dtype=torch.long)
-            data["unit", "occupies", "hex"].edge_index = occ_edges
-            data["hex", "occupied_by", "unit"].edge_index = occ_edges.flip(0).contiguous()
-        else:
-            data["unit", "occupies", "hex"].edge_index = torch.empty((2, 0), dtype=torch.long)
-            data["hex", "occupied_by", "unit"].edge_index = torch.empty((2, 0), dtype=torch.long)
-
-        # 6. Ephemeral Threat, LOS, Cover, and Reachability Edges (+ Reverse Edges)
-        def add_ephemeral_edges(key, src, dst, out_type, rev_type=None):
+        # 6. Dynamic LOS / Cover / Threat / TMM Reachability Edges (+ canonically sorted reverse edges)
+        def add_ephemeral(key: str, src: str, dst: str, fwd_rel: str, rev_rel: Optional[str]) -> None:
             if self.ablate_ephemeral:
-                data[src, out_type, dst].edge_index = torch.empty((2, 0), dtype=torch.long)
-                if rev_type is not None:
-                    data[dst, rev_type, src].edge_index = torch.empty((2, 0), dtype=torch.long)
+                data[src, fwd_rel, dst].edge_index = torch.empty((2, 0), dtype=torch.long)
+                if rev_rel is not None:
+                    data[dst, rev_rel, src].edge_index = torch.empty((2, 0), dtype=torch.long)
                 return
-            edges = raw_state.get(key) or []
-            if edges:
-                e_arr = torch.tensor(edges, dtype=torch.long).T.contiguous()
-                data[src, out_type, dst].edge_index = e_arr
-                if rev_type is not None:
-                    data[dst, rev_type, src].edge_index = e_arr.flip(0).contiguous()
-            else:
-                data[src, out_type, dst].edge_index = torch.empty((2, 0), dtype=torch.long)
-                if rev_type is not None:
-                    data[dst, rev_type, src].edge_index = torch.empty((2, 0), dtype=torch.long)
+            ei = self._sort_edge_pairs(raw_state.get(key) or [])
+            data[src, fwd_rel, dst].edge_index = ei
+            if rev_rel is not None:
+                data[dst, rev_rel, src].edge_index = self._sort_reversed_edge_index(ei)
 
-        add_ephemeral_edges("los_target_edges", "unit", "unit", "LOSTarget", None)
-        add_ephemeral_edges("los_threat_edges", "unit", "hex", "LOSThreat", "threatenedByLOS")
-        add_ephemeral_edges("partial_cover_edges", "unit", "hex", "partialCover", "providesCoverAgainst")
-        add_ephemeral_edges("movement_threat_edges", "unit", "hex", "movementThreat", "threatenedByMove")
-        for tmm in range(5):
-            add_ephemeral_edges(f"move_type_tmm_{tmm}_edges", "unit", "hex", f"moveTypeTMM_{tmm}", f"reachableTMM_{tmm}")
+        add_ephemeral("los_target_edges", "unit", "unit", "LOSTarget", None)
+        add_ephemeral("los_threat_edges", "unit", "hex", "LOSThreat", "threatenedByLOS")
+        add_ephemeral("partial_cover_edges", "unit", "hex", "partialCover", "providesCoverAgainst")
+        add_ephemeral("movement_threat_edges", "unit", "hex", "movementThreat", "threatenedByMove")
+        for b in range(5):
+            add_ephemeral(
+                f"move_type_tmm_{b}_edges",
+                "unit",
+                "hex",
+                f"moveTypeTMM_{b}",
+                f"reachableTMM_{b}",
+            )
 
-        # 7. Unified Phase-Agnostic Action Tree (SELECT_UNIT at Step 0)
-        target_action = (payload.get("target_action") or mask.get("target_action") or {})
+        # 7. Canonical Weapon-Ordered ActionTree (`action.x: 16`, 3-slot bindings, bijection guard)
+        self._build_action_tree_v2(
+            data=data,
+            context=context,
+            phase_norm=phase_norm,
+            mask=mask,
+            target_action=payload.get("target_action") or mask.get("target_action") or {},
+            entity_id_map=entity_id_map,
+        )
+        return data, mask
+
+    def _build_action_tree_v2(
+        self,
+        data: HeteroData,
+        context: str,
+        phase_norm: float,
+        mask: Dict[str, Any],
+        target_action: Any,
+        entity_id_map: List[int],
+    ) -> None:
         if not isinstance(target_action, dict):
             target_action = {}
 
-        action_features = []
-        step_indices = []
-        parent_indices = []
-        next_parent_indices = []
-        exclusivity_groups = []
-        action_type_ids = []
-        raw_metas = []
-        action_target_hex_idx = []
-        action_target_unit_idx = []
-        action_target_weapon_idx = []
-        action_source_unit_idx = []
-        action_path_idx = []
-        true_sequence_indices = []
+        action_x: List[List[float]] = []
+        action_type_id: List[int] = []
+        parent_idx: List[int] = []
+        next_parent_idx: List[int] = []
+        source_unit_idx: List[int] = []
+        target_node_idx: List[int] = []
+        target_node_kind: List[int] = []
+        target_weapon_idx: List[int] = []
+        weapon_heat_delta: List[float] = []
+        primary_target_unit_idx: List[int] = []
+        is_last_primary_slot: List[bool] = []
+        hits_primary_target: List[bool] = []
+        # raw_meta: [path_idx, twist, target_v2_idx, weapon_gid_or_phys_type, src_game_id, tgt_game_id]
+        raw_meta: List[List[int]] = []
+        true_seq: List[int] = []
 
-        def add_node(
-            act_type,
-            step_k,
-            parent_id,
-            next_parent_id,
-            excl_group=-1,
-            src_unit=-1,
-            tgt_hex=-1,
-            tgt_unit=-1,
-            tgt_weapon=-1,
-            path_id=-1,
-            meta=(-1, 0, -1, -1),
-            f0=0.0,
-            f1=0.0,
-            f2=0.0,
-            f3=0.0,
-        ):
-            node_idx = len(action_features)
-            resolved_next_parent = node_idx if next_parent_id == -999 else next_parent_id
-            action_features.append(self._make_action_feature(act_type, f0, f1, f2, f3))
-            step_indices.append(step_k)
-            parent_indices.append(parent_id)
-            next_parent_indices.append(resolved_next_parent)
-            exclusivity_groups.append(excl_group)
-            action_type_ids.append(act_type)
-            raw_metas.append(list(meta))
-            action_source_unit_idx.append(src_unit)
-            action_target_hex_idx.append(tgt_hex)
-            action_target_unit_idx.append(tgt_unit)
-            action_target_weapon_idx.append(tgt_weapon)
-            action_path_idx.append(path_id)
-            return node_idx
+        def game_id_of(v2_ui: int) -> int:
+            if 0 <= v2_ui < len(entity_id_map):
+                return entity_id_map[v2_ui]
+            return -1
 
-        phase_norm = max(phase_type, 0.0) / 2.0
+        def push_node(
+            atype: int,
+            cont: Tuple[float, float, float, float, float, float],
+            par: int,
+            nxt: int,
+            src_u: int,
+            tgt_node: int,
+            tgt_kind: int,
+            tgt_w: int,
+            heat_d: float,
+            prim_u: int,
+            is_last_p: bool,
+            hits_p: bool,
+            meta: Tuple[int, int, int, int, int, int],
+        ) -> int:
+            idx = len(action_x)
+            resolved_nxt = idx if nxt == -999 else nxt
+            action_x.append(self._make_action_feature(atype, *cont))
+            action_type_id.append(atype)
+            parent_idx.append(par)
+            next_parent_idx.append(resolved_nxt)
+            source_unit_idx.append(src_u)
+            target_node_idx.append(tgt_node)
+            target_node_kind.append(tgt_kind)
+            target_weapon_idx.append(tgt_w)
+            weapon_heat_delta.append(float(heat_d))
+            primary_target_unit_idx.append(prim_u)
+            is_last_primary_slot.append(bool(is_last_p))
+            hits_primary_target.append(bool(hits_p))
+            raw_meta.append(list(meta))
+            return idx
+
+        selectable_units = sorted({int(u) for u in (mask.get("selectable_entities") or []) if int(u) >= 0})
+        unit_x = data["unit"].x
+        hex_x = data["hex"].x
+        w = max(self.board_width, 1)
+        h = max(self.board_height, 1)
+        w_denom = max(w - 1, 1)
+        h_denom = max(h - 1, 1)
+        next_group_id = 1_000_000
 
         if context.startswith("MOVEMENT"):
             valid_paths = mask.get("valid_paths") or []
-            true_selected_idx = target_action.get("selected_path_index", -1)
-            if true_selected_idx is None:
-                true_selected_idx = -1
+            paths_by_src: Dict[int, List[Dict[str, Any]]] = {}
+            for pm in valid_paths:
+                su = int(pm.get("source_entity_index", -1))
+                if su >= 0:
+                    paths_by_src.setdefault(su, []).append(pm)
+            if not selectable_units:
+                selectable_units = sorted(paths_by_src.keys())
 
-            paths_by_source = {}
-            for i, p in enumerate(valid_paths):
-                src_idx = p.get("source_entity_index", -1)
-                if src_idx is None:
-                    src_idx = -1
-                paths_by_source.setdefault(int(src_idx), []).append((i, p))
+            chosen_path_idx = target_action.get("selected_path_index", -1)
+            chosen_path_idx = -1 if chosen_path_idx is None else int(chosen_path_idx)
 
-            for src_idx, entity_paths in paths_by_source.items():
-                if not entity_paths:
-                    continue
-                # Step 0: SELECT_UNIT
-                u_node_idx = add_node(
+            for ui in selectable_units:
+                sgid = game_id_of(ui)
+                u_node = push_node(
                     self.ACTION_SELECT_UNIT,
-                    step_k=0,
-                    parent_id=-1,
-                    next_parent_id=-999,
-                    src_unit=src_idx,
-                    tgt_unit=src_idx,
-                    meta=(-1, 0, -1, -1),
-                    f0=phase_norm,
+                    (phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    -1,
+                    -999,
+                    ui,
+                    -1,
+                    0,
+                    -1,
+                    0.0,
+                    -1,
+                    False,
+                    False,
+                    (-1, 0, -1, -1, sgid, -1),
                 )
-
-                tier1_hexes = {}
-                for raw_path_idx, p_dict in entity_paths:
-                    d_idx = int(p_dict.get("dest_index", -1))
-                    tier1_hexes.setdefault(d_idx, []).append((raw_path_idx, p_dict))
-
-                # Step 1: MOVE_HEX
-                hex_node_map = {}
-                for dest_idx in tier1_hexes.keys():
-                    hex_node_idx = add_node(
-                        self.ACTION_MOVE_HEX,
-                        step_k=1,
-                        parent_id=u_node_idx,
-                        next_parent_id=-999,
-                        src_unit=src_idx,
-                        tgt_hex=dest_idx,
-                        meta=(-1, 0, dest_idx, -1),
-                        f0=phase_norm,
+                mvs = paths_by_src.get(ui, [])
+                if not mvs:
+                    push_node(
+                        self.ACTION_END_OR_HOLD_FIRE,
+                        (phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0),
+                        u_node,
+                        -2,
+                        ui,
+                        -1,
+                        0,
+                        -1,
+                        0.0,
+                        -1,
+                        False,
+                        False,
+                        (-1, 0, -1, -1, sgid, -1),
                     )
-                    hex_node_map[dest_idx] = hex_node_idx
+                    continue
 
-                # Step 2: MOVE_PATH (terminal leaves: next_parent_id = -2)
-                for dest_idx, hex_paths in tier1_hexes.items():
-                    hex_node_idx = hex_node_map[dest_idx]
-                    for raw_path_idx, p_dict in hex_paths:
-                        facing = float(p_dict.get("dest_facing", 0))
-                        mp_used = float(p_dict.get("mp_used", 0))
-                        is_walk = bool(p_dict.get("is_walk", False))
-                        is_run = bool(p_dict.get("is_run", False))
-                        is_jump = bool(p_dict.get("is_jump", False))
-                        has_masc = bool(p_dict.get("has_masc", False))
-                        has_sc = bool(p_dict.get("has_supercharger", False))
+                ux = int(round(float(unit_x[ui, 1].item()) * w_denom)) if ui < unit_x.size(0) else 0
+                uy = int(round(float(unit_x[ui, 2].item()) * h_denom)) if ui < unit_x.size(0) else 0
 
-                        if has_masc or has_sc:
-                            mode_val = 1.0
-                        elif is_jump:
-                            mode_val = 0.75
-                        elif is_run:
-                            mode_val = 0.50
-                        elif is_walk:
-                            mode_val = 0.25
-                        else:
-                            mode_val = 0.0
+                by_hex: Dict[int, List[Dict[str, Any]]] = {}
+                for pm in mvs:
+                    hidx = int(pm.get("dest_index", -1))
+                    if hidx >= 0:
+                        by_hex.setdefault(hidx, []).append(pm)
 
-                        sin_f = math.sin(facing * math.pi / 3.0)
-                        cos_f = math.cos(facing * math.pi / 3.0)
-                        mp_norm = min(max(mp_used, 0.0) / 20.0, 1.0)
+                for hidx in sorted(by_hex.keys()):
+                    dx = hidx % w
+                    dy = hidx // w
+                    dist = self.coords_distance(ux, uy, dx, dy) / 15.0
+                    hmvs = sorted(
+                        by_hex[hidx],
+                        key=lambda m: (
+                            int(m.get("move_mode", 0)),
+                            int(m.get("dest_facing", 0)) % 6,
+                            bool(m.get("ends_prone", False)),
+                            int(m.get("mp_used", 0)),
+                        ),
+                    )
+                    best_tmm = max(int(m.get("tmm", 0)) for m in hmvs) / 5.0
 
-                        path_node_idx = add_node(
+                    if hidx < hex_x.size(0):
+                        dest_elev = float(hex_x[hidx, 4].item())
+                        has_woods = 1.0 if (hex_x[hidx, 5].item() > 0.5 or hex_x[hidx, 6].item() > 0.5) else 0.0
+                        water_d = int(round(float(hex_x[hidx, 7].item()) * 4.0))
+                        has_water = 1.0 if water_d > 0 else 0.0
+                        cover_flag = 1.0 if (has_woods > 0.5 or water_d == 1) else 0.0
+                    else:
+                        dest_elev = has_woods = has_water = cover_flag = 0.0
+
+                    mh_node = push_node(
+                        self.ACTION_MOVE_HEX,
+                        (dist, dest_elev, has_woods, has_water, cover_flag, best_tmm),
+                        u_node,
+                        -999,
+                        ui,
+                        hidx,
+                        1,
+                        -1,
+                        0.0,
+                        -1,
+                        False,
+                        False,
+                        (-1, 0, hidx, -1, sgid, -1),
+                    )
+                    for pm in hmvs:
+                        facing = int(pm.get("dest_facing", 0)) % 6
+                        fr = facing * math.pi / 3.0
+                        mp_used = float(pm.get("mp_used", 0)) / 15.0
+                        mode = int(pm.get("move_mode", 0))
+                        if mode == 0 and pm.get("move_mode") is None:
+                            if pm.get("is_jump"):
+                                mode = 3
+                            elif pm.get("is_run"):
+                                mode = 2
+                            elif pm.get("is_walk") and int(pm.get("mp_used", 0)) > 0:
+                                mode = 1
+                        tmm_val = float(pm.get("tmm", 0)) / 5.0
+                        psr_risk = 1.0 if bool(pm.get("psr_risk", False)) else 0.0
+                        pidx = int(pm.get("path_index", -1))
+
+                        mp_node = push_node(
                             self.ACTION_MOVE_PATH,
-                            step_k=2,
-                            parent_id=hex_node_idx,
-                            next_parent_id=-2,
-                            src_unit=src_idx,
-                            tgt_hex=dest_idx,
-                            path_id=raw_path_idx,
-                            meta=(raw_path_idx, int(facing), dest_idx, -1),
-                            f0=mp_norm,
-                            f1=sin_f,
-                            f2=cos_f,
-                            f3=mode_val,
+                            (mp_used, math.sin(fr), math.cos(fr), mode / 3.0, tmm_val, psr_risk),
+                            mh_node,
+                            -2,
+                            ui,
+                            hidx,
+                            1,
+                            -1,
+                            0.0,
+                            -1,
+                            False,
+                            False,
+                            (pidx, facing, hidx, -1, sgid, -1),
                         )
-                        p_dict["node_idx"] = path_node_idx
-                        p_dict["tier0_node_idx"] = hex_node_idx
-                        p_dict["unit_node_idx"] = u_node_idx
-
-                        if raw_path_idx == true_selected_idx and not true_sequence_indices:
-                            true_sequence_indices = [u_node_idx, hex_node_idx, path_node_idx]
-
-            self._populate_action_nodes(
-                data,
-                action_features,
-                step_indices,
-                parent_indices,
-                next_parent_indices,
-                exclusivity_groups,
-                action_type_ids,
-                raw_metas,
-                action_target_hex_idx,
-                action_target_unit_idx,
-                action_target_weapon_idx,
-                action_source_unit_idx,
-                action_path_idx,
-                true_sequence_indices,
-                target_action,
-            )
+                        pm["node_idx"] = mp_node
+                        pm["tier0_node_idx"] = mh_node
+                        pm["unit_node_idx"] = u_node
+                        if pidx == chosen_path_idx and chosen_path_idx >= 0 and not true_seq:
+                            true_seq = [u_node, mh_node, mp_node]
 
         elif context.startswith("WEAPON"):
             valid_twists = mask.get("valid_twists") or []
-            chosen_entity_idx = target_action.get(
-                "selected_entity_index", target_action.get("selected_entity_id", -1)
-            )
-            if chosen_entity_idx is None:
-                chosen_entity_idx = -1
-            chosen_twist = target_action.get("torso_twist", target_action.get("twist", 0))
-            if chosen_twist is None:
-                chosen_twist = 0
-            chosen_attacks = target_action.get("attacks") or []
-
-            selectable_units = self._collect_selectable_units(
-                mask, valid_twists, raw_entities, fallback_entity_idx=chosen_entity_idx
-            )
-            if not selectable_units and valid_twists:
-                selectable_units = [-1]
-
-            twists_by_source = {}
+            twists_by_src: Dict[int, List[Dict[str, Any]]] = {}
             for tm in valid_twists:
-                src_idx = tm.get("source_entity_index", -1)
-                if src_idx is None:
-                    src_idx = -1
-                twists_by_source.setdefault(int(src_idx), []).append(tm)
+                su = int(tm.get("source_entity_index", -1))
+                if su >= 0:
+                    twists_by_src.setdefault(su, []).append(tm)
+            if not selectable_units:
+                selectable_units = sorted(twists_by_src.keys())
 
-            for src_idx in selectable_units:
-                # Step 0: SELECT_UNIT
-                u_node_idx = add_node(
+            chosen_u = target_action.get("selected_entity_index", target_action.get("selected_entity_id", -1))
+            chosen_u = -1 if chosen_u is None else int(chosen_u)
+            chosen_tw = target_action.get("torso_twist", target_action.get("twist", 0))
+            chosen_tw = 0 if chosen_tw is None else int(chosen_tw)
+            chosen_atks = target_action.get("attacks") or []
+
+            for ui in selectable_units:
+                sgid = game_id_of(ui)
+                u_node = push_node(
                     self.ACTION_SELECT_UNIT,
-                    step_k=0,
-                    parent_id=-1,
-                    next_parent_id=-999,
-                    src_unit=src_idx,
-                    tgt_unit=src_idx,
-                    meta=(-1, 0, -1, -1),
-                    f0=phase_norm,
+                    (phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    -1,
+                    -999,
+                    ui,
+                    -1,
+                    0,
+                    -1,
+                    0.0,
+                    -1,
+                    False,
+                    False,
+                    (-1, 0, -1, -1, sgid, -1),
+                )
+                hold_node = push_node(
+                    self.ACTION_END_OR_HOLD_FIRE,
+                    (phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    u_node,
+                    -2,
+                    ui,
+                    -1,
+                    0,
+                    -1,
+                    0.0,
+                    -1,
+                    False,
+                    False,
+                    (-1, 0, -1, -1, sgid, -1),
                 )
 
-                entity_twists = twists_by_source.get(src_idx, [])
-                # Ensure twist == 0 always exists so every selectable unit can at least twist=0 -> END
-                seen_twists = {}
-                for tm in entity_twists:
-                    tv = int(tm.get("twist", 0))
-                    if tv not in seen_twists:
-                        seen_twists[tv] = tm
-                if 0 not in seen_twists:
-                    seen_twists[0] = {"source_entity_index": src_idx, "twist": 0, "valid_targets": []}
-                if src_idx == chosen_entity_idx and int(chosen_twist) not in seen_twists:
-                    seen_twists[int(chosen_twist)] = {
-                        "source_entity_index": src_idx,
-                        "twist": int(chosen_twist),
-                        "valid_targets": [],
-                    }
+                # Index twist branches by canonical twist order (-1, 0, +1)
+                tw_list = sorted(twists_by_src.get(ui, []), key=lambda t: int(t.get("twist", 0)))
+                bc_twist_nodes: Dict[int, Tuple[int, Dict[int, Tuple[int, bool, List[Tuple[int, Dict[int, int], int]]]]]] = {}
 
-                twist_lookup = {}
-                for tv in sorted(seen_twists.keys()):
-                    twist_mask = seen_twists[tv]
-                    twist_node_idx = add_node(
+                for tw_dict in tw_list:
+                    tw = int(tw_dict.get("twist", 0))
+                    raw_targets = sorted(
+                        tw_dict.get("valid_targets") or [],
+                        key=lambda tg: int(tg.get("target_entity_index", -1)),
+                    )
+
+                    # Primary-capable targets: targets with >= 1 valid weapon (to_hit <= 12)
+                    primary_capable: List[Tuple[Dict[str, Any], List[Dict[str, Any]], float]] = []
+                    # Also collect map: (weapon_ord, weapon_id) -> weapon metadata across all usable weapons
+                    usable_w_by_ord: Dict[int, Dict[str, Any]] = {}
+                    # Map (target_idx, weapon_ord) -> weapon mask entry
+                    tw_weapon_lookup: Dict[Tuple[int, int], Dict[str, Any]] = {}
+                    target_by_idx: Dict[int, Dict[str, Any]] = {}
+
+                    for tg in raw_targets:
+                        ei = int(tg.get("target_entity_index", -1))
+                        if ei < 0:
+                            continue
+                        valid_ws = [
+                            w for w in (tg.get("valid_weapons") or [])
+                            if int(w.get("to_hit", 99)) <= 12
+                        ]
+                        if not valid_ws:
+                            continue
+                        target_by_idx[ei] = tg
+                        max_edmg = 0.0
+                        for w_m in valid_ws:
+                            w_ord = int(w_m.get("weapon_ord", w_m.get("weapon_id", 0)))
+                            usable_w_by_ord.setdefault(w_ord, w_m)
+                            tw_weapon_lookup[(ei, w_ord)] = w_m
+                            max_edmg += self.expected_weapon_damage(w_m, int(w_m["to_hit"]))
+                        primary_capable.append((tg, valid_ws, max_edmg))
+
+                    if not primary_capable:
+                        continue
+
+                    tw_node = push_node(
                         self.ACTION_TORSO_TWIST,
-                        step_k=1,
-                        parent_id=u_node_idx,
-                        next_parent_id=-999,
-                        src_unit=src_idx,
-                        tgt_unit=src_idx,
-                        meta=(-1, tv, -1, -1),
-                        f0=float(tv) / 3.0,
+                        (float(tw), 0.0, 0.0, 0.0, 0.0, 0.0),
+                        u_node,
+                        -999,
+                        ui,
+                        -1,
+                        0,
+                        -1,
+                        0.0,
+                        -1,
+                        False,
+                        False,
+                        (-1, tw, -1, -1, sgid, -1),
                     )
-                    twist_mask["node_idx"] = twist_node_idx
+                    tw_dict["node_idx"] = tw_node
+                    tw_dict["unit_node_idx"] = u_node
+                    tw_dict["end_node_idx"] = hold_node
 
-                    target_lookup = {}
-                    for tm in (twist_mask.get("valid_targets") or []):
-                        target_entity_index = int(tm.get("target_entity_index", -1))
-                        valid_weapons = tm.get("valid_weapons") or []
-                        if not valid_weapons:
+                    all_usable_ords = sorted(usable_w_by_ord.keys())
+                    enemy_indices = sorted(target_by_idx.keys())
+                    bc_prim_map: Dict[int, Tuple[int, bool, List[Tuple[int, Dict[int, int], int]]]] = {}
+
+                    for p_tg, _p_ws, max_edmg in primary_capable:
+                        p_ei = int(p_tg["target_entity_index"])
+                        p_in_front = bool(p_tg.get("in_forward_arc", not bool(p_tg.get("is_rear_arc", False))))
+
+                        # Build canonical weapon slots under primary target `p_ei`
+                        # Enforcing TW p. 109 Forced Forward-Arc Primary Target rule!
+                        slot_weapons: List[Tuple[int, List[Tuple[int, int, bool, Dict[str, Any]]]]] = []
+                        for w_ord in all_usable_ords:
+                            targets_for_w: List[Tuple[int, int, bool, Dict[str, Any]]] = []
+                            for ei in enemy_indices:
+                                w_m = tw_weapon_lookup.get((ei, w_ord))
+                                if w_m is None:
+                                    continue
+                                is_sec = ei != p_ei
+                                e_tg = target_by_idx[ei]
+                                e_in_front = bool(e_tg.get("in_forward_arc", not bool(e_tg.get("is_rear_arc", False))))
+                                if is_sec and (not p_in_front) and e_in_front:
+                                    continue
+                                tn = int(w_m.get("secondary_to_hit", int(w_m["to_hit"]) + (1 if e_in_front else 2))) if is_sec else int(w_m["to_hit"])
+                                if tn <= 12:
+                                    targets_for_w.append((ei, tn, is_sec, w_m))
+                            if targets_for_w:
+                                slot_weapons.append((w_ord, targets_for_w))
+
+                        last_primary_slot = -1
+                        for s_i, (_, tlist) in enumerate(slot_weapons):
+                            if any(ei == p_ei for ei, _, _, _ in tlist):
+                                last_primary_slot = s_i
+                        if last_primary_slot < 0:
                             continue
-                        target_node_idx = add_node(
-                            self.ACTION_SELECT_TARGET,
-                            step_k=2,
-                            parent_id=twist_node_idx,
-                            next_parent_id=-999,
-                            src_unit=src_idx,
-                            tgt_unit=target_entity_index,
-                            meta=(-1, tv, target_entity_index, -1),
-                            f0=phase_norm,
+
+                        num_slots = len(slot_weapons)
+                        slot_groups = [next_group_id + s_i for s_i in range(num_slots)]
+                        next_group_id += num_slots
+
+                        n_prim_w = sum(
+                            1 for _, tlist in slot_weapons if any(ei == p_ei for ei, _, _, _ in tlist)
                         )
-                        tm["node_idx"] = target_node_idx
-
-                        weapon_lookup = {}
-                        for wm in valid_weapons:
-                            weapon_id = int(wm.get("weapon_id", -1))
-                            to_hit_prob = self.to_hit_probability(wm.get("to_hit", 13.0))
-                            sec_to_hit_prob = self.to_hit_probability(wm.get("secondary_to_hit", wm.get("to_hit", 13.0)))
-                            w_node_idx = add_node(
-                                self.ACTION_FIRE_WEAPON,
-                                step_k=3,
-                                parent_id=target_node_idx,
-                                next_parent_id=twist_node_idx,  # Return to TORSO_TWIST to select next target or END
-                                excl_group=weapon_id,
-                                src_unit=src_idx,
-                                tgt_unit=target_entity_index,
-                                tgt_weapon=weapon_id,
-                                meta=(-1, tv, target_entity_index, weapon_id),
-                                f0=to_hit_prob,
-                                f1=sec_to_hit_prob,
+                        dist_norm = float(p_tg.get("target_dist", 0)) / 24.0
+                        p_armor = float(
+                            p_tg.get(
+                                "target_armor_ratio",
+                                unit_x[p_ei, 9].item() if p_ei < unit_x.size(0) else 1.0,
                             )
-                            wm["node_idx"] = w_node_idx
-                            weapon_lookup[weapon_id] = w_node_idx
-                        target_lookup[target_entity_index] = (target_node_idx, weapon_lookup)
+                        )
+                        pgid = int(p_tg.get("target_entity_id", game_id_of(p_ei)))
 
-                    # Terminal END_DECLARATION node under this TORSO_TWIST
-                    end_node_idx = add_node(
-                        self.ACTION_END_DECLARATION,
-                        step_k=2,
-                        parent_id=twist_node_idx,
-                        next_parent_id=-2,
-                        src_unit=src_idx,
-                        tgt_unit=src_idx,
-                        meta=(-1, tv, -1, -1),
-                        f0=phase_norm,
-                    )
-                    twist_mask["unit_node_idx"] = u_node_idx
-                    twist_mask["end_node_idx"] = end_node_idx
-                    twist_mask["children"] = [{"type": "END", "node_idx": end_node_idx}]
-                    twist_lookup[tv] = (twist_node_idx, target_lookup, end_node_idx)
+                        prim_node = push_node(
+                            self.ACTION_SELECT_PRIMARY_TARGET,
+                            (n_prim_w / 10.0, max_edmg / 40.0, dist_norm, p_armor, 0.0, 0.0),
+                            tw_node,
+                            slot_groups[0],
+                            ui,
+                            p_ei,
+                            2,
+                            -1,
+                            0.0,
+                            p_ei,
+                            False,
+                            False,
+                            (-1, tw, p_ei, -1, sgid, pgid),
+                        )
+                        p_tg["node_idx"] = prim_node
 
-                # Reconstruct teacher-forcing trajectory y_sequence if target_action matches this unit
-                if target_action and (src_idx == chosen_entity_idx or (chosen_entity_idx == -1 and len(selectable_units) == 1)):
-                    tv_key = int(chosen_twist) if int(chosen_twist) in twist_lookup else 0
-                    twist_node_idx, target_lookup, end_node_idx = twist_lookup[tv_key]
-                    seq = [u_node_idx, twist_node_idx]
-                    used_w = set()
-                    for att in chosen_attacks:
-                        if not isinstance(att, dict):
-                            continue
-                        t_idx = int(att.get("target_entity_index", att.get("target_id", -1)))
-                        w_id = int(att.get("weapon_id", -1))
-                        if w_id in used_w:
-                            continue
-                        if t_idx in target_lookup:
-                            t_node_idx, weapon_lookup = target_lookup[t_idx]
-                            if w_id in weapon_lookup:
-                                seq.append(t_node_idx)
-                                seq.append(weapon_lookup[w_id])
-                                used_w.add(w_id)
-                    seq.append(end_node_idx)
-                    true_sequence_indices = seq
+                        bc_slots_info: List[Tuple[int, Dict[int, int], int]] = []
+                        for s_i, (w_ord, targets_for_w) in enumerate(slot_weapons):
+                            cur_g = slot_groups[s_i]
+                            nxt_g = slot_groups[s_i + 1] if (s_i + 1) < num_slots else -2
+                            is_last_p = (s_i == last_primary_slot)
+                            w_base = usable_w_by_ord[w_ord]
+                            w_gid = int(w_base["weapon_id"])
+                            w_heat = float(w_base.get("weapon_heat", 0.0))
+                            ammo_r = float(w_base.get("ammo_ratio", 1.0))
 
-            self._populate_action_nodes(
-                data,
-                action_features,
-                step_indices,
-                parent_indices,
-                next_parent_indices,
-                exclusivity_groups,
-                action_type_ids,
-                raw_metas,
-                action_target_hex_idx,
-                action_target_unit_idx,
-                action_target_weapon_idx,
-                action_source_unit_idx,
-                action_path_idx,
-                true_sequence_indices,
-                target_action,
-            )
+                            assign_by_tgt: Dict[int, int] = {}
+                            for ei, tn, is_sec, w_m in targets_for_w:
+                                e_tg = target_by_idx[ei]
+                                p_hit = self.to_hit_probability(tn)
+                                edmg = self.expected_weapon_damage(w_m, tn)
+                                is_rear = 1.0 if bool(e_tg.get("is_rear_arc", not bool(e_tg.get("in_forward_arc", True)))) else 0.0
+                                egid = int(e_tg.get("target_entity_id", game_id_of(ei)))
+                                wn = push_node(
+                                    self.ACTION_WEAPON_ASSIGN_TARGET,
+                                    (
+                                        p_hit,
+                                        0.0 if is_sec else 1.0,
+                                        edmg / 20.0,
+                                        w_heat / 15.0,
+                                        ammo_r,
+                                        is_rear,
+                                    ),
+                                    cur_g,
+                                    nxt_g,
+                                    ui,
+                                    ei,
+                                    2,
+                                    w_gid,
+                                    w_heat,
+                                    p_ei,
+                                    is_last_p,
+                                    not is_sec,
+                                    (-1, tw, ei, w_gid, sgid, egid),
+                                )
+                                assign_by_tgt[ei] = wn
+                                if not is_sec:
+                                    w_m["node_idx"] = wn
+
+                            skip_node = push_node(
+                                self.ACTION_WEAPON_SKIP,
+                                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                                cur_g,
+                                nxt_g,
+                                ui,
+                                -1,
+                                0,
+                                w_gid,
+                                0.0,
+                                p_ei,
+                                is_last_p,
+                                False,
+                                (-1, tw, -1, w_gid, sgid, -1),
+                            )
+                            bc_slots_info.append((w_gid, assign_by_tgt, skip_node))
+
+                        bc_prim_map[p_ei] = (prim_node, p_in_front, bc_slots_info)
+                    bc_twist_nodes[tw] = (tw_node, bc_prim_map)
+
+                # Reconstruct canonical teacher-forcing y_sequence for WEAPON_BC if matching unit
+                if target_action and (ui == chosen_u or (chosen_u == -1 and len(selectable_units) == 1)):
+                    if not chosen_atks:
+                        true_seq = [u_node, hold_node]
+                    elif chosen_tw in bc_twist_nodes:
+                        tw_node, bc_prim_map = bc_twist_nodes[chosen_tw]
+                        # Determine TW p. 109 primary target: first forward-arc attacked target, else first attacked target
+                        atk_by_wid: Dict[int, int] = {}
+                        ordered_tgts: List[int] = []
+                        for att in chosen_atks:
+                            if not isinstance(att, dict):
+                                continue
+                            t_i = int(att.get("target_entity_index", att.get("target_id", -1)))
+                            w_id = int(att.get("weapon_id", -1))
+                            if t_i >= 0 and w_id >= 0 and w_id not in atk_by_wid:
+                                atk_by_wid[w_id] = t_i
+                                ordered_tgts.append(t_i)
+                        prim_t = -1
+                        for t_i in ordered_tgts:
+                            if t_i in bc_prim_map and bc_prim_map[t_i][1]:
+                                prim_t = t_i
+                                break
+                        if prim_t < 0:
+                            for t_i in ordered_tgts:
+                                if t_i in bc_prim_map:
+                                    prim_t = t_i
+                                    break
+                        if prim_t >= 0:
+                            prim_node, _, bc_slots_info = bc_prim_map[prim_t]
+                            seq = [u_node, tw_node, prim_node]
+                            for w_gid, assign_by_tgt, skip_node in bc_slots_info:
+                                want_t = atk_by_wid.get(w_gid, -1)
+                                if want_t in assign_by_tgt:
+                                    seq.append(assign_by_tgt[want_t])
+                                else:
+                                    seq.append(skip_node)
+                            true_seq = seq
+                        else:
+                            true_seq = [u_node, hold_node]
 
         elif context.startswith("PHYSICAL"):
             valid_targets = mask.get("valid_targets") or []
-            chosen_entity_idx = target_action.get(
-                "selected_entity_index", target_action.get("selected_entity_id", -1)
-            )
-            if chosen_entity_idx is None:
-                chosen_entity_idx = -1
+            tgts_by_src: Dict[int, List[Dict[str, Any]]] = {}
+            for tm in valid_targets:
+                su = int(tm.get("source_entity_index", -1))
+                if su >= 0:
+                    tgts_by_src.setdefault(su, []).append(tm)
+            if not selectable_units:
+                selectable_units = sorted(tgts_by_src.keys())
 
-            # Extract chosen physical attack from either BC ("attacks": [...]) or RL ("attack": {...})
-            chosen_target_id = -1
-            chosen_phys_type = -1
+            chosen_u = target_action.get("selected_entity_index", target_action.get("selected_entity_id", -1))
+            chosen_u = -1 if chosen_u is None else int(chosen_u)
+            chosen_tgt = -1
+            chosen_ptype = -1
             if isinstance(target_action.get("attack"), dict):
                 att = target_action["attack"]
-                chosen_target_id = int(att.get("target_id", att.get("target_entity_index", -1)))
-                chosen_phys_type = int(att.get("action_type", att.get("physical_action_type", -1)))
-            elif isinstance(target_action.get("attacks"), list) and len(target_action["attacks"]) > 0:
-                first_att = target_action["attacks"][0]
-                if isinstance(first_att, dict):
-                    chosen_target_id = int(first_att.get("target_entity_index", first_att.get("target_id", -1)))
-                    chosen_phys_type = int(first_att.get("physical_action_type", first_att.get("action_type", -1)))
+                chosen_tgt = int(att.get("target_id", att.get("target_entity_index", -1)))
+                chosen_ptype = int(att.get("action_type", att.get("physical_action_type", -1)))
+            elif isinstance(target_action.get("attacks"), list) and target_action["attacks"]:
+                att = target_action["attacks"][0]
+                if isinstance(att, dict):
+                    chosen_tgt = int(att.get("target_entity_index", att.get("target_id", -1)))
+                    chosen_ptype = int(att.get("physical_action_type", att.get("action_type", -1)))
 
-            selectable_units = self._collect_selectable_units(
-                mask, valid_targets, raw_entities, fallback_entity_idx=chosen_entity_idx
-            )
-            if not selectable_units and valid_targets:
-                selectable_units = [-1]
-
-            targets_by_source = {}
-            for tm in valid_targets:
-                src_idx = tm.get("source_entity_index", -1)
-                if src_idx is None:
-                    src_idx = -1
-                targets_by_source.setdefault(int(src_idx), []).append(tm)
-
-            for src_idx in selectable_units:
-                # Step 0: SELECT_UNIT
-                u_node_idx = add_node(
+            for ui in selectable_units:
+                sgid = game_id_of(ui)
+                u_node = push_node(
                     self.ACTION_SELECT_UNIT,
-                    step_k=0,
-                    parent_id=-1,
-                    next_parent_id=-999,
-                    src_unit=src_idx,
-                    tgt_unit=src_idx,
-                    meta=(-1, 0, -1, -1),
-                    f0=phase_norm,
+                    (phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    -1,
+                    -999,
+                    ui,
+                    -1,
+                    0,
+                    -1,
+                    0.0,
+                    -1,
+                    False,
+                    False,
+                    (-1, 0, -1, -1, sgid, -1),
+                )
+                pass_node = push_node(
+                    self.ACTION_END_OR_HOLD_FIRE,
+                    (phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    u_node,
+                    -2,
+                    ui,
+                    -1,
+                    0,
+                    -1,
+                    0.0,
+                    -1,
+                    False,
+                    False,
+                    (-1, 0, -1, -1, sgid, -1),
                 )
 
-                target_lookup = {}
-                for tm in targets_by_source.get(src_idx, []):
-                    target_entity_index = int(tm.get("target_entity_index", -1))
-                    valid_attacks = tm.get("valid_attacks") or []
-                    if not valid_attacks:
+                tgt_lookup: Dict[int, Tuple[int, Dict[int, int]]] = {}
+                for tm in sorted(tgts_by_src.get(ui, []), key=lambda t: int(t.get("target_entity_index", -1))):
+                    ei = int(tm.get("target_entity_index", -1))
+                    atks = [a for a in (tm.get("valid_attacks") or []) if int(a.get("to_hit", 99)) <= 12]
+                    if ei < 0 or not atks:
                         continue
-                    target_node_idx = add_node(
-                        self.ACTION_SELECT_TARGET,
-                        step_k=1,
-                        parent_id=u_node_idx,
-                        next_parent_id=-999,
-                        src_unit=src_idx,
-                        tgt_unit=target_entity_index,
-                        meta=(-1, 0, target_entity_index, -1),
-                        f0=phase_norm,
-                    )
-                    tm["node_idx"] = target_node_idx
-
-                    phys_lookup = {}
-                    for am in valid_attacks:
-                        action_type = int(am.get("action_type", -1))
-                        to_hit_prob = self.to_hit_probability(am.get("to_hit", 13.0))
-                        phys_node_idx = add_node(
-                            self.ACTION_PHYSICAL_ATTACK,
-                            step_k=2,
-                            parent_id=target_node_idx,
-                            next_parent_id=-2,  # Terminal leaf
-                            src_unit=src_idx,
-                            tgt_unit=target_entity_index,
-                            meta=(-1, 0, target_entity_index, action_type),
-                            f0=to_hit_prob,
-                            f1=float(action_type) / 13.0,
+                    armor_r = float(
+                        tm.get(
+                            "target_armor_ratio",
+                            unit_x[ei, 9].item() if ei < unit_x.size(0) else 1.0,
                         )
-                        am["node_idx"] = phys_node_idx
-                        phys_lookup[action_type] = phys_node_idx
-                    target_lookup[target_entity_index] = (target_node_idx, phys_lookup)
+                    )
+                    is_prone = 1.0 if bool(tm.get("target_is_prone", False)) else 0.0
+                    egid = int(tm.get("target_entity_id", game_id_of(ei)))
+                    pt_node = push_node(
+                        self.ACTION_SELECT_PHYSICAL_TARGET,
+                        (armor_r, is_prone, 0.0, 0.0, 0.0, 0.0),
+                        u_node,
+                        -999,
+                        ui,
+                        ei,
+                        2,
+                        -1,
+                        0.0,
+                        -1,
+                        False,
+                        False,
+                        (-1, 0, ei, -1, sgid, egid),
+                    )
+                    tm["node_idx"] = pt_node
+                    p_map: Dict[int, int] = {}
+                    for am in atks:
+                        po_type = int(am.get("action_type", -1))
+                        kind_idx = am.get("atk_kind_idx")
+                        if kind_idx is None:
+                            nm = str(am.get("name", "")).upper()
+                            if "PUNCH" in nm:
+                                kind_idx = 0
+                            elif "KICK" in nm:
+                                kind_idx = 2
+                            else:
+                                kind_idx = 4
+                        kind_idx = int(kind_idx)
+                        if kind_idx in (0, 1):
+                            atk_type_norm = 0.0
+                            default_psr = False
+                        elif kind_idx in (2, 3):
+                            atk_type_norm = 1.0 / 3.0
+                            default_psr = True
+                        else:
+                            atk_type_norm = 2.0 / 3.0
+                            default_psr = False
 
-                # Terminal END_DECLARATION node under SELECT_UNIT (for passing physical attack)
-                end_node_idx = add_node(
-                    self.ACTION_END_DECLARATION,
-                    step_k=1,
-                    parent_id=u_node_idx,
-                    next_parent_id=-2,
-                    src_unit=src_idx,
-                    tgt_unit=src_idx,
-                    meta=(-1, 0, -1, -1),
-                    f0=phase_norm,
-                )
+                        p_hit = self.to_hit_probability(int(am["to_hit"]))
+                        base_dmg = float(am.get("base_damage", 0.0))
+                        edmg = p_hit * base_dmg
+                        self_psr = 1.0 if bool(am.get("self_psr_risk", default_psr)) else 0.0
 
-                if target_action and (src_idx == chosen_entity_idx or (chosen_entity_idx == -1 and len(selectable_units) == 1)):
-                    if chosen_target_id in target_lookup and chosen_phys_type in target_lookup[chosen_target_id][1]:
-                        t_node_idx, phys_lookup = target_lookup[chosen_target_id]
-                        true_sequence_indices = [u_node_idx, t_node_idx, phys_lookup[chosen_phys_type]]
+                        pa_node = push_node(
+                            self.ACTION_PHYSICAL_ATTACK,
+                            (p_hit, atk_type_norm, edmg / 20.0, self_psr, 0.0, 0.0),
+                            pt_node,
+                            -2,
+                            ui,
+                            ei,
+                            2,
+                            -1,
+                            0.0,
+                            -1,
+                            False,
+                            False,
+                            (-1, 0, ei, po_type, sgid, egid),
+                        )
+                        am["node_idx"] = pa_node
+                        p_map[po_type] = pa_node
+                    tgt_lookup[ei] = (pt_node, p_map)
+
+                if target_action and (ui == chosen_u or (chosen_u == -1 and len(selectable_units) == 1)):
+                    if chosen_tgt in tgt_lookup and chosen_ptype in tgt_lookup[chosen_tgt][1]:
+                        pt_node, p_map = tgt_lookup[chosen_tgt]
+                        true_seq = [u_node, pt_node, p_map[chosen_ptype]]
                     else:
-                        true_sequence_indices = [u_node_idx, end_node_idx]
+                        true_seq = [u_node, pass_node]
 
-            self._populate_action_nodes(
-                data,
-                action_features,
-                step_indices,
-                parent_indices,
-                next_parent_indices,
-                exclusivity_groups,
-                action_type_ids,
-                raw_metas,
-                action_target_hex_idx,
-                action_target_unit_idx,
-                action_target_weapon_idx,
-                action_source_unit_idx,
-                action_path_idx,
-                true_sequence_indices,
-                target_action,
-            )
-
+        # Populate ActionTree tensors on HeteroData['action']
+        if action_x:
+            data["action"].x = torch.tensor(action_x, dtype=torch.float32)
+            data["action"].action_type_id = torch.tensor(action_type_id, dtype=torch.long)
+            data["action"].parent_idx = torch.tensor(parent_idx, dtype=torch.long)
+            data["action"].next_parent_idx = torch.tensor(next_parent_idx, dtype=torch.long)
+            data["action"].source_unit_idx = torch.tensor(source_unit_idx, dtype=torch.long)
+            data["action"].target_node_idx = torch.tensor(target_node_idx, dtype=torch.long)
+            data["action"].target_node_kind = torch.tensor(target_node_kind, dtype=torch.long)
+            data["action"].target_weapon_idx = torch.tensor(target_weapon_idx, dtype=torch.long)
+            data["action"].weapon_heat_delta = torch.tensor(weapon_heat_delta, dtype=torch.float32)
+            data["action"].primary_target_unit_idx = torch.tensor(primary_target_unit_idx, dtype=torch.long)
+            data["action"].is_last_primary_slot = torch.tensor(is_last_primary_slot, dtype=torch.bool)
+            data["action"].hits_primary_target = torch.tensor(hits_primary_target, dtype=torch.bool)
+            data["action"].raw_meta = torch.tensor(raw_meta, dtype=torch.long)
+            if true_seq and target_action:
+                data.y_sequence = torch.tensor(true_seq, dtype=torch.long)
+            else:
+                data.y_sequence = torch.empty((0,), dtype=torch.long)
+            data.y_len = torch.tensor([data.y_sequence.size(0)], dtype=torch.long)
         else:
-            self._populate_action_nodes(
-                data, [], [], [], [], [], [], [], [], [], [], [], [], [], {}
-            )
-
-        return data, mask
+            data["action"].x = torch.empty((0, self.ACTION_FEAT_DIM), dtype=torch.float32)
+            for attr in (
+                "action_type_id",
+                "parent_idx",
+                "next_parent_idx",
+                "source_unit_idx",
+                "target_node_idx",
+                "target_node_kind",
+                "target_weapon_idx",
+                "primary_target_unit_idx",
+            ):
+                setattr(data["action"], attr, torch.empty((0,), dtype=torch.long))
+            data["action"].weapon_heat_delta = torch.empty((0,), dtype=torch.float32)
+            data["action"].is_last_primary_slot = torch.empty((0,), dtype=torch.bool)
+            data["action"].hits_primary_target = torch.empty((0,), dtype=torch.bool)
+            data["action"].raw_meta = torch.empty((0, 6), dtype=torch.long)
+            data.y_sequence = torch.empty((0,), dtype=torch.long)
+            data.y_len = torch.tensor([0], dtype=torch.long)

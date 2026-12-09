@@ -25,6 +25,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 public class RLActionResponse {
     public Integer selected_path_index;
     public Integer selected_entity_id;
+    public Integer selected_entity_game_id;
     public Integer twist;
     public List<Object> attacks;
     public Object attack;
@@ -32,12 +33,14 @@ public class RLActionResponse {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class RLAttack {
         public Integer target_id;
+        public Integer target_game_id;
         public Integer weapon_id;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class RLPhysicalAttack {
         public Integer target_id;
+        public Integer target_game_id;
         public Integer action_type;
     }
 }

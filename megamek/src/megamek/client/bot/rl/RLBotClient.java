@@ -240,11 +240,22 @@ public class RLBotClient extends BotClient {
             Vector<megamek.common.actions.EntityAction> actions = new Vector<>();
             Entity shooter = null;
             if (response != null) {
-                System.out.println("[RLBotClient REPORT] WEAPON_INFERENCE executed. Twist: " + response.twist + ", Attacks: " + (response.attacks != null ? response.attacks.size() : 0));
-                
-                if (response.selected_entity_id != null && response.selected_entity_id >= 0 && response.selected_entity_id < game.getEntitiesVector().size()) {
-                    shooter = game.getEntitiesVector().get(response.selected_entity_id);
-                } else if (!shooters.isEmpty()) {
+                if (RLDataPipeline.DEBUG_RL_SYNC) {
+                    System.out.println("[RLBotClient REPORT] WEAPON_INFERENCE executed. Twist: " + response.twist + ", Attacks: " + (response.attacks != null ? response.attacks.size() : 0));
+                }
+
+                if (response.selected_entity_game_id != null) {
+                    shooter = game.getEntity(response.selected_entity_game_id);
+                }
+                if (shooter == null && response.selected_entity_id != null) {
+                    RLV2TensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
+                    if (roster != null && response.selected_entity_id >= 0 && response.selected_entity_id < roster.units.size()) {
+                        shooter = roster.units.get(response.selected_entity_id);
+                    } else if (response.selected_entity_id >= 0 && response.selected_entity_id < game.getEntitiesVector().size()) {
+                        shooter = game.getEntitiesVector().get(response.selected_entity_id);
+                    }
+                }
+                if (shooter == null && !shooters.isEmpty()) {
                     shooter = shooters.get(0); // Fallback
                 }
 
@@ -253,7 +264,8 @@ public class RLBotClient extends BotClient {
                         int newFacing = megamek.client.bot.princess.FireControl.correctFacing(shooter.getFacing() + response.twist);
                         actions.add(new megamek.common.actions.TorsoTwistAction(shooter.getId(), newFacing));
                     }
-                    
+
+                    RLV2TensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
                     if (response.attacks != null) {
                         for (Object attObj : response.attacks) {
                             if (attObj == null) continue;
@@ -266,37 +278,54 @@ public class RLBotClient extends BotClient {
                                 if (map.containsKey("target_id") && map.get("target_id") != null) {
                                     att.target_id = ((Number) map.get("target_id")).intValue();
                                 }
+                                if (map.containsKey("target_game_id") && map.get("target_game_id") != null) {
+                                    att.target_game_id = ((Number) map.get("target_game_id")).intValue();
+                                }
                                 if (map.containsKey("weapon_id") && map.get("weapon_id") != null) {
                                     att.weapon_id = ((Number) map.get("weapon_id")).intValue();
                                 }
                             }
-                            
-                            if (att != null && att.target_id != null && att.weapon_id != null) {
-                                if (att.target_id >= 0 && att.target_id < game.getEntitiesVector().size()) {
-                                    Entity target = game.getEntitiesVector().get(att.target_id);
-                                    if (target != null) {
-                                        megamek.common.equipment.Mounted weapon = dataPipeline.getWeaponByGlobalId(att.weapon_id);
-                                        if (weapon != null && weapon.getEntity() != null) {
-                                            Entity actualShooter = weapon.getEntity();
-                                            int localWeaponId = actualShooter.getEquipmentNum(weapon);
-                                            
-                                            megamek.common.actions.WeaponAttackAction wAction = null;
-                                            if (weapon instanceof megamek.common.equipment.WeaponMounted) {
-                                                megamek.common.equipment.WeaponMounted wm = (megamek.common.equipment.WeaponMounted) weapon;
-                                                if (wm.getType().hasFlag(megamek.common.equipment.WeaponType.F_ARTILLERY) ||
-                                                    (wm.getType() instanceof megamek.common.weapons.capitalWeapons.CapitalMissileWeapon &&
-                                                     megamek.common.compute.Compute.isGroundToGround(actualShooter, target))) {
-                                                    wAction = new megamek.common.actions.ArtilleryAttackAction(actualShooter.getId(), target.getTargetType(), target.getId(), localWeaponId, game);
-                                                } else {
-                                                    wAction = new megamek.common.actions.WeaponAttackAction(actualShooter.getId(), target.getTargetType(), target.getId(), localWeaponId);
-                                                }
+
+                            if (att != null && att.weapon_id != null && (att.target_game_id != null || att.target_id != null)) {
+                                Entity target = null;
+                                if (att.target_game_id != null) {
+                                    target = game.getEntity(att.target_game_id);
+                                }
+                                if (target == null && att.target_id != null) {
+                                    if (roster != null && att.target_id >= 0 && att.target_id < roster.units.size()) {
+                                        target = roster.units.get(att.target_id);
+                                    } else if (att.target_id >= 0 && att.target_id < game.getEntitiesVector().size()) {
+                                        target = game.getEntitiesVector().get(att.target_id);
+                                    }
+                                }
+                                if (target != null) {
+                                    megamek.common.equipment.Mounted weapon = dataPipeline.getWeaponByGlobalId(att.weapon_id);
+                                    if (weapon != null && weapon.getEntity() != null) {
+                                        Entity actualShooter = weapon.getEntity();
+                                        int localWeaponId = actualShooter.getEquipmentNum(weapon);
+
+                                        megamek.common.actions.WeaponAttackAction wAction = null;
+                                        if (weapon instanceof megamek.common.equipment.WeaponMounted) {
+                                            megamek.common.equipment.WeaponMounted wm = (megamek.common.equipment.WeaponMounted) weapon;
+                                            megamek.common.equipment.AmmoMounted switchedBin =
+                                                    RLV2TensorBuilder.ensureWeaponLoadedFromPool(actualShooter, wm);
+                                            if (switchedBin != null) {
+                                                sendAmmoChange(actualShooter.getId(), localWeaponId,
+                                                        actualShooter.getEquipmentNum(switchedBin), 0);
+                                            }
+                                            if (wm.getType().hasFlag(megamek.common.equipment.WeaponType.F_ARTILLERY) ||
+                                                (wm.getType() instanceof megamek.common.weapons.capitalWeapons.CapitalMissileWeapon &&
+                                                 megamek.common.compute.Compute.isGroundToGround(actualShooter, target))) {
+                                                wAction = new megamek.common.actions.ArtilleryAttackAction(actualShooter.getId(), target.getTargetType(), target.getId(), localWeaponId, game);
                                             } else {
-                                                wAction = new megamek.common.actions.WeaponAttackAction(actualShooter.getId(), target.getId(), localWeaponId);
+                                                wAction = new megamek.common.actions.WeaponAttackAction(actualShooter.getId(), target.getTargetType(), target.getId(), localWeaponId);
                                             }
-                                            if (wAction != null) {
-                                                actions.add(wAction);
-                                                declaredAttacksTracker.add(wAction);
-                                            }
+                                        } else {
+                                            wAction = new megamek.common.actions.WeaponAttackAction(actualShooter.getId(), target.getId(), localWeaponId);
+                                        }
+                                        if (wAction != null) {
+                                            actions.add(wAction);
+                                            declaredAttacksTracker.add(wAction);
                                         }
                                     }
                                 }
@@ -361,9 +390,17 @@ public class RLBotClient extends BotClient {
             RLActionResponse response = dataPipeline.queryPython("PHYSICAL_INFERENCE", maskData, RLActionResponse.class);
             
             if (response != null) {
+                RLV2TensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
                 Entity shooter = null;
-                if (response.selected_entity_id != null && response.selected_entity_id >= 0 && response.selected_entity_id < game.getEntitiesVector().size()) {
-                    shooter = game.getEntitiesVector().get(response.selected_entity_id);
+                if (response.selected_entity_game_id != null) {
+                    shooter = game.getEntity(response.selected_entity_game_id);
+                }
+                if (shooter == null && response.selected_entity_id != null) {
+                    if (roster != null && response.selected_entity_id >= 0 && response.selected_entity_id < roster.units.size()) {
+                        shooter = roster.units.get(response.selected_entity_id);
+                    } else if (response.selected_entity_id >= 0 && response.selected_entity_id < game.getEntitiesVector().size()) {
+                        shooter = game.getEntitiesVector().get(response.selected_entity_id);
+                    }
                 }
                 if (response.attack != null) {
                     Object attObj = response.attack;
@@ -376,17 +413,28 @@ public class RLBotClient extends BotClient {
                         if (map.containsKey("target_id") && map.get("target_id") != null) {
                             att.target_id = ((Number) map.get("target_id")).intValue();
                         }
+                        if (map.containsKey("target_game_id") && map.get("target_game_id") != null) {
+                            att.target_game_id = ((Number) map.get("target_game_id")).intValue();
+                        }
                         if (map.containsKey("action_type") && map.get("action_type") != null) {
                             att.action_type = ((Number) map.get("action_type")).intValue();
                         }
                     }
-                    
-                    if (att != null && att.target_id != null && att.action_type != null && shooter != null) {
-                        if (att.target_id >= 0 && att.target_id < game.getEntitiesVector().size()) {
-                            megamek.common.units.Targetable target = game.getEntitiesVector().get(att.target_id);
-                            if (target != null) {
-                                return new PhysicalOption(shooter, target, 0.0, att.action_type, null);
+
+                    if (att != null && att.action_type != null && shooter != null && (att.target_game_id != null || att.target_id != null)) {
+                        megamek.common.units.Targetable target = null;
+                        if (att.target_game_id != null) {
+                            target = game.getEntity(att.target_game_id);
+                        }
+                        if (target == null && att.target_id != null) {
+                            if (roster != null && att.target_id >= 0 && att.target_id < roster.units.size()) {
+                                target = roster.units.get(att.target_id);
+                            } else if (att.target_id >= 0 && att.target_id < game.getEntitiesVector().size()) {
+                                target = game.getEntitiesVector().get(att.target_id);
                             }
+                        }
+                        if (target != null) {
+                            return new PhysicalOption(shooter, target, 0.0, att.action_type, null);
                         }
                     }
                 }
@@ -410,10 +458,23 @@ public class RLBotClient extends BotClient {
     protected void checkMorale() {}
 
     private boolean hasStartedGame = false;
+    private volatile boolean gameOverSent = false;
     private java.util.List<megamek.common.actions.WeaponAttackAction> declaredAttacksTracker = new java.util.ArrayList<>();
 
     @Override
     public void changePhase(megamek.common.enums.GamePhase phase) {
+        if (phase != null && phase.isVictory() && !gameOverSent && dataPipeline != null && dataPipeline.isConnected()) {
+            boolean didWin = false;
+            if (game != null && getLocalPlayer() != null) {
+                int myTeam = getLocalPlayer().getTeam();
+                if (myTeam != megamek.common.Player.TEAM_NONE) {
+                    didWin = (myTeam == game.getVictoryTeam());
+                } else {
+                    didWin = (getLocalPlayer().getId() == game.getVictoryPlayerId());
+                }
+            }
+            sendGameOver(didWin);
+        }
         super.changePhase(phase);
         declaredAttacksTracker.clear(); // Reset tracker on phase change
         if (dataPipeline != null && game != null) {
@@ -451,7 +512,11 @@ public class RLBotClient extends BotClient {
         }
         super.die();
     }
-    public void sendGameOver(boolean didWin) {
+    public synchronized void sendGameOver(boolean didWin) {
+        if (gameOverSent) {
+            return;
+        }
+        gameOverSent = true;
         if (dataPipeline != null) {
             dataPipeline.sendGameOver(didWin);
         }

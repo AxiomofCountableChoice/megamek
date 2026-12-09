@@ -134,7 +134,7 @@ class ActionConditionedPointer(nn.Module):
             idx = act_store.source_unit_idx
             _gather_into("unit", idx, idx >= 0, H_source_unit)
 
-        # Slot 2: Target Node (Hex or Unit) — supports both v2 unified & v1 split attributes
+        # Slot 2: Target Node (Hex or Unit via unified v2.1 target_node_idx + target_node_kind)
         if (
             hasattr(act_store, "target_node_idx")
             and act_store.target_node_idx is not None
@@ -145,13 +145,6 @@ class ActionConditionedPointer(nn.Module):
             t_kind = act_store.target_node_kind
             _gather_into("hex", t_idx, (t_idx >= 0) & (t_kind == 1), H_target_node)
             _gather_into("unit", t_idx, (t_idx >= 0) & (t_kind == 2), H_target_node)
-        else:
-            if hasattr(act_store, "target_hex_idx") and act_store.target_hex_idx is not None:
-                h_idx = act_store.target_hex_idx
-                _gather_into("hex", h_idx, h_idx >= 0, H_target_node)
-            if hasattr(act_store, "target_unit_idx") and act_store.target_unit_idx is not None:
-                u_idx = act_store.target_unit_idx
-                _gather_into("unit", u_idx, u_idx >= 0, H_target_node)
 
         # Slot 3: Weapon (never overwrites Slot 2!)
         if hasattr(act_store, "target_weapon_idx") and act_store.target_weapon_idx is not None:

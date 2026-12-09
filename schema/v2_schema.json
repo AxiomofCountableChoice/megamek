@@ -1,6 +1,6 @@
 {
-  "schema_version": "2.0",
-  "description": "Canonical shared StateGraph, Canonical Weapon-Ordered ActionTree, and 3025 IntroTech ruleset contract shared across rust-sim, python-rl, and MegaMek Java.",
+  "schema_version": "2.1",
+  "description": "Canonical shared StateGraph (combined-arms ground sigma-algebra), Canonical Weapon-Ordered ActionTree, and 3025 IntroTech ruleset contract shared across rust-sim, python-rl, and MegaMek Java.",
   "mek_location_order": [
     { "index": 0, "code": "HD", "name": "Head", "has_rear_armor": false },
     { "index": 1, "code": "CT", "name": "Center Torso", "has_rear_armor": true },
@@ -34,7 +34,7 @@
       ]
     },
     "unit": {
-      "dim": 56,
+      "dim": 66,
       "features": [
         { "index": 0, "name": "is_friendly", "formula": "1.0 if friendly else 0.0" },
         { "index": 1, "name": "x_norm", "formula": "x / max(W - 1, 1)" },
@@ -91,11 +91,21 @@
         { "index": 52, "name": "internal_la_ratio", "formula": "internal[LA] / max(o_internal[LA], 1)" },
         { "index": 53, "name": "internal_rl_ratio", "formula": "internal[RL] / max(o_internal[RL], 1)" },
         { "index": 54, "name": "internal_ll_ratio", "formula": "internal[LL] / max(o_internal[LL], 1)" },
-        { "index": 55, "name": "initial_bv_norm", "formula": "initial_bv / 3000.0" }
+        { "index": 55, "name": "initial_bv_norm", "formula": "initial_bv / 3000.0" },
+        { "index": 56, "name": "crew_hits_norm", "formula": "min(pilot_hits, 6) / 6.0 (0.0 for Infantry/Vehicles without hit track)" },
+        { "index": 57, "name": "is_secondary_facing_locked", "formula": "1.0 if !can_change_secondary_facing (prone Mek, turretless Tank, or turret-locked Tank) else 0.0" },
+        { "index": 58, "name": "explosive_ammo_loc_0", "formula": "min(potential_explosion_dmg[loc 0: HD / Tank BODY], 200.0) / 200.0" },
+        { "index": 59, "name": "explosive_ammo_loc_1", "formula": "min(potential_explosion_dmg[loc 1: CT / Tank FRONT], 200.0) / 200.0" },
+        { "index": 60, "name": "explosive_ammo_loc_2", "formula": "min(potential_explosion_dmg[loc 2: RT / Tank RIGHT], 200.0) / 200.0" },
+        { "index": 61, "name": "explosive_ammo_loc_3", "formula": "min(potential_explosion_dmg[loc 3: LT / Tank LEFT], 200.0) / 200.0" },
+        { "index": 62, "name": "explosive_ammo_loc_4", "formula": "min(potential_explosion_dmg[loc 4: RA / Tank REAR], 200.0) / 200.0" },
+        { "index": 63, "name": "explosive_ammo_loc_5", "formula": "min(potential_explosion_dmg[loc 5: LA / Tank TURRET], 200.0) / 200.0" },
+        { "index": 64, "name": "explosive_ammo_loc_6", "formula": "min(potential_explosion_dmg[loc 6: RL / Tank TURRET_2], 200.0) / 200.0" },
+        { "index": 65, "name": "explosive_ammo_loc_7", "formula": "min(potential_explosion_dmg[loc 7: LL], 200.0) / 200.0" }
       ]
     },
     "weapon": {
-      "dim": 12,
+      "dim": 14,
       "features": [
         { "index": 0, "name": "min_range", "formula": "min_range / 24.0" },
         { "index": 1, "name": "short_range", "formula": "short_range / 24.0" },
@@ -108,7 +118,9 @@
         { "index": 8, "name": "ammo_ratio", "formula": "1.0 if no_ammo else min(shots_left, 20) / 20.0" },
         { "index": 9, "name": "heat", "formula": "heat / 15.0" },
         { "index": 10, "name": "is_heat_weapon", "formula": "1.0 if flamer else 0.0" },
-        { "index": 11, "name": "location_idx", "formula": "location_idx / 7.0" }
+        { "index": 11, "name": "location_idx", "formula": "location_idx / 7.0" },
+        { "index": 12, "name": "is_rear_mounted", "formula": "1.0 if rear_mounted (Mek rear mount or Tank LOC_REAR hull mount) else 0.0" },
+        { "index": 13, "name": "tracks_secondary_facing", "formula": "1.0 if weapon arc rotates with secondary_facing (Mek torso/arm/head, Tank turret, Infantry 360) else 0.0 (Tank hull FRONT/LEFT/RIGHT/REAR or Mek leg mount)" }
       ]
     }
   },
@@ -173,7 +185,7 @@
     "node_binding_slots": ["source_unit_idx", "target_node_idx (hex or unit)", "target_weapon_idx"],
     "bijection_guard": {
       "enabled": true,
-      "rule": "For each SELECT_PRIMARY_TARGET(t*) branch, precompute last_primary_capable_slot; if zero weapons have fired at t* upon reaching that slot, mask out WEAPON_SKIP and secondary targets so primary target always receives >= 1 shot."
+      "rule": "For each SELECT_PRIMARY_TARGET(t*) branch: (1) precompute last_primary_capable_slot so if zero weapons have fired at t* upon reaching that slot, WEAPON_SKIP and secondary targets are masked out (guaranteeing >= 1 shot on primary); (2) per TW p. 109 (Compute.getSecondaryTargetMod), if t* is outside the Forward Arc, disallow Forward-Arc targets as secondaries on that branch since MegaMek forces any Forward-Arc target to be Primary."
     },
     "sub_action_types": [
       {

@@ -92,10 +92,6 @@ class MegaMekEnvironment:
         data_graph, mask = self.state_parser.parse_to_heterodata(payload)
         if self.device is not None:
             data_graph = data_graph.to(self.device)
-            if self.state_parser.static_hex_features is not None and self.state_parser.static_hex_features.size(0) > 0:
-                self.state_parser.static_hex_features = self.state_parser.static_hex_features.to(self.device)
-            if self.state_parser.static_hex_adjacency_edges is not None and self.state_parser.static_hex_adjacency_edges.size(1) > 0:
-                self.state_parser.static_hex_adjacency_edges = self.state_parser.static_hex_adjacency_edges.to(self.device)
             
         # Initialize the dense reward base metrics silently
         self.reward_calculator.reset()

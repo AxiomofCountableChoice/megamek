@@ -386,3 +386,72 @@ def test_train_v2_end_to_end_stages_smoke(fast_assets, tmp_path: Path):
         seed=78,
     )
     assert s2["league_size"] >= 3
+
+
+def test_warm_start_expand_v20_to_v21(fast_assets, tmp_path: Path):
+    """Verify exact zero-column warm-start expansion from v2.0 (unit:56, weapon:12) to v2.1 (unit:66, weapon:14)."""
+    boards, mechs = fast_assets
+    samples = _collect_multiphase_rust_obs(boards, mechs)[:4]
+    batch_v21 = collate_rust_obs_batch(
+        [o for o, _ in samples], y_sequences=[p for _, p in samples], device=DEVICE
+    )
+    assert batch_v21["unit"].x.size(1) == 66
+    assert batch_v21["weapon"].x.size(1) == 14
+
+    # Create a v2.0 agent (unit:56, weapon:12) and save as a v2.0 checkpoint
+    torch.manual_seed(42)
+    v20_agent = MegaMekAgent(
+        hidden_dim=64,
+        ensemble_size=8,
+        hgt_stages=(2, 2),
+        feature_dims={"hex": 16, "unit": 56, "weapon": 12},
+    ).to(DEVICE)
+    v20_agent.eval()
+    ckpt_v20 = tmp_path / "v20_mock.pt"
+    torch.save(
+        {
+            "model_state_dict": v20_agent.state_dict(),
+            "hidden_dim": 64,
+            "ensemble_size": 8,
+            "hgt_stages": [2, 2],
+            "num_latent_queries": 32,
+            "feature_dims": {"hex": 16, "unit": 56, "weapon": 12},
+            "meta": {"schema_version": "2.0"},
+        },
+        ckpt_v20,
+    )
+
+    # Load into v2.1 via warm_start_expand_v20_to_v21
+    v21_agent, _ = load_checkpoint(ckpt_v20, DEVICE, allow_v20_expand=True)
+    v21_agent.eval()
+    assert v21_agent.encoder.feature_dims == {"hex": 16, "unit": 66, "weapon": 14}
+
+    # Preserved columns match bit-for-bit; newly added columns are strictly zero-initialized
+    u_w = v21_agent.encoder.node_proj["unit"][1].weight
+    w_w = v21_agent.encoder.node_proj["weapon"][1].weight
+    assert torch.equal(u_w[:, :56], v20_agent.encoder.node_proj["unit"][1].weight)
+    assert torch.equal(w_w[:, :12], v20_agent.encoder.node_proj["weapon"][1].weight)
+    assert torch.all(u_w[:, 56:] == 0.0)
+    assert torch.all(w_w[:, 12:] == 0.0)
+    assert torch.equal(v21_agent.actor_pointer.W_pointer, v20_agent.actor_pointer.W_pointer)
+
+    # Verify clean forward + non-zero gradient flow into newly expanded columns
+    v21_agent.train()
+    v21_agent.zero_grad()
+    batch_nz = batch_v21.clone()
+    batch_nz["unit"].x[:, 56:] = 0.5
+    batch_nz["weapon"].x[:, 12:] = 0.5
+    lp21, _, _, _, vp21, _, _ = v21_agent.evaluate_actions(batch_nz)
+    assert torch.isfinite(lp21).all() and torch.isfinite(vp21).all()
+    (-lp21.mean() + 0.5 * (vp21 ** 2).mean()).backward()
+    assert v21_agent.encoder.node_proj["unit"][1].weight.grad[:, 56:].norm().item() > 0.0
+    assert v21_agent.encoder.node_proj["weapon"][1].weight.grad[:, 12:].norm().item() > 0.0
+
+    # Also verify real Phase 3 checkpoint expands cleanly if present on disk
+    real_v20 = PYTHON_RL_DIR / "model_objects" / "v2_stage1_2v2_princess.pt"
+    if real_v20.is_file():
+        loaded_real, _ = load_checkpoint(real_v20, DEVICE, allow_v20_expand=True)
+        loaded_real.eval()
+        with torch.no_grad():
+            lp_r, _, _, _, vp_r, _, _ = loaded_real.evaluate_actions(batch_v21)
+        assert torch.isfinite(lp_r).all() and torch.isfinite(vp_r).all()

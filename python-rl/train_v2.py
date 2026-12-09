@@ -413,6 +413,7 @@ def save_checkpoint_atomic(
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     payload = {
         "schema_version": agent.schema_version,
+        "feature_dims": dict(agent.encoder.feature_dims),
         "hidden_dim": agent.hidden_dim,
         "ensemble_size": agent.ensemble_size,
         "hgt_stages": agent.encoder.hgt_stages,
@@ -426,8 +427,54 @@ def save_checkpoint_atomic(
     os.replace(tmp_path, path)
 
 
+def warm_start_expand_v20_to_v21(
+    agent: MegaMekAgent, state_dict: Dict[str, torch.Tensor]
+) -> Tuple[Dict[str, torch.Tensor], bool]:
+    """
+    Expand a Phase-3 `v2.0` checkpoint (`unit: 56, weapon: 12`) cleanly into a `v2.1` model
+    (`unit: 66, weapon: 14`): preserves all ~8.2M HGT/Perceiver/Decoder/Critic parameters intact,
+    copies the existing `[0:old_dim]` input projection & LayerNorm parameters, and zero-initializes
+    the newly added `Linear` columns (with LayerNorm weight=1.0, bias=0.0 on new dims).
+    """
+    target_sd = agent.state_dict()
+    adapted = dict(state_dict)
+    expanded = False
+
+    for nt in ("unit", "weapon"):
+        ln_w_key = f"encoder.node_proj.{nt}.0.weight"
+        ln_b_key = f"encoder.node_proj.{nt}.0.bias"
+        lin_w_key = f"encoder.node_proj.{nt}.1.weight"
+        if lin_w_key not in adapted or lin_w_key not in target_sd:
+            continue
+        src_w = adapted[lin_w_key]
+        dst_w = target_sd[lin_w_key]
+        if src_w.shape == dst_w.shape:
+            continue
+        old_in = src_w.size(1)
+        new_in = dst_w.size(1)
+        if src_w.size(0) != dst_w.size(0) or old_in > new_in:
+            raise ValueError(
+                f"Incompatible projection shape for {nt}: ckpt {tuple(src_w.shape)} vs model {tuple(dst_w.shape)}"
+            )
+        new_lin_w = torch.zeros_like(dst_w)
+        new_lin_w[:, :old_in] = src_w
+        adapted[lin_w_key] = new_lin_w
+
+        if ln_w_key in adapted and ln_w_key in target_sd:
+            new_ln_w = torch.ones_like(target_sd[ln_w_key])
+            new_ln_w[:old_in] = adapted[ln_w_key]
+            adapted[ln_w_key] = new_ln_w
+        if ln_b_key in adapted and ln_b_key in target_sd:
+            new_ln_b = torch.zeros_like(target_sd[ln_b_key])
+            new_ln_b[:old_in] = adapted[ln_b_key]
+            adapted[ln_b_key] = new_ln_b
+        expanded = True
+
+    return adapted, expanded
+
+
 def load_checkpoint(
-    path: Path, device: torch.device
+    path: Path, device: torch.device, allow_v20_expand: bool = True
 ) -> Tuple[MegaMekAgent, Dict[str, Any]]:
     ckpt = torch.load(path, map_location=device, weights_only=False)
     agent = MegaMekAgent(
@@ -435,9 +482,17 @@ def load_checkpoint(
         ensemble_size=int(ckpt.get("ensemble_size", 8)),
         num_latent_queries=int(ckpt.get("num_latent_queries", 32)),
         hgt_stages=tuple(ckpt.get("hgt_stages", (4, 2))),
-        schema_version=str(ckpt.get("schema_version", "v2")),
+        schema_version="2.1",
     ).to(device)
-    agent.load_state_dict(ckpt["model_state_dict"])
+    sd = ckpt["model_state_dict"]
+    if allow_v20_expand:
+        sd, expanded = warm_start_expand_v20_to_v21(agent, sd)
+        if expanded:
+            print(
+                f"[load_checkpoint] Expanded v2.0 checkpoint {path.name} -> v2.1 (unit:56->66, weapon:12->14)",
+                flush=True,
+            )
+    agent.load_state_dict(sd)
     return agent, ckpt
 
 

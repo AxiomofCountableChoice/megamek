@@ -1092,20 +1092,62 @@ fn hydrate_unit(board: &Board, v: &serde_json::Value) -> Result<Unit, String> {
         }
     }
     if let Some(ammo_arr) = v.get("ammo_shots").and_then(|a| a.as_array()) {
-        // Hydrate per-bin remaining shots in matching order by location
+        // Hydrate per-bin remaining shots in matching order by (location, optional weapon kind)
         let mut used = vec![false; u.ammo_bins.len()];
         for ab in ammo_arr {
             let loc_u = ab.get("loc").and_then(|n| n.as_u64()).unwrap_or(99) as u8;
             let shots = ab.get("shots").and_then(|n| n.as_u64()).unwrap_or(0) as u16;
             let dest = ab.get("destroyed").and_then(|b| b.as_bool()).unwrap_or(false);
-            for (bi, bin) in u.ammo_bins.iter_mut().enumerate() {
-                if !used[bi] && bin.location.idx() as u8 == loc_u {
-                    bin.shots_left = shots;
-                    bin.destroyed = dest;
-                    used[bi] = true;
-                    break;
+            let name_lc = ab
+                .get("name")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut matched_idx = None;
+            if !name_lc.is_empty() {
+                for (bi, bin) in u.ammo_bins.iter().enumerate() {
+                    if !used[bi]
+                        && bin.location.idx() as u8 == loc_u
+                        && name_lc.contains(&bin.kind.spec().name.to_ascii_lowercase())
+                    {
+                        matched_idx = Some(bi);
+                        break;
+                    }
                 }
             }
+            if matched_idx.is_none() {
+                for (bi, bin) in u.ammo_bins.iter().enumerate() {
+                    if !used[bi] && bin.location.idx() as u8 == loc_u {
+                        matched_idx = Some(bi);
+                        break;
+                    }
+                }
+            }
+            if let Some(bi) = matched_idx {
+                u.ammo_bins[bi].shots_left = shots;
+                u.ammo_bins[bi].destroyed = dest;
+                used[bi] = true;
+            }
+        }
+    }
+    if let Some(ws_arr) = v.get("weapons_status").and_then(|a| a.as_array()) {
+        for (wi, ws) in ws_arr.iter().enumerate() {
+            if wi >= u.weapons.len() {
+                break;
+            }
+            if let Some(d) = ws.get("destroyed").and_then(|b| b.as_bool()) {
+                if d {
+                    u.weapons[wi].destroyed = true;
+                }
+            }
+            if let Some(used) = ws.get("used_this_round").and_then(|b| b.as_bool()) {
+                u.weapons[wi].fired_this_round = used;
+            }
+        }
+    }
+    if let Some(ibv) = v.get("initial_bv").and_then(|n| n.as_u64()) {
+        if ibv > 0 {
+            u.initial_bv = ibv as u32;
         }
     }
     if let Some(crits) = v.get("crits_hit").and_then(|a| a.as_array()) {
@@ -1680,11 +1722,25 @@ fn choose_bot_action_from_parity_json(
     }
     let mut hexes = Vec::with_capacity(expected);
     for h in &raw_hexes {
-        let elev = h.first().copied().unwrap_or(0.0).round() as i8;
-        let woods = h.get(1).copied().unwrap_or(0.0).round().clamp(0.0, 3.0) as u8;
-        let water = h.get(2).copied().unwrap_or(0.0).round().clamp(0.0, 4.0) as u8;
-        let pavement = h.get(3).copied().unwrap_or(0.0) > 0.5;
-        let rough = h.get(5).copied().unwrap_or(0.0) > 0.5;
+        let (elev, woods, water, rough, pavement, road) = if h.len() >= 16 {
+            let el = (h[4] * 10.0).round() as i8;
+            let wd = if h[6] > 0.5 {
+                2u8
+            } else if h[5] > 0.5 {
+                1u8
+            } else {
+                0u8
+            };
+            let wt = (h[7] * 4.0).round().clamp(0.0, 4.0) as u8;
+            (el, wd, wt, h[8] > 0.5, h[9] > 0.5, h[10] > 0.5)
+        } else {
+            let el = h.first().copied().unwrap_or(0.0).round() as i8;
+            let wd = h.get(1).copied().unwrap_or(0.0).round().clamp(0.0, 3.0) as u8;
+            let wt = h.get(2).copied().unwrap_or(0.0).round().clamp(0.0, 4.0) as u8;
+            let pv = h.get(3).copied().unwrap_or(0.0) > 0.5;
+            let rg = h.get(5).copied().unwrap_or(0.0) > 0.5;
+            (el, wd, wt, rg, pv, false)
+        };
         hexes.push(Hex {
             elev,
             woods,
@@ -1692,7 +1748,7 @@ fn choose_bot_action_from_parity_json(
             water,
             rough,
             pavement,
-            road: false,
+            road,
             road_exits: 0,
             has_unsupported_terrain: false,
         });
@@ -1860,6 +1916,184 @@ fn choose_bot_action_from_parity_json(
     Ok(out.to_string())
 }
 
+/// Layer 4 Parity Helper: hydrate a live MegaMek game snapshot (either from a `.board` file or
+/// raw `TOPOLOGY` hex features + `ParityStateSerializer` unit records) and return the exact
+/// `v2.1` observation dictionary produced by `build_graph_and_action_tree` so
+/// `test_schema_parity.py` can assert `torch.allclose(..., atol=1e-6)` against `RLV2TensorBuilder`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (board_path, width, height, hexes_json, units_json, phase_str, active_player, selectable_ids, pending_attacks_json="[]", round=1, turn_counter=0, initiative_winner=0, initial_team_bv=None))]
+fn extract_v2_obs_from_parity_json<'py>(
+    py: Python<'py>,
+    board_path: Option<&str>,
+    width: u16,
+    height: u16,
+    hexes_json: Option<&str>,
+    units_json: &str,
+    phase_str: &str,
+    active_player: u8,
+    selectable_ids: Vec<u32>,
+    pending_attacks_json: &str,
+    round: u16,
+    turn_counter: u32,
+    initiative_winner: u8,
+    initial_team_bv: Option<(f32, f32)>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let board = if let Some(bp) = board_path.filter(|s| !s.is_empty()) {
+        Board::from_file(bp).map_err(PyValueError::new_err)?
+    } else {
+        let h_str = hexes_json.ok_or_else(|| {
+            PyValueError::new_err("Either board_path or hexes_json must be provided")
+        })?;
+        let raw_hexes: Vec<Vec<f32>> =
+            serde_json::from_str(h_str).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let expected = (width as usize) * (height as usize);
+        if raw_hexes.len() != expected {
+            return Err(PyValueError::new_err(format!(
+                "Expected {expected} hexes for {width}x{height}, got {}",
+                raw_hexes.len()
+            )));
+        }
+        let mut hexes = Vec::with_capacity(expected);
+        for h in &raw_hexes {
+            // Support v2.1 16-dim normalized hex rows:
+            // [4]=elev/10, [5]=light_woods, [6]=heavy_woods, [7]=water/4, [8]=rough, [9]=pavement, [10]=road
+            let (elev, woods, water, rough, pavement, road) = if h.len() >= 16 {
+                let el = (h[4] * 10.0).round() as i8;
+                let wd = if h[6] > 0.5 {
+                    2u8
+                } else if h[5] > 0.5 {
+                    1u8
+                } else {
+                    0u8
+                };
+                let wt = (h[7] * 4.0).round().clamp(0.0, 4.0) as u8;
+                (el, wd, wt, h[8] > 0.5, h[9] > 0.5, h[10] > 0.5)
+            } else {
+                let el = h.first().copied().unwrap_or(0.0).round() as i8;
+                let wd = h.get(1).copied().unwrap_or(0.0).round().clamp(0.0, 3.0) as u8;
+                let wt = h.get(2).copied().unwrap_or(0.0).round().clamp(0.0, 4.0) as u8;
+                let pv = h.get(3).copied().unwrap_or(0.0) > 0.5;
+                let rg = h.get(5).copied().unwrap_or(0.0) > 0.5;
+                (el, wd, wt, rg, pv, false)
+            };
+            hexes.push(Hex {
+                elev,
+                woods,
+                foliage_elev: if woods > 0 { 2 } else { 0 },
+                water,
+                rough,
+                pavement,
+                road,
+                road_exits: 0,
+                has_unsupported_terrain: false,
+            });
+        }
+        let mean_elev = if hexes.is_empty() {
+            0.0
+        } else {
+            hexes.iter().map(|hx| hx.elev as f32).sum::<f32>() / (hexes.len() as f32)
+        };
+        Board {
+            width,
+            height,
+            hexes,
+            is_clean_v1: true,
+            mean_elev,
+        }
+    };
+    let cached = CachedBoardGraph::from_board(&board);
+
+    let uv: Vec<serde_json::Value> =
+        serde_json::from_str(units_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let mut units = Vec::with_capacity(uv.len());
+    for v in &uv {
+        units.push(hydrate_unit(&board, v).map_err(PyValueError::new_err)?);
+    }
+
+    let phase = match phase_str.to_ascii_uppercase().as_str() {
+        "MOVEMENT" | "MOVEMENT_INFERENCE" => Phase::Movement,
+        "FIRING" | "WEAPON_INFERENCE" => Phase::Firing,
+        "PHYSICAL" | "PHYSICAL_INFERENCE" => Phase::Physical,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unsupported phase '{other}'"
+            )));
+        }
+    };
+
+    let mut pending_weapon_attacks = Vec::new();
+    let pv: Vec<serde_json::Value> = serde_json::from_str(pending_attacks_json)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    for a in &pv {
+        if let (Some(aid), Some(tid), Some(widx)) = (
+            a.get("attacker_id").and_then(|n| n.as_u64()),
+            a.get("target_id").and_then(|n| n.as_u64()),
+            a.get("weapon_idx").and_then(|n| n.as_u64()),
+        ) {
+            pending_weapon_attacks.push(PendingWeaponAttack {
+                attacker_id: aid as u32,
+                target_id: tid as u32,
+                weapon_idx: widx as usize,
+                is_secondary: a
+                    .get("is_secondary")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false),
+                other_arm_fired_while_prone: false,
+            });
+        }
+    }
+
+    let mut rng = FastRng::from_seed(42);
+    let mut state = GameState::new(board, "parity_oracle".to_string(), units, 30, false, &mut rng);
+    state.phase = phase;
+    state.active_player = active_player;
+    state.round = round;
+    state.turn_counter = turn_counter;
+    state.initiative_winner = initiative_winner;
+    state.pending_weapon_attacks = pending_weapon_attacks;
+    if let Some((b0, b1)) = initial_team_bv {
+        state.initial_team_bv = [b0, b1];
+    }
+
+    // Restore exact per-unit phase flags after `GameState::new`
+    for v in &uv {
+        if let Some(id) = v.get("id").and_then(|n| n.as_u64()).map(|n| n as u32) {
+            if let Some(ui) = state.unit_index(id) {
+                if let Some(hm) = v.get("has_moved_phase").and_then(|b| b.as_bool()) {
+                    state.units[ui].has_moved_phase = hm;
+                }
+                if let Some(hf) = v.get("has_fired_phase").and_then(|b| b.as_bool()) {
+                    state.units[ui].has_fired_phase = hf;
+                }
+                if let Some(hp) = v.get("has_physical_phase").and_then(|b| b.as_bool()) {
+                    state.units[ui].has_physical_phase = hp;
+                }
+                if let Some(done_flag) = v.get("done").and_then(|b| b.as_bool()) {
+                    match phase {
+                        Phase::Movement => state.units[ui].has_moved_phase = done_flag,
+                        Phase::Firing => state.units[ui].has_fired_phase = done_flag,
+                        Phase::Physical => state.units[ui].has_physical_phase = done_flag,
+                        _ => {}
+                    }
+                }
+                if state.units[ui].player == active_player && !selectable_ids.is_empty() {
+                    let is_sel = selectable_ids.contains(&id);
+                    match phase {
+                        Phase::Movement => state.units[ui].has_moved_phase = !is_sel,
+                        Phase::Firing => state.units[ui].has_fired_phase = !is_sel,
+                        Phase::Physical => state.units[ui].has_physical_phase = !is_sel,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let (graph, tree) = build_graph_and_action_tree(&state, &cached, active_player);
+    pack_observation(py, &state, &graph, &tree)
+}
+
 #[pymodule]
 pub fn rust_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BattleTechEnv>()?;
@@ -1877,5 +2111,6 @@ pub fn rust_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_monte_carlo_salvo_json, m)?)?;
     m.add_function(wrap_pyfunction!(bench_bot_matchup_json, m)?)?;
     m.add_function(wrap_pyfunction!(choose_bot_action_from_parity_json, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_v2_obs_from_parity_json, m)?)?;
     Ok(())
 }

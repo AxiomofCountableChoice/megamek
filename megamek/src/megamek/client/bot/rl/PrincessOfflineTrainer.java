@@ -48,6 +48,8 @@ public class PrincessOfflineTrainer {
         boolean selfPlay = false;
         boolean bcDataGen = false;
         boolean randomMap = false;
+        String boardFile = "";
+        int maxRounds = 30;
         String p1Meks = "";
         String p2Meks = "";
         int randomBVTarget = 0;
@@ -75,6 +77,10 @@ public class PrincessOfflineTrainer {
                 autoGen = true; // selfPlay implies we auto-generate the match
             } else if (args[i].equalsIgnoreCase("-randomMap")) {
                 randomMap = true;
+            } else if (args[i].equalsIgnoreCase("-board")) {
+                boardFile = args[++i];
+            } else if (args[i].equalsIgnoreCase("-maxRounds")) {
+                maxRounds = Integer.parseInt(args[++i]);
             } else if (args[i].equalsIgnoreCase("-p1meks")) {
                 p1Meks = args[++i];
             } else if (args[i].equalsIgnoreCase("-p2meks")) {
@@ -129,8 +135,30 @@ public class PrincessOfflineTrainer {
             final java.util.concurrent.atomic.AtomicBoolean saved = new java.util.concurrent.atomic.AtomicBoolean(false);
             final String finalSaveDir = midGameSaveDir;
             final int serverPort = port;
+            final megamek.common.board.Board fixedBoard;
+            if (!boardFile.isEmpty()) {
+                File bf = new File(boardFile.trim().replace("\"", ""));
+                if (!bf.exists()) {
+                    throw new IllegalArgumentException("Board file not found: " + bf.getAbsolutePath());
+                }
+                megamek.common.board.Board b = new megamek.common.board.Board();
+                b.load(bf);
+                fixedBoard = b;
+                System.out.println("Loaded fixed board: " + bf.getAbsolutePath() + " (" + b.getWidth() + "x" + b.getHeight() + ")");
+            } else {
+                fixedBoard = null;
+            }
 
             server = new Server(resolver.password, resolver.port, new megamek.server.totalWarfare.TWGameManager() {
+                @Override
+                public void applyBoardSettings() {
+                    if (fixedBoard != null) {
+                        getGame().setBoard(fixedBoard);
+                    } else {
+                        super.applyBoardSettings();
+                    }
+                }
+
                 @Override
                 public void autoSave() {
                     if (doSaveMidGame && !saved.get() && getGame() != null && getGame().getCurrentRound() >= targetSaveRound) {
@@ -227,7 +255,8 @@ public class PrincessOfflineTrainer {
                 p2 = new RLBotClient(targetP2Name, "localhost", resolver.port, resolver.port + 1001);
             } else if (autoGen && !bcDataGen) {
                 p1 = new RLBotClient(targetP1Name, "localhost", resolver.port, resolver.port + 1000);
-                RLDataCollectionPrincess p2Bot = new RLDataCollectionPrincess(targetP2Name, "localhost", resolver.port, resolver.port + 1001);
+                // Pass listenPort = 0 so P2 Princess does not stall 30s waiting on an unused BC socket
+                RLDataCollectionPrincess p2Bot = new RLDataCollectionPrincess(targetP2Name, "localhost", resolver.port, 0);
                 megamek.client.bot.princess.BehaviorSettings bs = p2Bot.getBehaviorSettings().getCopy();
                 bs.setAutoFlee(false);
                 bs.setForcedWithdrawal(false);
@@ -258,7 +287,13 @@ public class PrincessOfflineTrainer {
                 megamek.common.game.Game game = (megamek.common.game.Game) server.getGame();
                 
                 // Map setup
-                if (gameFile == null && randomMap) {
+                if (gameFile == null && !boardFile.isEmpty()) {
+                    File bf = new File(boardFile.trim().replace("\"", ""));
+                    megamek.common.board.Board board = new megamek.common.board.Board();
+                    board.load(bf);
+                    game.setBoard(board);
+                    logger.info("Fixed board loaded: " + bf.getAbsolutePath());
+                } else if (gameFile == null && randomMap) {
                     System.out.println("Generating random map...");
                     logger.info("Generating random map...");
                     megamek.common.loaders.MapSettings ms = megamek.common.loaders.MapSettings.getInstance();
@@ -272,7 +307,7 @@ public class PrincessOfflineTrainer {
                 
                 // Enforce a hard Round/Turn limit so offline bots don't stalemate infinitely
                 game.getOptions().getOption(megamek.common.options.OptionsConstants.VICTORY_USE_GAME_TURN_LIMIT).setValue(true);
-                game.getOptions().getOption(megamek.common.options.OptionsConstants.VICTORY_GAME_TURN_LIMIT).setValue(30);
+                game.getOptions().getOption(megamek.common.options.OptionsConstants.VICTORY_GAME_TURN_LIMIT).setValue(maxRounds);
                 game.getOptions().getOption(megamek.common.options.OptionsConstants.BASE_MAX_NUMBER_ROUND_SAVES).setValue(0);
                 
                 // Get Players
@@ -312,11 +347,11 @@ public class PrincessOfflineTrainer {
 
                         System.out.println("Forces created.");
 
-                    // Assign Forces
+                    // Assign Forces (disable auto-eject on Meks, avoid overlapping spawn hexes, face center)
+                    java.util.Set<megamek.common.board.Coords> usedSpawns = new java.util.HashSet<>();
                     if (!p1Meks.isEmpty()) {
                         for (String mekFile : p1Meks.split(",")) {
                             System.out.println("Parsing P1 mek: " + mekFile);
-                            // Extract just the Mek.
                             megamek.common.units.Entity ent = null;
                             try {
                                 ent = new megamek.common.loaders.MekFileParser(new File(mekFile.trim().replace("\"", ""))).getEntity();
@@ -324,12 +359,32 @@ public class PrincessOfflineTrainer {
                                 System.out.println("Exception parsing Mek: " + e.getMessage());
                             }
                             if (ent != null) {
+                                if (ent instanceof megamek.common.units.Mek mekEnt) {
+                                    mekEnt.setAutoEject(false);
+                                }
                                 ent.setOwner(player1);
                                 ent.setDeployed(true);
-                                // Set arbitrary starting coords on opposite sides
-                                int x = megamek.common.compute.Compute.randomInt(4);
-                                int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
-                                ent.setPosition(new megamek.common.board.Coords(x, y));
+                                megamek.common.board.Coords spawn = null;
+                                for (int tries = 0; tries < 64; tries++) {
+                                    int x = megamek.common.compute.Compute.randomInt(Math.min(4, game.getBoard().getWidth()));
+                                    int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
+                                    megamek.common.board.Coords cand = new megamek.common.board.Coords(x, y);
+                                    if (!usedSpawns.contains(cand)) {
+                                        spawn = cand;
+                                        usedSpawns.add(cand);
+                                        break;
+                                    }
+                                }
+                                if (spawn == null) {
+                                    spawn = new megamek.common.board.Coords(0, usedSpawns.size() % game.getBoard().getHeight());
+                                }
+                                ent.setPosition(spawn);
+                                megamek.common.Hex spawnHex = game.getBoard().getHex(spawn);
+                                if (spawnHex != null && spawnHex.terrainLevel(megamek.common.units.Terrains.WATER) > 0) {
+                                    ent.setElevation(-spawnHex.terrainLevel(megamek.common.units.Terrains.WATER));
+                                }
+                                ent.setFacing(1);
+                                ent.setSecondaryFacing(1, false);
                                 ent.setId(game.getNextEntityId());
                                 game.addEntity(ent);
                                 game.getForces().addEntity(ent, f1Id);
@@ -348,12 +403,32 @@ public class PrincessOfflineTrainer {
                                 System.out.println("Exception parsing Mek: " + e.getMessage());
                             }
                             if (ent != null) {
+                                if (ent instanceof megamek.common.units.Mek mekEnt) {
+                                    mekEnt.setAutoEject(false);
+                                }
                                 ent.setOwner(player2);
                                 ent.setDeployed(true);
-                                // Set arbitrary starting coords on opposite sides
-                                int x = game.getBoard().getWidth() - 1 - megamek.common.compute.Compute.randomInt(4);
-                                int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
-                                ent.setPosition(new megamek.common.board.Coords(x, y));
+                                megamek.common.board.Coords spawn = null;
+                                for (int tries = 0; tries < 64; tries++) {
+                                    int x = game.getBoard().getWidth() - 1 - megamek.common.compute.Compute.randomInt(Math.min(4, game.getBoard().getWidth()));
+                                    int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
+                                    megamek.common.board.Coords cand = new megamek.common.board.Coords(x, y);
+                                    if (!usedSpawns.contains(cand)) {
+                                        spawn = cand;
+                                        usedSpawns.add(cand);
+                                        break;
+                                    }
+                                }
+                                if (spawn == null) {
+                                    spawn = new megamek.common.board.Coords(game.getBoard().getWidth() - 1, usedSpawns.size() % game.getBoard().getHeight());
+                                }
+                                ent.setPosition(spawn);
+                                megamek.common.Hex spawnHex = game.getBoard().getHex(spawn);
+                                if (spawnHex != null && spawnHex.terrainLevel(megamek.common.units.Terrains.WATER) > 0) {
+                                    ent.setElevation(-spawnHex.terrainLevel(megamek.common.units.Terrains.WATER));
+                                }
+                                ent.setFacing(4);
+                                ent.setSecondaryFacing(4, false);
                                 ent.setId(game.getNextEntityId());
                                 game.addEntity(ent);
                                 game.getForces().addEntity(ent, f2Id);
@@ -379,11 +454,29 @@ public class PrincessOfflineTrainer {
                             // Generate force 1
                             java.util.List<megamek.common.units.Entity> force1 = generateForceByBV(randomBVTarget, validMeks, maxMeks);
                             for (megamek.common.units.Entity ent : force1) {
+                                if (ent instanceof megamek.common.units.Mek mekEnt) {
+                                    mekEnt.setAutoEject(false);
+                                }
                                 ent.setOwner(player1);
                                 ent.setDeployed(true);
-                                int x = megamek.common.compute.Compute.randomInt(4);
-                                int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
-                                ent.setPosition(new megamek.common.board.Coords(x, y));
+                                megamek.common.board.Coords spawn = new megamek.common.board.Coords(0, usedSpawns.size() % game.getBoard().getHeight());
+                                for (int tries = 0; tries < 64; tries++) {
+                                    int x = megamek.common.compute.Compute.randomInt(Math.min(4, game.getBoard().getWidth()));
+                                    int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
+                                    megamek.common.board.Coords cand = new megamek.common.board.Coords(x, y);
+                                    if (!usedSpawns.contains(cand)) {
+                                        spawn = cand;
+                                        usedSpawns.add(cand);
+                                        break;
+                                    }
+                                }
+                                ent.setPosition(spawn);
+                                megamek.common.Hex spawnHex = game.getBoard().getHex(spawn);
+                                if (spawnHex != null && spawnHex.terrainLevel(megamek.common.units.Terrains.WATER) > 0) {
+                                    ent.setElevation(-spawnHex.terrainLevel(megamek.common.units.Terrains.WATER));
+                                }
+                                ent.setFacing(1);
+                                ent.setSecondaryFacing(1, false);
                                 ent.setId(game.getNextEntityId());
                                 game.addEntity(ent);
                                 game.getForces().addEntity(ent, f1Id);
@@ -392,11 +485,29 @@ public class PrincessOfflineTrainer {
                             // Generate force 2
                             java.util.List<megamek.common.units.Entity> force2 = generateForceByBV(randomBVTarget, validMeks, maxMeks);
                             for (megamek.common.units.Entity ent : force2) {
+                                if (ent instanceof megamek.common.units.Mek mekEnt) {
+                                    mekEnt.setAutoEject(false);
+                                }
                                 ent.setOwner(player2);
                                 ent.setDeployed(true);
-                                int x = game.getBoard().getWidth() - 1 - megamek.common.compute.Compute.randomInt(4);
-                                int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
-                                ent.setPosition(new megamek.common.board.Coords(x, y));
+                                megamek.common.board.Coords spawn = new megamek.common.board.Coords(game.getBoard().getWidth() - 1, usedSpawns.size() % game.getBoard().getHeight());
+                                for (int tries = 0; tries < 64; tries++) {
+                                    int x = game.getBoard().getWidth() - 1 - megamek.common.compute.Compute.randomInt(Math.min(4, game.getBoard().getWidth()));
+                                    int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
+                                    megamek.common.board.Coords cand = new megamek.common.board.Coords(x, y);
+                                    if (!usedSpawns.contains(cand)) {
+                                        spawn = cand;
+                                        usedSpawns.add(cand);
+                                        break;
+                                    }
+                                }
+                                ent.setPosition(spawn);
+                                megamek.common.Hex spawnHex = game.getBoard().getHex(spawn);
+                                if (spawnHex != null && spawnHex.terrainLevel(megamek.common.units.Terrains.WATER) > 0) {
+                                    ent.setElevation(-spawnHex.terrainLevel(megamek.common.units.Terrains.WATER));
+                                }
+                                ent.setFacing(4);
+                                ent.setSecondaryFacing(4, false);
                                 ent.setId(game.getNextEntityId());
                                 game.addEntity(ent);
                                 game.getForces().addEntity(ent, f2Id);

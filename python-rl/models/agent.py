@@ -31,16 +31,14 @@ class MegaMekAgent(nn.Module):
         num_decoder_layers: int = 2,
         feature_dims=None,
         context_dim: int | None = None,
-        schema_version: str = "v2",
+        schema_version: str = "2.1",
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.ensemble_size = ensemble_size
         self.schema_version = schema_version
 
-        if action_feature_dim is None:
-            action_feature_dim = 12 if schema_version == "v1" else 16
-        self.action_feature_dim = int(action_feature_dim)
+        self.action_feature_dim = int(action_feature_dim) if action_feature_dim is not None else 16
 
         self.encoder = MegaMekHGTEncoder(
             hidden_dim=hidden_dim,
@@ -88,18 +86,16 @@ class MegaMekAgent(nn.Module):
     def _get_valid_step_mask(
         parent_idx: torch.Tensor,
         next_parent_idx: torch.Tensor,
-        exclusivity_group: torch.Tensor | None,
         chosen_seq_indices,
         is_last_primary_slot: torch.Tensor | None = None,
         hits_primary_target: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
-        Phase-agnostic topological mask computation over the Canonical Action Tree:
+        Phase-agnostic topological mask computation over the v2.1 Canonical Action Tree:
           - Enforces `parent_idx == active_parent` (`-1` at root, `-2` at terminal leaf).
-          - Enforces v2 `last_primary_capable_slot` 1-to-1 bijection guard: if zero shots have
+          - Enforces `last_primary_capable_slot` 1-to-1 bijection guard: if zero shots have
             fired at the primary target upon reaching `is_last_primary_slot`, masks out
             `WEAPON_SKIP` and secondary targets (`~hits_primary_target`).
-          - Retains v1 `exclusivity_group` pruning when `exclusivity_group >= 0` is present.
         """
         num_actions = parent_idx.size(0)
         device = parent_idx.device
@@ -121,7 +117,7 @@ class MegaMekAgent(nn.Module):
         if not valid_mask.any():
             return valid_mask
 
-        # v2 Canonical Weapon-Ordered 1-to-1 Bijection Guard
+        # v2.1 Canonical Weapon-Ordered 1-to-1 Bijection Guard
         if is_last_primary_slot is not None and hits_primary_target is not None:
             shots_on_primary = 0
             for idx in chosen_seq_indices:
@@ -129,26 +125,6 @@ class MegaMekAgent(nn.Module):
                     shots_on_primary += 1
             if shots_on_primary == 0:
                 valid_mask = valid_mask & ~(is_last_primary_slot & (~hits_primary_target))
-
-        # v1 Legacy exclusivity-group pruning (no-op when all entries are -1)
-        if exclusivity_group is not None and exclusivity_group.numel() == num_actions:
-            used_groups = set()
-            for idx in chosen_seq_indices:
-                eg = int(exclusivity_group[int(idx)].item())
-                if eg >= 0:
-                    used_groups.add(eg)
-            if used_groups:
-                candidate_indices = torch.where(valid_mask)[0].tolist()
-                for c in candidate_indices:
-                    eg_c = int(exclusivity_group[c].item())
-                    if eg_c >= 0 and eg_c in used_groups:
-                        valid_mask[c] = False
-                    elif int(next_parent_idx[c].item()) == c:
-                        child_mask = parent_idx == c
-                        if child_mask.any():
-                            child_egs = exclusivity_group[child_mask].tolist()
-                            if all(eg >= 0 and eg in used_groups for eg in child_egs):
-                                valid_mask[c] = False
 
         return valid_mask
 
@@ -209,7 +185,6 @@ class MegaMekAgent(nn.Module):
         seq_indices,
         parent_idx=None,
         next_parent_idx=None,
-        exclusivity_group=None,
         is_last_primary_slot=None,
         hits_primary_target=None,
         weapon_heat_delta=None,
@@ -223,11 +198,6 @@ class MegaMekAgent(nn.Module):
         act_store = hetero_data["action"]
         p_idx = parent_idx if parent_idx is not None else act_store.parent_idx
         np_idx = next_parent_idx if next_parent_idx is not None else act_store.next_parent_idx
-        eg_idx = (
-            exclusivity_group
-            if exclusivity_group is not None
-            else getattr(act_store, "exclusivity_group", None)
-        )
         lps = (
             is_last_primary_slot
             if is_last_primary_slot is not None
@@ -250,7 +220,7 @@ class MegaMekAgent(nn.Module):
         )
         ux = unit_x_graph if unit_x_graph is not None else hetero_data["unit"].x
 
-        valid_mask = self._get_valid_step_mask(p_idx, np_idx, eg_idx, seq_indices, lps, hpt)
+        valid_mask = self._get_valid_step_mask(p_idx, np_idx, seq_indices, lps, hpt)
         if not valid_mask.any():
             empty = torch.empty((0,), device=memory.device)
             return empty.long(), empty, empty
@@ -274,7 +244,6 @@ class MegaMekAgent(nn.Module):
     def _valid_cands_cpu(
         p_b: np.ndarray,
         np_b: np.ndarray,
-        eg_b: np.ndarray | None,
         lps_b: np.ndarray | None,
         hpt_b: np.ndarray | None,
         chosen_prefix: list[int],
@@ -298,7 +267,7 @@ class MegaMekAgent(nn.Module):
         if cands.size == 0:
             return cands
 
-        # v2 Canonical Weapon-Ordered 1-to-1 Bijection Guard
+        # v2.1 Canonical Weapon-Ordered 1-to-1 Bijection Guard
         if lps_b is not None and hpt_b is not None:
             shots_on_primary = 0
             for idx in chosen_prefix:
@@ -307,31 +276,6 @@ class MegaMekAgent(nn.Module):
             if shots_on_primary == 0:
                 keep = ~(lps_b[cands] & (~hpt_b[cands]))
                 cands = cands[keep]
-                if cands.size == 0:
-                    return cands
-
-        # v1 Legacy exclusivity-group pruning (fast short-circuit when all -1)
-        if eg_b is not None and eg_b.size == n_a:
-            used_groups = set()
-            for idx in chosen_prefix:
-                eg = int(eg_b[idx])
-                if eg >= 0:
-                    used_groups.add(eg)
-            if used_groups:
-                kept = []
-                for c in cands.tolist():
-                    eg_c = int(eg_b[c])
-                    if eg_c >= 0 and eg_c in used_groups:
-                        continue
-                    if int(np_b[c]) == c:
-                        child_idx = np.flatnonzero(p_b == c)
-                        if child_idx.size > 0 and all(
-                            int(eg_b[ci]) >= 0 and int(eg_b[ci]) in used_groups
-                            for ci in child_idx.tolist()
-                        ):
-                            continue
-                    kept.append(c)
-                cands = np.asarray(kept, dtype=np.int64)
 
         return cands
 
@@ -414,8 +358,6 @@ class MegaMekAgent(nn.Module):
         act_store = batch["action"]
         p_all = act_store.parent_idx.detach().cpu().numpy()
         np_all = act_store.next_parent_idx.detach().cpu().numpy()
-        eg_t = getattr(act_store, "exclusivity_group", None)
-        eg_all = eg_t.detach().cpu().numpy() if eg_t is not None else None
         lps_t = getattr(act_store, "is_last_primary_slot", None)
         lps_all = lps_t.detach().cpu().numpy() if lps_t is not None else None
         hpt_t = getattr(act_store, "hits_primary_target", None)
@@ -521,13 +463,12 @@ class MegaMekAgent(nn.Module):
             a_start, a_end = int(act_ptr[b]), int(act_ptr[b + 1])
             p_b = p_all[a_start:a_end]
             np_b = np_all[a_start:a_end]
-            eg_b = eg_all[a_start:a_end] if eg_all is not None else None
             lps_b = lps_all[a_start:a_end] if lps_all is not None else None
             hpt_b = hpt_all[a_start:a_end] if hpt_all is not None else None
 
             chosen_prefix: list[int] = []
             for k, target_idx in enumerate(seq_b):
-                cands = self._valid_cands_cpu(p_b, np_b, eg_b, lps_b, hpt_b, chosen_prefix)
+                cands = self._valid_cands_cpu(p_b, np_b, lps_b, hpt_b, chosen_prefix)
                 if cands.size == 0:
                     break
                 matches = np.flatnonzero(cands == target_idx)
@@ -644,8 +585,6 @@ class MegaMekAgent(nn.Module):
         act_store = batch["action"]
         p_all = act_store.parent_idx.detach().cpu().numpy()
         np_all = act_store.next_parent_idx.detach().cpu().numpy()
-        eg_t = getattr(act_store, "exclusivity_group", None)
-        eg_all = eg_t.detach().cpu().numpy() if eg_t is not None else None
         lps_t = getattr(act_store, "is_last_primary_slot", None)
         lps_all = lps_t.detach().cpu().numpy() if lps_t is not None else None
         hpt_t = getattr(act_store, "hits_primary_target", None)
@@ -695,7 +634,6 @@ class MegaMekAgent(nn.Module):
                 cands = self._valid_cands_cpu(
                     p_all[a_s:a_e],
                     np_all[a_s:a_e],
-                    eg_all[a_s:a_e] if eg_all is not None else None,
                     lps_all[a_s:a_e] if lps_all is not None else None,
                     hpt_all[a_s:a_e] if hpt_all is not None else None,
                     paths[b],
@@ -846,14 +784,17 @@ class MegaMekAgent(nn.Module):
     @staticmethod
     def _decode_trajectory(hetero_data, chosen_seq_indices):
         """
-        Decodes a sequence of chosen action node indices into a MegaMek RLActionResponse dict
-        (for v1 MegaMek live bridge) or returns `chosen_seq_indices` directly for v2 `rust_sim`.
+        Decodes a sequence of chosen v2.1 ActionTree node indices into a MegaMek `RLActionResponse`
+        dict (when `raw_meta` is attached by `StateParser`), or returns `action_path` directly for
+        `rust_sim`. Emits primary-target weapon attacks FIRST before secondary-target attacks so
+        MegaMek `Compute.getSecondaryTargetMod` locks the exact intended primary target at +0.
         """
         act_store = hetero_data["action"]
         if not hasattr(act_store, "raw_meta") or act_store.raw_meta is None:
             return {"action_path": list(chosen_seq_indices)}
 
-        phase_type = int(round(float(hetero_data.global_context[0, 2].item())))
+        # global_context[0, 2] is normalized phase_id / 2.0 -> {0.0, 0.5, 1.0}
+        phase_type = int(round(float(hetero_data.global_context[0, 2].item()) * 2.0))
         if not chosen_seq_indices or act_store.x.size(0) == 0:
             if phase_type == 1:
                 return {"selected_entity_id": -1, "twist": 0, "attacks": []}
@@ -864,7 +805,15 @@ class MegaMekAgent(nn.Module):
         action_types = act_store.action_type_id
         source_units = act_store.source_unit_idx
         raw_meta = act_store.raw_meta
-        selected_entity_id = int(source_units[chosen_seq_indices[0]].item())
+        hits_prim = getattr(act_store, "hits_primary_target", None)
+
+        first_idx = int(chosen_seq_indices[0])
+        selected_entity_id = int(source_units[first_idx].item())
+        selected_entity_game_id = (
+            int(raw_meta[first_idx, 4].item())
+            if raw_meta.size(1) >= 5 and int(raw_meta[first_idx, 4].item()) >= 0
+            else None
+        )
 
         if phase_type == 0:
             selected_path_index = -1
@@ -872,30 +821,42 @@ class MegaMekAgent(nn.Module):
                 if int(action_types[idx].item()) == StateParser.ACTION_MOVE_PATH:
                     selected_path_index = int(raw_meta[idx, 0].item())
                     break
-            return {
+            resp = {
                 "selected_entity_id": selected_entity_id,
                 "selected_path_index": selected_path_index,
             }
+            if selected_entity_game_id is not None:
+                resp["selected_entity_game_id"] = selected_entity_game_id
+            return resp
 
         if phase_type == 1:
             twist = 0
-            attacks = []
+            primary_attacks = []
+            secondary_attacks = []
             for idx in chosen_seq_indices:
                 act_type = int(action_types[idx].item())
                 if act_type == StateParser.ACTION_TORSO_TWIST:
                     twist = int(raw_meta[idx, 1].item())
-                elif act_type == StateParser.ACTION_FIRE_WEAPON:
-                    attacks.append(
-                        {
-                            "target_id": int(raw_meta[idx, 2].item()),
-                            "weapon_id": int(raw_meta[idx, 3].item()),
-                        }
-                    )
-            return {
+                elif act_type == StateParser.ACTION_WEAPON_ASSIGN_TARGET:
+                    atk = {
+                        "target_id": int(raw_meta[idx, 2].item()),
+                        "weapon_id": int(raw_meta[idx, 3].item()),
+                    }
+                    if raw_meta.size(1) >= 6 and int(raw_meta[idx, 5].item()) >= 0:
+                        atk["target_game_id"] = int(raw_meta[idx, 5].item())
+                    is_p = bool(hits_prim[idx].item()) if hits_prim is not None else True
+                    if is_p:
+                        primary_attacks.append(atk)
+                    else:
+                        secondary_attacks.append(atk)
+            resp = {
                 "selected_entity_id": selected_entity_id,
                 "twist": twist,
-                "attacks": attacks,
+                "attacks": primary_attacks + secondary_attacks,
             }
+            if selected_entity_game_id is not None:
+                resp["selected_entity_game_id"] = selected_entity_game_id
+            return resp
 
         if phase_type == 2:
             attack = None
@@ -906,17 +867,22 @@ class MegaMekAgent(nn.Module):
                         "target_id": int(raw_meta[idx, 2].item()),
                         "action_type": int(raw_meta[idx, 3].item()),
                     }
+                    if raw_meta.size(1) >= 6 and int(raw_meta[idx, 5].item()) >= 0:
+                        attack["target_game_id"] = int(raw_meta[idx, 5].item())
                     break
-            return {
+            resp = {
                 "selected_entity_id": selected_entity_id,
                 "attack": attack,
             }
+            if selected_entity_game_id is not None:
+                resp["selected_entity_game_id"] = selected_entity_game_id
+            return resp
 
         return {"selected_entity_id": selected_entity_id, "selected_path_index": -1}
 
     @torch.no_grad()
-    def _score_tree_recursive(self, hetero_data, chosen_seq=None):
-        """Recursively scores reachable nodes in the Action Tree for UI debugger inspection."""
+    def _score_tree_recursive(self, hetero_data, chosen_seq=None, max_depth: int = 4):
+        """Recursively scores reachable nodes in the v2.1 Action Tree (depth-bounded for UI debugger)."""
         if (
             hetero_data is None
             or "action" not in hetero_data.node_types
@@ -932,16 +898,19 @@ class MegaMekAgent(nn.Module):
         cond_probs = {}
         joint_probs = {}
 
-        def _traverse(seq, prefix_prob=1.0):
+        def _traverse(seq, prefix_prob=1.0, depth=0):
+            if depth >= max_depth:
+                return
             cands, _, log_probs = self._score_step(memory, e_actions, hetero_data, seq)
             for node_idx, c_prob in zip(cands.tolist(), log_probs.exp().tolist()):
                 j_prob = prefix_prob * c_prob
                 cond_probs[node_idx] = c_prob
                 joint_probs[node_idx] = j_prob
-                if int(next_parent_idx[node_idx].item()) == node_idx:
-                    _traverse(seq + [node_idx], j_prob)
+                np_val = int(next_parent_idx[node_idx].item())
+                if np_val != -2 and (np_val == node_idx or depth + 1 < max_depth):
+                    _traverse(seq + [node_idx], j_prob, depth + 1)
 
-        _traverse(list(chosen_seq) if chosen_seq else [])
+        _traverse(list(chosen_seq) if chosen_seq else [], 1.0, 0)
         return cond_probs, joint_probs
 
     @classmethod
@@ -998,31 +967,57 @@ class MegaMekAgent(nn.Module):
             )
             if twist_dict is not None and "unit_node_idx" in twist_dict and "node_idx" in twist_dict:
                 chosen_seq = [twist_dict["unit_node_idx"], twist_dict["node_idx"]]
-                for att in partial_action.get("attacks", []):
-                    t_id = int(att.get("target_id", -1))
-                    w_id = int(att.get("weapon_id", -1))
+                atks = partial_action.get("attacks", [])
+                if atks:
+                    prim_t = int(atks[0].get("target_id", atks[0].get("target_entity_index", -1)))
                     t_dict = next(
                         (
                             tg
                             for tg in twist_dict.get("valid_targets", [])
-                            if int(tg.get("target_entity_index", -1)) == t_id
+                            if int(tg.get("target_entity_index", -1)) == prim_t
                         ),
                         None,
                     )
-                    w_dict = (
-                        next(
-                            (
-                                wp
-                                for wp in t_dict.get("valid_weapons", [])
-                                if int(wp.get("weapon_id", -1)) == w_id
-                            ),
-                            None,
-                        )
-                        if t_dict
-                        else None
-                    )
-                    if t_dict and w_dict and "node_idx" in t_dict and "node_idx" in w_dict:
-                        chosen_seq.extend([t_dict["node_idx"], w_dict["node_idx"]])
+                    if t_dict is not None and "node_idx" in t_dict:
+                        chosen_seq.append(int(t_dict["node_idx"]))
+                        atk_by_wid = {
+                            int(a.get("weapon_id", -1)): int(
+                                a.get("target_id", a.get("target_entity_index", -1))
+                            )
+                            for a in atks
+                            if isinstance(a, dict)
+                        }
+                        act_store = target_graph["action"]
+                        p_idx = act_store.parent_idx
+                        np_idx = act_store.next_parent_idx
+                        at_id = act_store.action_type_id
+                        rm = getattr(act_store, "raw_meta", None)
+                        cur_parent = int(np_idx[chosen_seq[-1]].item())
+                        remaining = dict(atk_by_wid)
+                        while cur_parent >= 0 and remaining and rm is not None:
+                            slot_nodes = (p_idx == cur_parent).nonzero(as_tuple=True)[0].tolist()
+                            if not slot_nodes:
+                                break
+                            slot_wid = int(rm[slot_nodes[0], 3].item())
+                            picked = None
+                            if slot_wid in remaining:
+                                want_t = remaining.pop(slot_wid)
+                                for sn in slot_nodes:
+                                    if (
+                                        int(at_id[sn].item()) == StateParser.ACTION_WEAPON_ASSIGN_TARGET
+                                        and int(rm[sn, 2].item()) == want_t
+                                    ):
+                                        picked = sn
+                                        break
+                            if picked is None:
+                                for sn in slot_nodes:
+                                    if int(at_id[sn].item()) == StateParser.ACTION_WEAPON_SKIP:
+                                        picked = sn
+                                        break
+                            if picked is None:
+                                break
+                            chosen_seq.append(int(picked))
+                            cur_parent = int(np_idx[picked].item())
 
         cond_probs, _ = self._score_tree_recursive(target_graph, chosen_seq=chosen_seq)
         return {str(k): v for k, v in cond_probs.items()}

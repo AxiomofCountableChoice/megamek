@@ -14,6 +14,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 from env import MegaMekEnvironment
 from models.agent import MegaMekAgent
 from state_parser import StateParser
+from train_v2 import load_checkpoint
 
 app = Flask(__name__, template_folder="templates")
 
@@ -38,29 +39,29 @@ cumulative_reports = []
 
 
 def load_agent_checkpoint(model_path=None):
+    global agent
+    from pathlib import Path
     base_dir = os.path.join(os.path.dirname(__file__), "..", "model_objects")
     candidates = (
         [model_path]
         if model_path
         else [
-            os.path.join(base_dir, "impala_agent_latest.pt"),
-            os.path.join(base_dir, "bc_agent.pt"),
+            os.path.join(base_dir, "v2_1_stage1_2v2_princess.pt"),
+            os.path.join(base_dir, "v2_stage1_2v2_princess.pt"),
+            os.path.join(base_dir, "v2_league_2v2.pt"),
         ]
     )
     for path in candidates:
         if path and os.path.exists(path):
             try:
-                ckpt = torch.load(path, map_location=device, weights_only=False)
-                if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
-                    agent.load_state_dict(ckpt["model_state_dict"])
-                else:
-                    agent.load_state_dict(ckpt)
+                loaded_agent, _ = load_checkpoint(Path(path), device=device)
+                agent = loaded_agent
                 agent.eval()
-                print(f"[Debugger] Loaded checkpoint: {path}")
+                print(f"[Debugger] Loaded v2.1 checkpoint: {path}")
                 return True
             except Exception as e:
                 print(f"[Debugger] Failed to load {path}: {e}")
-    print("[Debugger] Using freshly initialized MegaMekAgent weights.")
+    print("[Debugger] Using freshly initialized MegaMekAgent v2.1 weights.")
     return False
 
 
@@ -80,30 +81,33 @@ def terminate_spawned_server():
         server_proc = None
 
 
-def spawn_headless_megamek(mm_port=24000, bv=4000, max_meks=4):
+def spawn_headless_megamek(mm_port=24000, bv=4000, max_meks=4, board_path=None):
     global server_proc
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    mm_bin = os.path.join(repo_root, "build", "install", "MegaMek", "bin", "megamek")
+    megamek_dir = os.path.join(repo_root, "megamek")
+    mm_bin = os.path.join(megamek_dir, "build", "install", "MegaMek", "bin", "megamek")
     cmd = [
         mm_bin,
-        "-rl_offline",
-        "-port",
-        str(mm_port),
+        "-rlexport",
         "-autogen",
-        "-random_map",
-        "-random_bv",
+        "-randomBV",
         str(bv),
-        "-max_meks",
+        "-maxMeks",
         str(max_meks),
     ]
+    if board_path:
+        cmd.extend(["-board", board_path])
+    else:
+        cmd.append("-randomMap")
     child_env = os.environ.copy()
-    child_env["JAVA_OPTS"] = "-Djava.awt.headless=true -Xmx2G"
+    child_env["RL_SERVER_PORT"] = str(mm_port)
+    child_env["MEGAMEK_OPTS"] = "-Djava.awt.headless=true -Xmx2G"
     child_env["RL_DEBUG_TIMEOUT"] = "600000"  # 10 minutes timeout per step for human debugging
 
     print(f"[Debugger] Spawning headless MegaMek match on server port {mm_port} (RL port {mm_port + 1000})...")
     server_proc = subprocess.Popen(
         cmd,
-        cwd=repo_root,
+        cwd=megamek_dir,
         env=child_env,
         start_new_session=True,
     )

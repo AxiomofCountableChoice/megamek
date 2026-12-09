@@ -1,6 +1,6 @@
-//! Frozen v2 `StateGraph` (hex:16, unit:56, weapon:12, global_context:14, 28 bidirectional HGT
+//! Frozen v2.1 `StateGraph` (hex:16, unit:66, weapon:14, global_context:14, 28 bidirectional HGT
 //! edge types) and Canonical Weapon-Ordered `ActionTree` (`action.x: 16`, 3-slot node bindings,
-//! `last_primary_capable_slot` bijection guard, dynamic heat metadata) matching `schema/v2_schema.json`.
+//! `last_primary_capable_slot` + TW p. 109 bijection guard, dynamic heat metadata) matching `schema/v2_schema.json`.
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -20,8 +20,8 @@ use crate::types::{
 use crate::unit::Unit;
 
 pub const HEX_FEAT_DIM: usize = 16;
-pub const UNIT_FEAT_DIM: usize = 56;
-pub const WEAPON_FEAT_DIM: usize = 12;
+pub const UNIT_FEAT_DIM: usize = 66;
+pub const WEAPON_FEAT_DIM: usize = 14;
 pub const GLOBAL_CTX_DIM: usize = 14;
 pub const ACTION_FEAT_DIM: usize = 16;
 pub const NUM_EDGE_TYPES: usize = 28;
@@ -156,6 +156,24 @@ impl EdgeList {
     pub fn push(&mut self, s: usize, d: usize) {
         self.src.push(s as i64);
         self.dst.push(d as i64);
+    }
+
+    /// Canonically sort edges lexicographically by `(src, dst)` for exact element-wise parity.
+    pub fn sort_canonical(&mut self) {
+        if self.src.len() <= 1 {
+            return;
+        }
+        let mut pairs: Vec<(i64, i64)> = self
+            .src
+            .iter()
+            .copied()
+            .zip(self.dst.iter().copied())
+            .collect();
+        pairs.sort_unstable();
+        for (i, (s, d)) in pairs.into_iter().enumerate() {
+            self.src[i] = s;
+            self.dst[i] = d;
+        }
     }
 }
 
@@ -532,6 +550,26 @@ pub fn build_graph_and_action_tree(
             ufeat[47 + loc] = u.internal[loc].max(0) as f32 / u.max_internal[loc].max(1) as f32;
         }
         ufeat[55] = u.initial_bv as f32 / 3000.0;
+        ufeat[56] = (u.pilot_hits.min(6) as f32) / 6.0;
+        ufeat[57] = if u.prone { 1.0 } else { 0.0 };
+        let mut expl_dmg = [0.0f32; 8];
+        for bin in &u.ammo_bins {
+            if bin.destroyed || bin.exploded || bin.shots_left == 0 {
+                continue;
+            }
+            let spec = bin.kind.spec();
+            let dmg_per_shot = if spec.is_lrm() {
+                spec.rack_size as f32
+            } else if spec.is_srm() {
+                (spec.rack_size as f32) * 2.0
+            } else {
+                spec.damage as f32
+            };
+            expl_dmg[bin.location.idx()] += (bin.shots_left as f32) * dmg_per_shot;
+        }
+        for loc in 0..8 {
+            ufeat[58 + loc] = expl_dmg[loc].min(200.0) / 200.0;
+        }
         unit_x.extend_from_slice(&ufeat);
 
         if u.is_alive() {
@@ -557,6 +595,11 @@ pub fn build_graph_and_action_tree(
             };
             let wnode = total_weapons;
             total_weapons += 1;
+            let tracks_sec = if matches!(wm.location, Location::LeftLeg | Location::RightLeg) {
+                0.0
+            } else {
+                1.0
+            };
             weapon_x.extend_from_slice(&[
                 spec.min_range as f32 / 24.0,
                 spec.short_range as f32 / 24.0,
@@ -570,6 +613,8 @@ pub fn build_graph_and_action_tree(
                 spec.heat as f32 / 15.0,
                 if spec.is_heat_weapon { 1.0 } else { 0.0 },
                 wm.location.idx() as f32 / 7.0,
+                if wm.rear_mounted { 1.0 } else { 0.0 },
+                tracks_sec,
             ]);
             edges[8].push(wnode, ui); // weapon equips unit
             edges[9].push(ui, wnode); // unit equipped_with weapon
@@ -605,7 +650,9 @@ pub fn build_graph_and_action_tree(
                 }
             }
         }
-        for (&hidx, &bucket) in &best_tmm_by_hex {
+        let mut sorted_tmm: Vec<(u16, u8)> = best_tmm_by_hex.iter().map(|(&k, &v)| (k, v)).collect();
+        sorted_tmm.sort_unstable_by_key(|&(hidx, _)| hidx);
+        for (hidx, bucket) in sorted_tmm {
             let b = bucket as usize;
             edges[11 + b].push(ui, hidx as usize); // moveTypeTMM_b
             edges[16 + b].push(hidx as usize, ui); // reachableTMM_b
@@ -726,6 +773,11 @@ pub fn build_graph_and_action_tree(
         h as f32 / 34.0,                                            // 13: board_height_norm
     ];
 
+    // Canonically sort all dynamic edge lists `(src, dst)` for exact element-wise Layer 4 parity
+    for e in edges.iter_mut().skip(6) {
+        e.sort_canonical();
+    }
+
     let graph = StateGraph {
         num_hexes: cached_board.num_hexes,
         num_units,
@@ -817,7 +869,10 @@ fn build_action_tree_internal(
                     for hidx in hex_keys {
                         let dest = state.board.coords_of(crate::types::HexIdx(hidx));
                         let hx = &state.board.hexes[hidx as usize];
-                        let mvs = &by_hex[&hidx];
+                        let mut mvs: Vec<&LegalMove> = by_hex[&hidx].clone();
+                        mvs.sort_unstable_by_key(|m| {
+                            (m.mode as u8, m.final_facing.as_u8(), m.ends_prone, m.mp_used)
+                        });
                         let dist = coords_distance(u.pos, dest) as f32 / 15.0;
                         let best_tmm = mvs.iter().map(|m| m.tmm).max().unwrap_or(0) as f32 / 5.0;
                         let mh_node = tree.push_node(
@@ -844,7 +899,7 @@ fn build_action_tree_internal(
                         );
                         tree.next_parent[mh_node as usize] = mh_node;
 
-                        for mv in mvs {
+                        for mv in &mvs {
                             let fr = (mv.final_facing.as_u8() as f32) * PI / 3.0;
                             tree.push_node(
                                 SubActionType::MovePath,
@@ -984,13 +1039,32 @@ fn build_action_tree_internal(
 
                     for (p_ei, _p_ws, max_edmg) in primary_capable {
                         let p_enemy = &state.units[p_ei];
+                        let p_in_front = is_in_arc(
+                            u.pos,
+                            twisted.secondary_facing,
+                            p_enemy.pos,
+                            FiringArc::Forward,
+                        );
                         // Collect weapon slots eligible under this primary target `p_ei`
-                        // (including weapons that can shoot secondary targets at secondary penalty!)
+                        // (enforcing TW p. 109: if `p_ei` is non-Forward, Forward-Arc enemies
+                        // cannot be selected as Secondary targets because MegaMek forces any
+                        // Forward-Arc target to be Primary).
                         let mut slot_weapons: Vec<(usize, Vec<(usize, i32, bool)>)> = Vec::new();
                         for &wi in &all_usable_weapons {
                             let mut targets_for_w = Vec::new();
                             for &ei in &enemy_indices {
                                 let is_sec = ei != p_ei;
+                                if is_sec
+                                    && !p_in_front
+                                    && is_in_arc(
+                                        u.pos,
+                                        twisted.secondary_facing,
+                                        state.units[ei].pos,
+                                        FiringArc::Forward,
+                                    )
+                                {
+                                    continue;
+                                }
                                 let th = calc_weapon_to_hit(
                                     &state.board,
                                     &twisted,

@@ -6,7 +6,7 @@ The v2 system decouples **high-throughput simulation and search** from **MegaMek
 
 * **Training Engine (`rust-sim/`):** A 3025 IntroTech Classic BattleTech engine written in Rust with PyO3 + Rayon bindings. It loads real MegaMek `.mtf` Mechs and `.board` maps from `../mm-data`, runs dozens to hundreds of games in parallel in RAM ($\ge 5{,}000$ env steps/sec), clones mid-game snapshots in microseconds for in-memory PSI, and passes zero-copy contiguous NumPy/PyTorch tensors directly to the RTX 5090 learner—eliminating JVM, TCP, MessagePack, and disk `.pt` IPC bottlenecks while keeping RL training **100% model-free** (no rollback/oracle lookahead).
 * **Verification Harness (`RLParityOracle.java` + `GoldenTraceRecorder.java` + `parity_diagnostics.py`):** A 4-Layer Lean-inspired verification pipeline built *before* the Rust rules engine (Phase 1.5), combining AWS Kani SMT proofs inside Rust with zero-tolerance differential oracle queries and `Compute.setRNG(TapeMMRandom)` Princess-vs-Princess golden trace replay against MegaMek.
-* **Live MegaMek Deployment Bridge (`RLBotClient.java` + `RLDataPipeline.java`):** Implements the identical v2 schema for live matches and periodic Princess benchmark gauntlets using pure single-pass autoregressive policy inference (~10–20 ms on CPU).
+* **Live MegaMek Deployment Bridge (`RLV2TensorBuilder.java` + `RLBotClient.java` + `RLDataPipeline.java` + `eval_princess_gauntlet.py`):** Implements the identical pure `v2.1` schema (`hex:16, unit:66, weapon:14, global_context:14, action:16`) directly in Java with **zero runtime dependency on `rust-sim`**, supporting live matches and parallel headless Princess gauntlets using single-pass autoregressive policy inference (`p50 = 20.4 ms`, `p95 = 27.9 ms` on 4 CPU threads with `beam_width=3`).
 
 ```mermaid
 flowchart TD
@@ -120,24 +120,24 @@ sequenceDiagram
 3. **Stage 2 (Walk/Run — Model-Free Self-Play Elo League):** Decays $\lambda_{\text{BC}} \to 0$ and $\beta_{\text{BV}}/\beta_{\text{TP}} \to 0$, transitioning to pure zero-sum model-free V-Trace RL against an Elo-tracked League of frozen historical checkpoints + exploiters (with optional future planning extensions such as Sampled-MCTS or world-model search kept cleanly separate in `ARCHITECTURE.md` §4.3).
 
 ### 3.3 Live MegaMek Deployment & Princess Gauntlet (Phase 4)
-* **TCP MessagePack Bridge (`RLDataPipeline.java` $\leftrightarrow$ `network.py`):** Emits the exact v2 `schema/v2_schema.json` tensors and step-synced combat reports (`drainReports()`).
-* **Lightweight Model-Free Deployment in `RLBotClient`:** Single forward pass of the trained `MegaMekAgent` (~10–20 ms/turn on CPU, zero simulator rollbacks required).
-* **Inspection & Lifecycle Tools:** Retained and upgraded for v2 (`inspect_gamelog.py`, `render_game_state.py`, `interactive_debugger.py`, plus `eval_princess_gauntlet.py` for automated 1v1/2v2/4v4 Princess evaluation and ordered 3-phase POSIX process-group shutdown).
+* **Pure `v2.1` TCP MessagePack Bridge (`RLV2TensorBuilder.java` + `RLDataPipeline.java` $\leftrightarrow$ `network.py` + `state_parser.py`):** Emits the exact `v2.1` `schema/v2_schema.json` tensors (Mek, Tank, and Infantry ground combatants, excluding `EjectedCrew` & aerospace), canonical critical-slot weapon ordering, automatic multi-bin ammo switching (`ensureWeaponLoadedFromPool` + `sendAmmoChange`), TW p. 109 primary-first attack ordering, and step-synced combat reports (`drainReports()`), with **zero legacy v1 dual-schema switches** and **zero runtime dependency on `rust-sim`**.
+* **Lightweight Model-Free Deployment in `RLBotClient`:** Single forward pass of the trained `MegaMekAgent` with top-$K$ inference-only beam search (`beam_width=3`: `p50 = 20.4 ms`, `p95 = 27.9 ms` on 4 CPU threads; zero simulator rollbacks required).
+* **Inspection, Parity & Gauntlet Tooling:** Pure `v2.1` `eval_princess_gauntlet.py` (parallel headless JVMs on official clean `16x17` `.board` files via `-board`, 95% Wilson CI, uncontended latency, interactive HTML replay export with live MegaMek combat reports & Critic $V(s) \pm 2\sigma$ chart, optional `--verify-parity` live audit, and POSIX process-group cleanup), alongside upgraded `test_schema_parity.py`, `inspect_gamelog.py`, `render_game_state.py`, and `interactive_debugger.py`.
 
 ---
 
-## 4. Frozen v2 Tensor Schema Summary (`schema/v2_schema.json`)
+## 4. Frozen `v2.1` Tensor Schema Summary (`schema/v2_schema.json`)
 
 | Tensor | Shape | Summary |
 | :--- | :--- | :--- |
 | `data['hex'].x` | `(N_hex, 16)` | Normalized coords + physical border margins (`min(x,W-1-x)/16`, `min(y,H-1-y)/17`) + elevation/woods/water/rough/pavement/road/objectives |
-| `data['unit'].x` | `(N_unit, 56)` | Normalized facing/torso, heat/cap, TMM, MP, skills, status flags, gyro/engine/sensor/actuator crits, unit class one-hot, 8 front armor + 3 rear armor + 8 internal ratios (`Mek.LOC_*` order), `initial_bv/3000` |
-| `data['weapon'].x` | `(N_weapon, 12)` | Normalized ranges, damage, operable, cluster/rack, bounded `ammo_ratio`, heat, flamer flag, `location_idx/7` |
+| `data['unit'].x` | `(N_unit, 66)` | Normalized facing/torso, heat/cap, TMM, MP, skills, status flags, gyro/engine/sensor/actuator crits, unit class one-hot, 8 front armor + 3 rear armor + 8 internal ratios (`Mek.LOC_*` order), `initial_bv/3000`, `crew_hits/6`, `is_secondary_facing_locked`, and 8 per-location explosive ammo blast potentials (`min(dmg, 200)/200`) |
+| `data['weapon'].x` | `(N_weapon, 14)` | Normalized ranges, damage, operable, cluster/rack, pooled `ammo_ratio`, heat, flamer flag, `location_idx/7`, `is_rear_mounted`, `tracks_secondary_facing` |
 | `data.global_context` | `(1, 14)` | `[turn/50, round/30, phase/2, is_init_winner, my_act/12, enemy_act/12, bv1_norm, bv2_norm, vp1, vp2, tp1/10, tp2/10, W/32, H/34]` |
-| `data['action'].x` | `(N_act, 16)` | 10 canonical sub-action type one-hots + 6 normalized continuous features; bound via 3-slot `ActionMLP` (`H_sourceUnit ⊕ H_targetNode ⊕ H_weapon ⊕ x_action`) + 2-dim dynamic committed heat token |
-| HGT Edges | 28 edge types | 6 `hexAdj_0..5` + 12 forward (`occupies`, `equips`, `targeted`, `moveTypeTMM_0..4`, `movementThreat`, `LOSThreat`, `LOSTarget`, `partialCover`) + 10 reverse |
+| `data['action'].x` | `(N_act, 16)` | 10 canonical sub-action type one-hots + 6 normalized continuous features (strictly frozen — zero hand-crafted summary heuristics); bound via 3-slot `ActionMLP` (`H_sourceUnit ⊕ H_targetNode ⊕ H_weapon ⊕ x_action`) + 2-dim dynamic committed heat token |
+| HGT Edges | 28 edge types | 6 `hexAdj_0..5` + 12 forward (`occupies`, `equips`, `targeted`, `moveTypeTMM_0..4`, `movementThreat`, `LOSThreat`, `LOSTarget`, `partialCover`) + 10 reverse (all sorted canonically) |
 
 ---
 
-## 5. Legacy v1 MegaMek Self-Play Pipeline (Transitional Reference)
-The v1 MegaMek-only IMPALA scripts ([`self_play_orchestrator.py`](python-rl/self_play_orchestrator.py), [`impala_worker.py`](python-rl/impala_worker.py), [`impala_master.py`](python-rl/impala_master.py), [`bc_generator.py`](python-rl/bc_generator.py)) remain intact and bug-fixed (`rewards.py` TP sign and `impala_master.py` 12-dim expert graph filter) during Phases 1–2 as a working MegaMek baseline until Phase 4 completes the v2 bridge cutover.
+## 5. Clean `v2.1` Cutover (Legacy v1 Removed)
+Phase 4 completed the clean cutover of Java (`RLV2TensorBuilder`, `RLDataPipeline`, `RLBotClient`) and Python (`StateParser`, `MegaMekHGTEncoder`, `ActionConditionedPointer`, `MegaMekAgent`, `ImpalaLearner`) to pure `v2.1`, eliminating all legacy v1 dual-schema compatibility branches while preserving `warm_start_expand_v20_to_v21` in `train_v2.py` to warm-start Phase 3 `v2.0` checkpoints cleanly into `v2.1`.

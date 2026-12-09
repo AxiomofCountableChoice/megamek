@@ -13,31 +13,97 @@ from impala_master import compute_annealed_weight, ImpalaLearner
 
 
 def build_mock_topology():
-    hex_nodes = [[float(i % 4), float(i // 4)] + [0.1] * 12 for i in range(16)]
+    hex_nodes = []
+    for y in range(4):
+        for x in range(4):
+            row = [0.0] * 16
+            row[14] = float(min(x, 3 - x)) / 3.0
+            row[15] = float(min(y, 3 - y)) / 3.0
+            hex_nodes.append(row)
     hex_edges = []
     for i in range(15):
         hex_edges.append([i, i + 1, i % 6])
         hex_edges.append([i + 1, i, (i + 3) % 6])
-    return {"width": 4, "height": 4, "hex_nodes": hex_nodes, "hex_edges": hex_edges}
+    return {
+        "schema_version": "2.1",
+        "width": 4,
+        "height": 4,
+        "hex_nodes": hex_nodes,
+        "hex_edges": hex_edges,
+    }
+
+
+def _make_v21_unit(is_friendly, x, y, facing_idx=0):
+    u = [0.0] * 66
+    u[0] = 1.0 if is_friendly else 0.0
+    u[1] = float(x) / 3.0
+    u[2] = float(y) / 3.0
+    ang = facing_idx * math.pi / 3.0
+    u[3] = math.sin(ang)
+    u[4] = math.cos(ang)
+    u[5] = u[3]
+    u[6] = u[4]
+    u[7] = 0.1      # heat / 30
+    u[8] = 10.0 / 30.0  # heat_cap / 30
+    u[9] = 1.0      # armor_ratio
+    u[10] = 1.0     # internal_ratio
+    u[11] = 0.2     # tmm / 5
+    u[12] = 4.0 / 8.0
+    u[13] = 5.0 / 8.0
+    u[14] = 4.0 / 10.0
+    u[15] = 6.0 / 15.0
+    u[16] = 4.0 / 10.0
+    u[17] = 0.55    # tonnage / 100
+    u[32] = 1.0     # medium class
+    for loc in range(8):
+        u[36 + loc] = 1.0
+        u[47 + loc] = 1.0
+    for rloc in range(3):
+        u[44 + rloc] = 1.0
+    u[55] = 1200.0 / 3000.0
+    return u
+
+
+def _make_v21_weapon(min_r, short_r, med_r, long_r, dmg, heat, ammo_ratio=1.0, rack=1.0, is_rear=0.0, tracks_sec=1.0):
+    return [
+        min_r / 24.0,
+        short_r / 24.0,
+        med_r / 24.0,
+        long_r / 24.0,
+        dmg / 20.0,
+        heat / 15.0,
+        0.0,            # is_destroyed
+        0.0,            # is_jammed
+        ammo_ratio,
+        1.0 if rack > 1.0 else 0.0,
+        rack / 20.0,
+        1.0,            # is_usable
+        is_rear,
+        tracks_sec,
+    ]
 
 
 def build_mock_base_state():
     entities = [
-        [1.0, 1.0, 1.0, 0.0, 1.0] + [0.5] * 40,  # Friendly unit 0 at (1, 1) -> hex 5
-        [1.0, 2.0, 1.0, 0.0, 1.0] + [0.5] * 40,  # Friendly unit 1 at (2, 1) -> hex 6
-        [0.0, 2.0, 2.0, 0.0, -1.0] + [0.5] * 40,  # Enemy unit 2 at (2, 2) -> hex 10
+        _make_v21_unit(True, 1, 1, facing_idx=0),   # Friendly unit 0 at (1, 1) -> hex 5
+        _make_v21_unit(True, 2, 1, facing_idx=0),   # Friendly unit 1 at (2, 1) -> hex 6
+        _make_v21_unit(False, 2, 2, facing_idx=3),  # Enemy unit 2 at (2, 2) -> hex 10
     ]
     weapons = [
-        [0.0, 3.0, 6.0, 9.0, 8.0, 1.0, 0.0, 1.0, 10.0, 3.0],  # Weapon 0 on unit 0
-        [0.0, 5.0, 10.0, 15.0, 10.0, 1.0, 0.0, 1.0, 10.0, 8.0],  # Weapon 1 on unit 0
-        [0.0, 3.0, 6.0, 9.0, 5.0, 1.0, 0.0, 1.0, 10.0, 2.0],  # Weapon 2 on unit 1
+        _make_v21_weapon(0, 3, 6, 9, 5, 3),   # Weapon 0 on unit 0 (Medium Laser)
+        _make_v21_weapon(0, 5, 10, 15, 8, 8), # Weapon 1 on unit 0 (Large Laser)
+        _make_v21_weapon(0, 3, 6, 9, 5, 3),   # Weapon 2 on unit 1 (Medium Laser)
     ]
     return {
+        "schema_version": "2.1",
         "turn_number": 5,
         "round_number": 2,
         "current_player_id": 0,
+        "initiative_winner_is_me": True,
         "my_activations_left": 2,
         "enemy_activations_left": 1,
+        "entity_ids": [101, 102, 201],
+        "unit_positions": [[1, 1], [2, 1], [2, 2]],
         "entities": entities,
         "weapons": weapons,
         "equips_edges": [[0, 0], [1, 0], [2, 1]],
@@ -65,12 +131,13 @@ def test_bc_and_inference_parsing():
     move_mask = {
         "selectable_entities": [0, 1],
         "valid_paths": [
-            {"source_entity_index": 0, "path_index": 0, "dest_index": 5, "dest_facing": 0, "mp_used": 0, "is_walk": True, "is_run": False, "is_jump": False},
-            {"source_entity_index": 0, "path_index": 1, "dest_index": 9, "dest_facing": 2, "mp_used": 4, "is_walk": False, "is_run": True, "is_jump": False},
-            {"source_entity_index": 1, "path_index": 2, "dest_index": 7, "dest_facing": 1, "mp_used": 3, "is_walk": True, "is_run": False, "is_jump": True},
+            {"source_entity_index": 0, "path_index": 0, "dest_index": 5, "dest_facing": 0, "mp_used": 0, "is_walk": True, "is_run": False, "is_jump": False, "tmm": 0, "psr_risk": False, "ends_prone": False},
+            {"source_entity_index": 0, "path_index": 1, "dest_index": 9, "dest_facing": 2, "mp_used": 4, "is_walk": False, "is_run": True, "is_jump": False, "tmm": 1, "psr_risk": False, "ends_prone": False},
+            {"source_entity_index": 1, "path_index": 2, "dest_index": 7, "dest_facing": 1, "mp_used": 3, "is_walk": False, "is_run": False, "is_jump": True, "tmm": 2, "psr_risk": False, "ends_prone": False},
         ],
     }
     move_payload = {
+        "schema_version": "2.1",
         "context": "MOVEMENT_BC",
         "state": base_state,
         "mask": move_mask,
@@ -78,11 +145,16 @@ def test_bc_and_inference_parsing():
         "target_action": {"selected_path_index": 1},
     }
     g_move, _ = parser.parse_to_heterodata(move_payload)
+    assert g_move["hex"].x.shape == (16, 16)
+    assert g_move["unit"].x.shape == (3, 66)
+    assert g_move["weapon"].x.shape == (3, 14)
+    assert g_move.global_context.shape == (1, 14)
+    assert g_move["action"].x.shape[1] == 16
     assert g_move.y_sequence.tolist() and len(g_move.y_sequence) == 3, f"Expected 3-step MOVEMENT_BC y_sequence, got {g_move.y_sequence}"
     assert g_move["hex", "occupied_by", "unit"].edge_index.size(1) == 3, "Expected 3 occupied_by reverse edges"
     assert g_move["unit", "equipped_with", "weapon"].edge_index.size(1) == 3, "Expected 3 equipped_with reverse edges"
 
-    # 1b. WEAPON_BC (using Java's exact field names: selected_entity_index, torso_twist, target_entity_index)
+    # 1b. WEAPON_BC (Canonical v2.1 Weapon-Ordered ActionTree)
     weapon_mask = {
         "selectable_entities": [0, 1],
         "valid_twists": [
@@ -93,9 +165,13 @@ def test_bc_and_inference_parsing():
                     {
                         "source_entity_index": 0,
                         "target_entity_index": 2,
+                        "in_forward_arc": True,
+                        "is_rear_arc": False,
+                        "target_dist": 2,
+                        "target_armor_ratio": 1.0,
                         "valid_weapons": [
-                            {"weapon_id": 0, "to_hit": 7, "secondary_to_hit": 8},
-                            {"weapon_id": 1, "to_hit": 8, "secondary_to_hit": 9},
+                            {"weapon_id": 0, "weapon_ord": 0, "to_hit": 7, "secondary_to_hit": 8, "weapon_heat": 3, "ammo_ratio": 1.0, "base_damage": 5, "is_cluster": False, "rack_size": 1, "is_lrm": False},
+                            {"weapon_id": 1, "weapon_ord": 1, "to_hit": 8, "secondary_to_hit": 9, "weapon_heat": 8, "ammo_ratio": 1.0, "base_damage": 8, "is_cluster": False, "rack_size": 1, "is_lrm": False},
                         ],
                     }
                 ],
@@ -107,9 +183,13 @@ def test_bc_and_inference_parsing():
                     {
                         "source_entity_index": 0,
                         "target_entity_index": 2,
+                        "in_forward_arc": True,
+                        "is_rear_arc": False,
+                        "target_dist": 2,
+                        "target_armor_ratio": 1.0,
                         "valid_weapons": [
-                            {"weapon_id": 0, "to_hit": 6, "secondary_to_hit": 7},
-                            {"weapon_id": 1, "to_hit": 7, "secondary_to_hit": 8},
+                            {"weapon_id": 0, "weapon_ord": 0, "to_hit": 6, "secondary_to_hit": 7, "weapon_heat": 3, "ammo_ratio": 1.0, "base_damage": 5, "is_cluster": False, "rack_size": 1, "is_lrm": False},
+                            {"weapon_id": 1, "weapon_ord": 1, "to_hit": 7, "secondary_to_hit": 8, "weapon_heat": 8, "ammo_ratio": 1.0, "base_damage": 8, "is_cluster": False, "rack_size": 1, "is_lrm": False},
                         ],
                     }
                 ],
@@ -117,6 +197,7 @@ def test_bc_and_inference_parsing():
         ],
     }
     weapon_bc_payload = {
+        "schema_version": "2.1",
         "context": "WEAPON_BC",
         "state": base_state,
         "mask": weapon_mask,
@@ -131,24 +212,27 @@ def test_bc_and_inference_parsing():
         },
     }
     g_weap, _ = parser.parse_to_heterodata(weapon_bc_payload)
-    # Sequence: [SELECT_UNIT(0), TORSO_TWIST(1), SELECT_TARGET(2), FIRE_WEAPON(0), SELECT_TARGET(2), FIRE_WEAPON(1), END_DECLARATION] -> length 7
-    assert len(g_weap.y_sequence) == 7, f"Expected 7-step WEAPON_BC y_sequence, got {g_weap.y_sequence.tolist()}"
+    # v2.1 Canonical sequence: [SELECT_UNIT(0), TORSO_TWIST(1), SELECT_PRIMARY_TARGET(2), ASSIGN(w0->2), ASSIGN(w1->2)] -> length 5
+    assert len(g_weap.y_sequence) == 5, f"Expected 5-step v2.1 WEAPON_BC y_sequence, got {g_weap.y_sequence.tolist()}"
 
-    # 1c. PHYSICAL_BC (using Java's exact field names: selected_entity_index, attacks: [{target_entity_index, physical_action_type}])
+    # 1c. PHYSICAL_BC
     phys_mask = {
         "selectable_entities": [0, 1],
         "valid_targets": [
             {
                 "source_entity_index": 0,
                 "target_entity_index": 2,
+                "target_armor_ratio": 1.0,
+                "target_is_prone": False,
                 "valid_attacks": [
-                    {"action_type": 1, "name": "PUNCH_LEFT", "to_hit": 6},
-                    {"action_type": 4, "name": "KICK_LEFT", "to_hit": 5},
+                    {"action_type": 1, "name": "PUNCH_LEFT", "atk_kind_idx": 0, "to_hit": 6, "base_damage": 6, "self_psr_risk": False},
+                    {"action_type": 4, "name": "KICK_LEFT", "atk_kind_idx": 2, "to_hit": 5, "base_damage": 11, "self_psr_risk": True},
                 ],
             }
         ],
     }
     phys_bc_payload = {
+        "schema_version": "2.1",
         "context": "PHYSICAL_BC",
         "state": base_state,
         "mask": phys_mask,
@@ -163,6 +247,7 @@ def test_bc_and_inference_parsing():
 
     # 1d. PHYSICAL_BC with unit 1 choosing NO attack (empty attacks list, unit 1 has no valid targets)
     phys_pass_payload = {
+        "schema_version": "2.1",
         "context": "PHYSICAL_BC",
         "state": base_state,
         "mask": phys_mask,
@@ -178,7 +263,7 @@ def test_bc_and_inference_parsing():
 def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon_payload, phys_payload):
     print("=== Test 2: Exact Log-Probability Equivalence (get_action vs evaluate_actions) ===")
     torch.manual_seed(42)
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, schema_version="v1")
+    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, hgt_stages=(2, 2))
     agent.eval()
 
     reconstructed_graphs = []
@@ -260,7 +345,7 @@ def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon
 def test_bidirectional_gradients_and_ensemble_vtrace(g_move, g_weap, g_phys):
     print("=== Test 3: Bidirectional HGT Gradients & Per-Head V-Trace Ensemble ===")
     torch.manual_seed(123)
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, schema_version="v1")
+    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, hgt_stages=(2, 2))
     agent.train()
     agent.zero_grad()
 
@@ -281,7 +366,7 @@ def test_bidirectional_gradients_and_ensemble_vtrace(g_move, g_weap, g_phys):
     assert weapon_grad_norm > 0.0, "Weapon node projection received zero gradient!"
 
     # Check that the 8 Critic heads have distinct gradients
-    head_grad_norms = [head[0].weight.grad.norm().item() for head in agent.ensembles]
+    head_grad_norms = [head[1].weight.grad.norm().item() for head in agent.ensembles]
     unique_norms = len(set(round(gn, 6) for gn in head_grad_norms))
     assert unique_norms > 1, f"Expected distinct Critic head gradients, got {head_grad_norms}"
 
@@ -395,7 +480,7 @@ def test_inspection_ui_and_lifecycle(parser, move_payload, weapon_payload, phys_
     from validations.render_game_state import generate_interactive_html
     from validations.inspect_gamelog import inspect_trajectory_file
 
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, schema_version="v1")
+    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, hgt_stages=(2, 2))
     agent.eval()
 
     # 1. Test compute_ui_action_probabilities across Movement, Weapon, Physical
@@ -465,23 +550,23 @@ def test_phase1_bugfixes_and_v2_schema(g_move):
     r_sym = rc_tp.compute_reward({"rewards": {"bv1": 1000, "bv2": 1000, "vp1": 0, "tp1": 2, "tp2": 2}})
     assert abs(r_sym) < 1e-6, f"Expected symmetric TP reward 0.0, got {r_sym}"
 
-    # 2. Verify ExpertReplayBuffer._is_valid_expert_graph accepts 12-dim global_context and rejects legacy schemas
-    assert ExpertReplayBuffer._is_valid_expert_graph(g_move), "Expected valid 12-dim global_context graph to be accepted!"
+    # 2. Verify ExpertReplayBuffer._is_valid_expert_graph accepts v2.1 (14-dim global_context, 16-dim action.x) and rejects legacy schemas
+    assert ExpertReplayBuffer._is_valid_expert_graph(g_move), "Expected valid v2.1 graph to be accepted!"
     g_bad_ctx = g_move.clone()
-    g_bad_ctx.global_context = torch.zeros((1, 10), dtype=torch.float32)
-    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_ctx), "Expected 10-dim global_context graph to be rejected!"
+    g_bad_ctx.global_context = torch.zeros((1, 12), dtype=torch.float32)
+    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_ctx), "Expected legacy 12-dim global_context graph to be rejected!"
     g_bad_act = g_move.clone()
-    g_bad_act["action"].x = torch.zeros((g_move["action"].x.size(0), 8), dtype=torch.float32)
-    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_act), "Expected legacy 8-dim action graph to be rejected!"
+    g_bad_act["action"].x = torch.zeros((g_move["action"].x.size(0), 12), dtype=torch.float32)
+    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_act), "Expected legacy 12-dim action graph to be rejected!"
 
-    # 3. Verify schema/v2_schema.json structural integrity
+    # 3. Verify schema/v2_schema.json structural integrity (v2.1)
     schema_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "schema", "v2_schema.json"))
     assert os.path.exists(schema_path), f"Missing schema file: {schema_path}"
     with open(schema_path, "r", encoding="utf-8") as f:
         schema = json.load(f)
 
-    assert schema["schema_version"] == "2.0"
-    for node_name, expected_dim in [("hex", 16), ("unit", 56), ("weapon", 12)]:
+    assert schema["schema_version"] == "2.1"
+    for node_name, expected_dim in [("hex", 16), ("unit", 66), ("weapon", 14)]:
         node_spec = schema["nodes"][node_name]
         assert node_spec["dim"] == expected_dim
         feats = node_spec["features"]

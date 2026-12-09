@@ -39,11 +39,8 @@ DEFAULT_METADATA = (
     ],
 )
 
-V2_FEATURE_DIMS = {"hex": 16, "unit": 56, "weapon": 12}
+V2_FEATURE_DIMS = {"hex": 16, "unit": 66, "weapon": 14}
 V2_CONTEXT_DIM = 14
-
-V1_FEATURE_DIMS = {"hex": 14, "unit": 45, "weapon": 10}
-V1_CONTEXT_DIM = 12
 
 
 class ResidualHGTLayer(nn.Module):
@@ -333,9 +330,9 @@ class MegaMekHGTEncoder(nn.Module):
     metadata : tuple
         PyG HeteroData `(node_types, edge_types)` (default 28 bidirectional v2 edges).
     feature_dims : dict | None
-        Input feature dims per node type. Defaults to frozen v2 schema (`hex:16, unit:56, weapon:12`).
+        Input feature dims per node type. Defaults to v2.1 combined-arms schema (`hex:16, unit:66, weapon:14`).
     context_dim : int | None
-        Global context feature dim. Defaults to frozen v2 schema (`14`).
+        Global context feature dim. Defaults to v2.1 schema (`14`).
     num_latent_queries : int
         Number of Perceiver latent queries `K` (default 32).
     hgt_stages : tuple[int, ...]
@@ -346,7 +343,7 @@ class MegaMekHGTEncoder(nn.Module):
     num_process_layers : int
         Latent self-attention depth inside each Perceiver block (default 2).
     schema_version : str
-        `"v2"` (default) or `"v1"` convenience preset when `feature_dims`/`context_dim` omitted.
+        Schema version tag (default `"2.1"`).
     """
 
     def __init__(
@@ -360,7 +357,7 @@ class MegaMekHGTEncoder(nn.Module):
         num_layers: int | None = None,
         num_heads: int = 4,
         num_process_layers: int = 2,
-        schema_version: str = "v2",
+        schema_version: str = "2.1",
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -369,9 +366,9 @@ class MegaMekHGTEncoder(nn.Module):
         self.schema_version = schema_version
 
         if feature_dims is None:
-            feature_dims = dict(V1_FEATURE_DIMS if schema_version == "v1" else V2_FEATURE_DIMS)
+            feature_dims = dict(V2_FEATURE_DIMS)
         if context_dim is None:
-            context_dim = V1_CONTEXT_DIM if schema_version == "v1" else V2_CONTEXT_DIM
+            context_dim = V2_CONTEXT_DIM
         self.feature_dims = dict(feature_dims)
         self.context_dim = int(context_dim)
 
