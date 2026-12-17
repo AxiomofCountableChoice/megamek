@@ -16,37 +16,10 @@ from torch_geometric.data import Batch
 from models.agent import MegaMekAgent
 from env import MegaMekEnvironment
 from logger_config import setup_logger
+from training.common import compute_annealed_weight
+from training.vtrace import compute_macro_vtrace
 
 logger = setup_logger("ImpalaMaster")
-
-
-def compute_annealed_weight(
-    step: int,
-    initial: float,
-    final: float = 0.0,
-    warmup_steps: int = 0,
-    decay_steps: int = 5000,
-    schedule: str = "cosine",
-) -> float:
-    """
-    Computes an annealed scalar weight with an optional constant warmup period
-    followed by a 'linear', 'cosine', or 'exponential' decay to `final`.
-    """
-    if step < warmup_steps:
-        return float(initial)
-    if decay_steps <= 0 or step >= warmup_steps + decay_steps:
-        return float(final)
-    progress = (step - warmup_steps) / float(decay_steps)
-    if schedule == "cosine":
-        factor = 0.5 * (1.0 + math.cos(math.pi * progress))
-    elif schedule == "exponential":
-        if initial <= 0.0:
-            return float(final)
-        ratio = max(final, 1e-4) / max(initial, 1e-4)
-        return float(initial * (ratio ** progress))
-    else:  # "linear"
-        factor = 1.0 - progress
-    return float(final + (initial - final) * factor)
 
 
 class ImpalaReplayBuffer:
@@ -203,11 +176,11 @@ class ExpertReplayBuffer:
     def _is_valid_expert_graph(g) -> bool:
         if getattr(g, "y_sequence", None) is None or g.y_sequence.numel() == 0:
             return False
-        if "action" not in g.node_types or g["action"].x is None or g["action"].x.dim() != 2 or g["action"].x.size(1) != 16:
+        if "action" not in g.node_types or g["action"].x is None or g["action"].x.dim() != 2 or g["action"].x.size(1) != 17:
             return False
         if ("hex", "occupied_by", "unit") not in g.edge_types:
             return False
-        if getattr(g, "global_context", None) is None or g.global_context.size(-1) != 14:
+        if getattr(g, "global_context", None) is None or g.global_context.size(-1) != 12:
             return False
         return True
 
@@ -321,17 +294,13 @@ class ImpalaLearner:
         bc_warmup_steps=500,
         bc_decay_steps=5000,
         bc_schedule="cosine",
-        lam_epistemic_initial=0.5,
-        lam_epistemic_final=0.0,
-        epistemic_decay_steps=10000,
-        bootstrap_prob=0.63,
-        schema_version="2.1",
+        schema_version="1.0",
     ):
         self.device = device
         self.batch_size = batch_size
         self.expert_batch_size = expert_batch_size
         self.agent = MegaMekAgent(
-            hidden_dim=128, ensemble_size=8, schema_version=schema_version
+            hidden_dim=128, schema_version=schema_version
         ).to(self.device)
         self.optimizer = Adam(self.agent.parameters(), lr=1e-4)
         self.writer = SummaryWriter(log_dir="runs/impala_master")
@@ -343,12 +312,6 @@ class ImpalaLearner:
         self.bc_decay_steps = bc_decay_steps
         self.bc_schedule = bc_schedule
         self.lambda_bc = lambda_bc_initial
-
-        self.lam_epistemic_initial = lam_epistemic_initial
-        self.lam_epistemic_final = lam_epistemic_final
-        self.epistemic_decay_steps = epistemic_decay_steps
-        self.lam_epistemic = lam_epistemic_initial
-        self.bootstrap_prob = bootstrap_prob
         self.stop_requested = False
 
         # Load BC bootstrapping if impala_latest doesn't exist or if forced
@@ -360,7 +323,7 @@ class ImpalaLearner:
         if not force_bootstrap and os.path.exists(self.latest_model_path):
             logger.info(f"Resuming from {self.latest_model_path}")
             try:
-                checkpoint = torch.load(self.latest_model_path, map_location=device)
+                checkpoint = torch.load(self.latest_model_path, map_location=device, weights_only=False)
                 if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
                     self.agent.load_state_dict(checkpoint["model_state_dict"], strict=False)
                     if "optimizer_state_dict" in checkpoint:
@@ -372,20 +335,18 @@ class ImpalaLearner:
                     self.global_step = checkpoint.get("global_step", 0)
                     if "lambda_bc" in checkpoint:
                         self.lambda_bc = checkpoint["lambda_bc"]
-                    if "lam_epistemic" in checkpoint:
-                        self.lam_epistemic = checkpoint["lam_epistemic"]
                 else:
                     self.agent.load_state_dict(checkpoint, strict=False)
             except Exception as e:
                 logger.warning(
                     f"Existing checkpoint {self.latest_model_path} has incompatible architecture shapes ({e}). "
-                    "Initializing fresh Unified Architecture weights."
+                    "Initializing fresh weights."
                 )
                 self.save_checkpoint()
         elif os.path.exists(bc_model_path):
             logger.info(f"Bootstrapping Learner from BC weights: {bc_model_path}")
             try:
-                checkpoint = torch.load(bc_model_path, map_location=device)
+                checkpoint = torch.load(bc_model_path, map_location=device, weights_only=False)
                 if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
                     self.agent.load_state_dict(checkpoint["model_state_dict"], strict=False)
                 else:
@@ -393,7 +354,7 @@ class ImpalaLearner:
             except Exception as e:
                 logger.warning(
                     f"BC checkpoint {bc_model_path} has incompatible architecture shapes ({e}). "
-                    "Starting with fresh Unified Architecture weights."
+                    "Starting with fresh weights."
                 )
             self.save_checkpoint()
         else:
@@ -416,10 +377,16 @@ class ImpalaLearner:
 
     def save_checkpoint(self):
         payload = {
+            "schema_version": self.agent.schema_version,
+            "hidden_dim": self.agent.hidden_dim,
+            "action_feature_dim": self.agent.action_feature_dim,
+            "num_latent_queries": self.agent.encoder.num_latent_queries,
+            "hgt_stages": self.agent.encoder.hgt_stages,
+            "num_heads": self.agent.encoder.num_heads,
+            "num_val_queries": self.agent.num_val_queries,
             "model_state_dict": self.agent.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "lambda_bc": self.lambda_bc,
-            "lam_epistemic": self.lam_epistemic,
             "global_step": self.global_step,
         }
         tmp_path = self.latest_model_path + ".tmp"
@@ -438,45 +405,27 @@ class ImpalaLearner:
         gamma=0.99,
     ):
         """
-        Vectorized per-head V-Trace target computation across all E Critic heads.
-        Epistemic bonus is strictly excluded from V-Trace targets to prevent recursive bias.
-        Args:
-            rewards: [seq_len]
-            v_preds_detached: [seq_len + 1, E]
-            mu_probs: [seq_len]
-            pi_probs: [seq_len]
-        Returns:
-            vs: [seq_len, E] per-head V-Trace value targets
-            rhos: [seq_len] clipped importance sampling ratios
+        Scalar V-Trace target computation for a single trajectory `[seq_len]`.
         """
         seq_len = rewards.size(0)
-        num_heads = v_preds_detached.size(-1)
-        vs = torch.zeros((seq_len, num_heads), device=self.device)
-
+        vs = torch.zeros((seq_len,), device=self.device, dtype=v_preds_detached.dtype)
         ratios = pi_probs / (mu_probs + 1e-8)
         rhos = torch.clamp(ratios, max=rho_bar)
         cs = torch.clamp(ratios, max=c_bar)
 
-        v_next_preds = v_preds_detached[1:]  # [seq_len, E]
-        delta_Vs = rhos.unsqueeze(-1) * (
-            rewards.unsqueeze(-1) + gamma * v_next_preds - v_preds_detached[:-1]
-        )
-
-        v_next = v_preds_detached[-1]  # [E]
+        v_next_preds = v_preds_detached[1:]
+        delta_vs = rhos * (rewards + gamma * v_next_preds - v_preds_detached[:-1])
+        v_next = v_preds_detached[-1]
         for t in reversed(range(seq_len)):
-            v_s = v_preds_detached[t] + delta_Vs[t] + gamma * cs[t] * (v_next - v_next_preds[t])
+            v_s = v_preds_detached[t] + delta_vs[t] + gamma * cs[t] * (v_next - v_next_preds[t])
             vs[t] = v_s
             v_next = v_s
-
         return vs, rhos
 
     def parse_state(self, raw_payload, target_action, topology_payload):
         raw_payload["target_action"] = target_action
-
-        # Always refresh topology for the current trajectory's board (fixes stale map cache & board_width=0)
         if topology_payload is not None:
             self.env.state_parser.handle_topology(topology_payload)
-
         state, mask = self.env._parse_to_heterodata(raw_payload)
         if state is not None:
             state = state.to(self.device)
@@ -495,7 +444,6 @@ class ImpalaLearner:
         if not batch_data:
             return False
 
-        # Annealing schedules for lambda_bc and lam_epistemic
         self.lambda_bc = compute_annealed_weight(
             self.global_step,
             initial=self.lambda_bc_initial,
@@ -503,14 +451,6 @@ class ImpalaLearner:
             warmup_steps=self.bc_warmup_steps,
             decay_steps=self.bc_decay_steps,
             schedule=self.bc_schedule,
-        )
-        self.lam_epistemic = compute_annealed_weight(
-            self.global_step,
-            initial=self.lam_epistemic_initial,
-            final=self.lam_epistemic_final,
-            warmup_steps=0,
-            decay_steps=self.epistemic_decay_steps,
-            schedule="linear",
         )
 
         self.agent.train()
@@ -526,8 +466,6 @@ class ImpalaLearner:
         batch_bv_rewards = []
         batch_vp_rewards = []
         batch_total_rewards = []
-
-        num_heads = len(self.agent.ensembles)
 
         for topology, steps, total_reward, win in batch_data:
             actual_seq_len = len(steps) - 1
@@ -548,8 +486,8 @@ class ImpalaLearner:
             rewards = torch.tensor(
                 [s["reward"] for s in transitions], device=self.device, dtype=torch.float32
             )
-            mu_probs = torch.tensor(
-                [math.exp(float(s["mu_log_prob"])) for s in transitions],
+            mu_lps = torch.tensor(
+                [float(s["mu_log_prob"]) for s in transitions],
                 device=self.device,
                 dtype=torch.float32,
             )
@@ -560,73 +498,44 @@ class ImpalaLearner:
                 graphs.append(graph)
 
             batched_graphs = Batch.from_data_list(graphs).to(self.device)
-
-            # Single forward pass for Actor & Critic Ensemble over the sequence
-            pi_log_probs, entropies_all, v_means, v_vars, v_preds_all, _, _ = (
-                self.agent.evaluate_actions(batched_graphs)
+            pi_log_probs, entropies_all, v_preds_all, _, _ = self.agent.evaluate_actions(
+                batched_graphs
             )
 
-            log_pis = pi_log_probs[:actual_seq_len]
-            pi_probs = torch.exp(log_pis)
-            entropies = entropies_all[:actual_seq_len]
-
-            is_last_terminal = steps[-1].get("is_terminal", False)
-            v_preds_for_vtrace = v_preds_all.detach().clone()
-            v_vars_for_vtrace = v_vars.detach().clone()
+            is_last_terminal = bool(steps[-1].get("is_terminal", False))
+            dones = torch.zeros((actual_seq_len, 1), device=self.device, dtype=torch.float32)
             if is_last_terminal:
-                v_preds_for_vtrace[-1] = 0.0
-                v_vars_for_vtrace[-1] = 0.0
+                dones[-1, 0] = 1.0
+                v_boot = torch.zeros((1,), device=self.device, dtype=torch.float32)
+            else:
+                v_boot = v_preds_all[-1:].detach()
 
-            # Per-head V-Trace targets vs: [actual_seq_len, E]
-            vs, rhos = self.compute_vtrace_targets(
-                rewards,
-                v_preds_for_vtrace,
-                mu_probs,
-                pi_probs.detach(),
-                rho_bar=rho_bar,
-                c_bar=c_bar,
+            # Pure 1-Pass Macro-Level IMPALA V-Trace (`ppo_clip = 0.0`)
+            vt = compute_macro_vtrace(
+                pi_log_probs=pi_log_probs[:actual_seq_len].unsqueeze(1),
+                mu_log_probs=mu_lps.unsqueeze(1),
+                rewards=rewards.unsqueeze(1),
+                dones=dones,
+                v_preds=v_preds_all[:actual_seq_len].unsqueeze(1),
+                v_boot_preds=v_boot,
                 gamma=gamma,
+                clip_rho_threshold=rho_bar,
+                clip_c_threshold=c_bar,
+                ppo_clip=0.0,
+                entropy=entropies_all[:actual_seq_len].unsqueeze(1),
+                entropy_coef=entropy_coef,
+                critic_coef=0.5,
             )
 
-            # Actor Advantage with annealed 1-step epistemic exploration bonus
-            vs_mean = vs.mean(dim=-1)  # [actual_seq_len]
-            v_boot_last = v_preds_for_vtrace[-1:].mean(dim=-1)  # [1]
-            v_next_mean = torch.cat([vs_mean[1:], v_boot_last])  # [actual_seq_len]
-            sigma_next = torch.sqrt(v_vars_for_vtrace[1:] + 1e-8)  # [actual_seq_len]
-            v_curr_mean = v_preds_for_vtrace[:-1].mean(dim=-1)  # [actual_seq_len]
-
-            advantages = (
-                rewards + gamma * (v_next_mean + self.lam_epistemic * sigma_next) - v_curr_mean
-            )
-
-            # Actor Loss
-            actor_losses = -rhos * log_pis * advantages.detach()
-            total_actor_loss += actor_losses.sum()
-
-            # Critic Loss with independent Bernoulli bootstrap mask per trajectory/head
-            bootstrap_mask = (
-                torch.rand((1, num_heads), device=self.device) < self.bootstrap_prob
-            ).float()
-            if bootstrap_mask.sum() == 0:
-                bootstrap_mask[0, random.randrange(num_heads)] = 1.0
-
-            critic_losses = nn.functional.mse_loss(
-                v_preds_all[:actual_seq_len], vs.detach(), reduction="none"
-            )  # [actual_seq_len, E]
-            masked_critic = (critic_losses * bootstrap_mask).sum(dim=-1) / bootstrap_mask.sum()
-            total_critic_loss += masked_critic.sum()
-
-            # Entropy Loss
-            entropy_losses = -entropies
-            total_entropy_loss += entropy_losses.sum()
+            total_actor_loss += vt["actor_loss"] * actual_seq_len
+            total_critic_loss += vt["critic_loss"] * actual_seq_len
+            total_entropy_loss += (-vt["entropy_mean"]) * actual_seq_len
 
             self.writer.add_scalar(
-                "VTrace/Advantage_Mean", advantages.mean().item(), self.global_step
+                "VTrace/Advantage_Mean", vt["advantages"].mean().item(), self.global_step
             )
-            self.writer.add_scalar("VTrace/Rho_Mean", rhos.mean().item(), self.global_step)
-            self.writer.add_scalar(
-                "VTrace/Epistemic_Sigma_Mean", sigma_next.mean().item(), self.global_step
-            )
+            self.writer.add_scalar("VTrace/Rho_Mean", vt["rho_mean"].item(), self.global_step)
+            self.writer.add_scalar("VTrace/Rho_P10", vt["rho_p10"].item(), self.global_step)
 
         if valid_batches == 0:
             return False
@@ -641,9 +550,7 @@ class ImpalaLearner:
             expert_batch = self.expert_buffer.sample_batch(batch_size=self.expert_batch_size)
             if expert_batch is not None:
                 expert_batch = expert_batch.to(self.device)
-                pi_log_probs_exp, _, _, _, _, _, steps_exp = self.agent.evaluate_actions(
-                    expert_batch
-                )
+                pi_log_probs_exp, _, _, _, steps_exp = self.agent.evaluate_actions(expert_batch)
                 mask_exp = steps_exp > 0
                 if mask_exp.any():
                     loss_bc = -pi_log_probs_exp[mask_exp].mean()
@@ -667,9 +574,6 @@ class ImpalaLearner:
         )
         self.writer.add_scalar("Loss/BC", loss_bc.item(), self.global_step)
         self.writer.add_scalar("Hyperparameters/Lambda_BC", self.lambda_bc, self.global_step)
-        self.writer.add_scalar(
-            "Hyperparameters/Lam_Epistemic", self.lam_epistemic, self.global_step
-        )
 
         if len(total_game_rewards) > 0:
             avg_game_reward = sum(total_game_rewards) / len(total_game_rewards)
@@ -724,7 +628,7 @@ class ImpalaLearner:
                     if self.global_step == 1 or self.global_step % 10 == 0:
                         self.save_checkpoint()
                         logger.info(
-                            f"Step {self.global_step}: Saved checkpoint (lambda_bc={self.lambda_bc:.4f}, lam_epistemic={self.lam_epistemic:.4f})."
+                            f"Step {self.global_step}: Saved checkpoint (lambda_bc={self.lambda_bc:.4f})."
                         )
                 else:
                     time.sleep(2)
@@ -785,18 +689,6 @@ if __name__ == "__main__":
         choices=["linear", "cosine", "exponential"],
         help="Annealing schedule for lambda_bc",
     )
-    parser.add_argument(
-        "--lam-epistemic", type=float, default=0.5, help="Initial weight for epistemic bonus"
-    )
-    parser.add_argument(
-        "--lam-epistemic-final", type=float, default=0.0, help="Final weight for epistemic bonus"
-    )
-    parser.add_argument(
-        "--epistemic-decay-steps",
-        type=int,
-        default=10000,
-        help="Steps over which to decay lam_epistemic",
-    )
     args = parser.parse_args()
 
     device = torch.device(args.device)
@@ -813,9 +705,6 @@ if __name__ == "__main__":
         bc_warmup_steps=args.bc_warmup_steps,
         bc_decay_steps=args.bc_decay_steps,
         bc_schedule=args.bc_schedule,
-        lam_epistemic_initial=args.lam_epistemic,
-        lam_epistemic_final=args.lam_epistemic_final,
-        epistemic_decay_steps=args.epistemic_decay_steps,
     )
     def handle_master_signal(sig, frame):
         logger.info(f"Master received signal {sig}. Finishing current step and saving checkpoint...")

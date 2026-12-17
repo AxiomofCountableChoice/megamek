@@ -1,6 +1,6 @@
 {
-  "schema_version": "2.1",
-  "description": "Canonical shared StateGraph (combined-arms ground sigma-algebra), Canonical Weapon-Ordered ActionTree, and 3025 IntroTech ruleset contract shared across rust-sim, python-rl, and MegaMek Java.",
+  "schema_version": "1.0",
+  "description": "Canonical shared StateGraph (combined-arms ground sigma-algebra), Canonical Weapon-Ordered ActionTree (with DECLARE_FIRE), and 3025 IntroTech ruleset contract shared across rust-sim, python-rl, and MegaMek Java.",
   "mek_location_order": [
     { "index": 0, "code": "HD", "name": "Head", "has_rear_armor": false },
     { "index": 1, "code": "CT", "name": "Center Torso", "has_rear_armor": true },
@@ -26,8 +26,8 @@
         { "index": 8, "name": "rough", "formula": "1.0 if has_rough else 0.0" },
         { "index": 9, "name": "pavement", "formula": "1.0 if has_pavement else 0.0" },
         { "index": 10, "name": "road", "formula": "1.0 if has_road else 0.0" },
-        { "index": 11, "name": "fire_smoke", "formula": "0.0 in v1 (1.0 if fire/smoke)" },
-        { "index": 12, "name": "building_cf", "formula": "building_cf / 100.0 (0.0 in v1)" },
+        { "index": 11, "name": "fire_smoke", "formula": "0.0 in IntroTech (1.0 if fire/smoke)" },
+        { "index": 12, "name": "building_cf", "formula": "building_cf / 100.0 (0.0 in IntroTech)" },
         { "index": 13, "name": "objective_vp", "formula": "objective_vp / 10.0" },
         { "index": 14, "name": "is_extraction_zone", "formula": "1.0 if extraction_zone else 0.0" },
         { "index": 15, "name": "elev_above_mean", "formula": "(elevation - mean_board_elevation) / 10.0" }
@@ -125,7 +125,7 @@
     }
   },
   "global_context": {
-    "dim": 14,
+    "dim": 12,
     "features": [
       { "index": 0, "name": "turn_norm", "formula": "turn_number / 50.0" },
       { "index": 1, "name": "round_norm", "formula": "round_number / 30.0" },
@@ -137,10 +137,8 @@
       { "index": 7, "name": "bv2_norm", "formula": "bv2 / max(initial_bv1 + initial_bv2, 1.0)" },
       { "index": 8, "name": "vp1", "formula": "zero_sum_vp_friendly" },
       { "index": 9, "name": "vp2", "formula": "zero_sum_vp_enemy" },
-      { "index": 10, "name": "tp1_norm", "formula": "tp1 / 10.0" },
-      { "index": 11, "name": "tp2_norm", "formula": "tp2 / 10.0" },
-      { "index": 12, "name": "board_width_norm", "formula": "board_width / 32.0" },
-      { "index": 13, "name": "board_height_norm", "formula": "board_height / 34.0" }
+      { "index": 10, "name": "board_width_norm", "formula": "board_width / 32.0" },
+      { "index": 11, "name": "board_height_norm", "formula": "board_height / 34.0" }
     ]
   },
   "edge_types": [
@@ -174,8 +172,8 @@
     ["hex", "providesCoverAgainst", "unit"]
   ],
   "action_tree": {
-    "feature_dim": 16,
-    "one_hot_dim": 10,
+    "feature_dim": 17,
+    "one_hot_dim": 11,
     "continuous_dim": 6,
     "dynamic_step_heat_dim": 2,
     "dynamic_step_heat_features": [
@@ -185,7 +183,7 @@
     "node_binding_slots": ["source_unit_idx", "target_node_idx (hex or unit)", "target_weapon_idx"],
     "bijection_guard": {
       "enabled": true,
-      "rule": "For each SELECT_PRIMARY_TARGET(t*) branch: (1) precompute last_primary_capable_slot so if zero weapons have fired at t* upon reaching that slot, WEAPON_SKIP and secondary targets are masked out (guaranteeing >= 1 shot on primary); (2) per TW p. 109 (Compute.getSecondaryTargetMod), if t* is outside the Forward Arc, disallow Forward-Arc targets as secondaries on that branch since MegaMek forces any Forward-Arc target to be Primary."
+      "rule": "For each SELECT_PRIMARY_TARGET(t*) branch: (1) precompute last_primary_capable_slot so if zero weapons have fired at t* upon reaching that slot, WEAPON_SKIP and secondary targets are masked out (guaranteeing >= 1 shot on primary); (2) per TW p. 109 (Compute.getSecondaryTargetMod), if t* is outside the Forward Arc, disallow Forward-Arc targets as secondaries on that branch since MegaMek forces any Forward-Arc target to be Primary; (3) DECLARE_FIRE is emitted directly under SELECT_UNIT iff >= 1 twist has >= 1 ready weapon with to_hit <= 12, decoupling binary fire-vs-hold from multi-twist selection."
     },
     "sub_action_types": [
       {
@@ -212,7 +210,7 @@
       {
         "id": 3,
         "name": "TORSO_TWIST",
-        "parent": "SELECT_UNIT",
+        "parent": "DECLARE_FIRE",
         "next_parent": "self",
         "continuous_features": ["twist (-1.0, 0.0, 1.0)", "0", "0", "0", "0", "0"]
       },
@@ -254,13 +252,20 @@
       {
         "id": 9,
         "name": "END_OR_HOLD_FIRE",
-        "parent": "TORSO_TWIST or SELECT_UNIT",
+        "parent": "SELECT_UNIT",
         "next_parent": "terminal (-2)",
+        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0"]
+      },
+      {
+        "id": 10,
+        "name": "DECLARE_FIRE",
+        "parent": "SELECT_UNIT",
+        "next_parent": "self",
         "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0"]
       }
     ]
   },
-  "introtech_v1_scope": {
+  "introtech_scope": {
     "mtf_filter": {
       "rules_level": 1,
       "config": "Biped",

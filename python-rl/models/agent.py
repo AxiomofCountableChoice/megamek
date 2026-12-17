@@ -8,37 +8,70 @@ from models.encoder import MegaMekHGTEncoder
 from state_parser import StateParser
 
 
+class AttentionPooledCritic(nn.Module):
+    """
+    Lean scalar Value Critic over shared Perceiver latent memory `M_t: (B, K+1, d)`:
+      1. `Q_val` (`num_val_queries=4` learned queries) cross-attends into `M_t` (Pre-Norm + residual).
+      2. Concatenates pooled query slots `(B, 4*d)` -> `Linear(4*d, d) -> LayerNorm -> GELU -> Linear(d, 1)`.
+    Parameter count is O(d^2) (~0.53M at d=256) and invariant to latent memory length `K`.
+    """
+
+    def __init__(self, hidden_dim: int = 128, num_heads: int = 4, num_val_queries: int = 4):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_val_queries = num_val_queries
+        self.val_queries = nn.Parameter(torch.randn(1, num_val_queries, hidden_dim) * 0.02)
+        self.q_norm = nn.LayerNorm(hidden_dim)
+        self.kv_norm = nn.LayerNorm(hidden_dim)
+        self.cross_attn = nn.MultiheadAttention(hidden_dim, num_heads=num_heads, batch_first=True)
+        self.head = nn.Sequential(
+            nn.Linear(num_val_queries * hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def forward(self, memory: torch.Tensor) -> torch.Tensor:
+        bsz = memory.size(0)
+        q = self.val_queries.expand(bsz, -1, -1)
+        kv = self.kv_norm(memory)
+        attn_out, _ = self.cross_attn(self.q_norm(q), kv, kv, need_weights=False)
+        pooled = (q + attn_out).reshape(bsz, -1)
+        return self.head(pooled)
+
+
 class MegaMekAgent(nn.Module):
     """
-    v2 Actor-Critic Architecture defined in ARCHITECTURE.md §2:
+    Canonical Actor-Critic Architecture defined in ARCHITECTURE.md §2:
       - Multi-Stage Pre-Norm Residual HGT + Interstitial Full-Board Perceiver Read-Process-Write
-        Encoder producing both macro summary `z_global` and fixed 33-token Actor Memory `M_t`.
-      - Bootstrapped Epistemic Value Ensemble (`E = 8` independent MLP heads over `z_global`).
+        Encoder producing shared `(K+1)`-token latent memory `M_t` and enriched node embeddings `x_dict`.
+      - Single lean `AttentionPooledCritic` (4 learned value queries cross-attending `M_t` -> scalar `V(s)`).
       - 3-Slot ActionMLP + 2-Layer Causal `nn.TransformerDecoder` Pointer Actor over `M_t`,
-        operating over the v2 Canonical Weapon-Ordered Action Tree (with `last_primary_capable_slot`
-        1-to-1 bijection guard and dynamic committed heat injection).
+        operating over the Canonical Weapon-Ordered Action Tree (`action.x: 17`, binary
+        `HOLD_FIRE` vs `DECLARE_FIRE`, `last_primary_capable_slot` 1-to-1 bijection guard,
+        and dynamic committed heat injection).
     """
 
     def __init__(
         self,
         hidden_dim: int = 128,
-        ensemble_size: int = 8,
         action_feature_dim: int | None = None,
         num_latent_queries: int = 32,
         hgt_stages: tuple[int, ...] = (4, 2),
         num_heads: int = 4,
         num_process_layers: int = 2,
         num_decoder_layers: int = 2,
+        num_val_queries: int = 4,
         feature_dims=None,
         context_dim: int | None = None,
-        schema_version: str = "2.1",
+        schema_version: str = "1.0",
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
-        self.ensemble_size = ensemble_size
+        self.num_val_queries = num_val_queries
         self.schema_version = schema_version
 
-        self.action_feature_dim = int(action_feature_dim) if action_feature_dim is not None else 16
+        self.action_feature_dim = int(action_feature_dim) if action_feature_dim is not None else 17
 
         self.encoder = MegaMekHGTEncoder(
             hidden_dim=hidden_dim,
@@ -51,18 +84,11 @@ class MegaMekAgent(nn.Module):
             schema_version=schema_version,
         )
 
-        # 1. Bootstrapped Epistemic Value Ensemble (E independent MLP heads over z_global)
-        latent_dim = self.encoder.latent_dim
-        self.ensembles = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.LayerNorm(latent_dim),
-                    nn.Linear(latent_dim, hidden_dim),
-                    nn.GELU(),
-                    nn.Linear(hidden_dim, 1),
-                )
-                for _ in range(ensemble_size)
-            ]
+        # 1. Single Attention-Pooled Scalar Critic over shared Perceiver memory M_t
+        self.critic = AttentionPooledCritic(
+            hidden_dim=hidden_dim,
+            num_heads=num_heads,
+            num_val_queries=num_val_queries,
         )
 
         # 2. Latent-Memory Autoregressive Pointer Actor (3-slot ActionMLP + 2-layer TransformerDecoder)
@@ -73,14 +99,9 @@ class MegaMekAgent(nn.Module):
             num_decoder_layers=num_decoder_layers,
         )
 
-    def compute_values(self, z: torch.Tensor, return_all: bool = False):
-        """Evaluate all E=8 Critic heads -> `(v_mean, v_var)` or `(v_mean, v_var, v_preds[B, E])`."""
-        v_preds = torch.stack([critic(z) for critic in self.ensembles], dim=-1)  # (B, 1, E)
-        v_mean = v_preds.mean(dim=-1)  # (B, 1)
-        v_var = v_preds.var(dim=-1, unbiased=False)  # (B, 1)
-        if return_all:
-            return v_mean, v_var, v_preds.squeeze(1)
-        return v_mean, v_var
+    def compute_values(self, memory: torch.Tensor) -> torch.Tensor:
+        """Evaluate scalar Critic head over shared latent memory `M_t: (B, K+1, d)` -> `(B, 1)`."""
+        return self.critic(memory)
 
     @staticmethod
     def _get_valid_step_mask(
@@ -91,7 +112,7 @@ class MegaMekAgent(nn.Module):
         hits_primary_target: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
-        Phase-agnostic topological mask computation over the v2.1 Canonical Action Tree:
+        Phase-agnostic topological mask computation over the Canonical Action Tree:
           - Enforces `parent_idx == active_parent` (`-1` at root, `-2` at terminal leaf).
           - Enforces `last_primary_capable_slot` 1-to-1 bijection guard: if zero shots have
             fired at the primary target upon reaching `is_last_primary_slot`, masks out
@@ -117,7 +138,7 @@ class MegaMekAgent(nn.Module):
         if not valid_mask.any():
             return valid_mask
 
-        # v2.1 Canonical Weapon-Ordered 1-to-1 Bijection Guard
+        # Canonical Weapon-Ordered 1-to-1 Bijection Guard
         if is_last_primary_slot is not None and hits_primary_target is not None:
             shots_on_primary = 0
             for idx in chosen_seq_indices:
@@ -154,7 +175,7 @@ class MegaMekAgent(nn.Module):
         ):
             src_u = int(source_unit_idx[int(seq_indices[0])].item())
             if 0 <= src_u < unit_x_graph.size(0):
-                # schema/v2_schema.json unit feature indices 7 (heat/30) and 8 (heat_capacity/30)
+                # schema/state_schema.json unit feature indices 7 (heat/30) and 8 (heat_capacity/30)
                 unit_heat_norm = float(unit_x_graph[src_u, 7].item())
                 unit_cap_norm = float(unit_x_graph[src_u, 8].item())
 
@@ -267,7 +288,7 @@ class MegaMekAgent(nn.Module):
         if cands.size == 0:
             return cands
 
-        # v2.1 Canonical Weapon-Ordered 1-to-1 Bijection Guard
+        # Canonical Weapon-Ordered 1-to-1 Bijection Guard
         if lps_b is not None and hpt_b is not None:
             shots_on_primary = 0
             for idx in chosen_prefix:
@@ -299,24 +320,25 @@ class MegaMekAgent(nn.Module):
         return_random_baseline: bool = False,
         return_per_step_log_probs: bool = False,
         return_top3: bool = False,
+        return_cand_log_probs: bool = False,
     ):
         """
         Fully vectorized Parallel Teacher-Forcing evaluation over a batched `HeteroData`:
-          1. Encodes all `B` graphs in ONE GPU pass -> `(z_global, memory[B, 33, d], x_dict)`.
-          2. Computes all `B x E` Critic ensemble predictions & 3-slot ActionMLP embeddings in ONE pass.
+          1. Encodes all `B` graphs in ONE GPU pass -> `(memory[B, K+1, d], x_dict)`.
+          2. Computes scalar Critic value predictions & 3-slot ActionMLP embeddings in ONE pass.
           3. Runs the 2-layer causal `nn.TransformerDecoder` ONCE in parallel for all `(B, max_len)` steps.
           4. Scores ALL valid masked candidates across ALL `(b, k)` steps in ONE fused bilinear
              dot-product + ONE segmented `log_softmax` (zero per-step Python autograd loops or
              CUDA syncs).
+        Returns:
+          `(pi_log_prob_total, entropy_total, v_pred, correct_total, steps_total, *[optional])`.
         """
-        z, memory, x_dict = self.encoder(batch)
+        memory, x_dict = self.encoder(batch)
 
-        v_mean, v_variance, v_preds = self.compute_values(z, return_all=True)
-        v_mean = v_mean.squeeze(-1)  # (B,)
-        v_variance = v_variance.squeeze(-1)  # (B,)
+        v_pred = self.compute_values(memory).squeeze(-1)  # (B,)
 
-        batch_size = z.size(0)
-        device = z.device
+        batch_size = memory.size(0)
+        device = memory.device
         pi_log_prob_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         entropy_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         correct_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
@@ -328,13 +350,17 @@ class MegaMekAgent(nn.Module):
         y_seq_concat = getattr(batch, "y_sequence", None)
         y_lens = getattr(batch, "y_len", None)
 
+        cand_lp_bundle = (
+            torch.empty(0, device=device),
+            torch.empty(0, dtype=torch.long, device=device),
+            0,
+        )
+
         def _pack_ret():
             ret = [
                 pi_log_prob_total,
                 entropy_total,
-                v_mean,
-                v_variance,
-                v_preds,
+                v_pred,
                 correct_total,
                 steps_total,
             ]
@@ -344,6 +370,8 @@ class MegaMekAgent(nn.Module):
                 ret.append(per_step_lps)
             if return_top3:
                 ret.append(top3_total)
+            if return_cand_log_probs:
+                ret.append(cand_lp_bundle)
             return tuple(ret)
 
         if y_seq_concat is None or y_seq_concat.size(0) == 0:
@@ -523,6 +551,8 @@ class MegaMekAgent(nn.Module):
         denom = sum_exp[cand_step_t].clamp(min=1e-12)
         log_probs = shifted - denom.log()
         probs = exp_l / denom
+        if return_cand_log_probs:
+            cand_lp_bundle = (log_probs, cand_step_t, num_steps_tot)
 
         step_target_lp = log_probs[target_pos_t]
         pi_log_prob_total = pi_log_prob_total.scatter_add(0, step_b_t, step_target_lp)
@@ -569,16 +599,13 @@ class MegaMekAgent(nn.Module):
           - At each tree depth `k`, runs ONE batched `nn.TransformerDecoder` call and ONE fused
             segmented bilinear scoring call across all active envs (zero per-env CUDA syncs).
         Returns:
-          `paths: list[list[int]]`, `log_probs: Tensor[B]`, `v_mean: Tensor[B]`,
-          `v_var: Tensor[B]`, `v_preds: Tensor[B, E]`.
+          `paths: list[list[int]]`, `log_probs: Tensor[B]`, `v_pred: Tensor[B]`.
         """
-        z, memory, x_dict = self.encoder(batch)
-        v_mean, v_var, v_preds = self.compute_values(z, return_all=True)
-        v_mean = v_mean.squeeze(-1)
-        v_var = v_var.squeeze(-1)
+        memory, x_dict = self.encoder(batch)
+        v_pred = self.compute_values(memory).squeeze(-1)
 
-        batch_size = z.size(0)
-        device = z.device
+        batch_size = memory.size(0)
+        device = memory.device
         e_actions_batched = self.actor_pointer.compute_action_embeddings(x_dict, batch)
         total_a = e_actions_batched.size(0)
 
@@ -730,7 +757,7 @@ class MegaMekAgent(nn.Module):
             active_envs = next_active
 
         total_lps = torch.from_numpy(total_lps_np).to(device=device)
-        return paths, total_lps, v_mean, v_var, v_preds
+        return paths, total_lps, v_pred
 
     def _sample_agnostic_trajectory(
         self,
@@ -776,7 +803,14 @@ class MegaMekAgent(nn.Module):
                     node_idx = int(cands[rel_idx].item())
                     is_terminal = int(next_parent_idx[node_idx].item()) == -2
                     next_beams.append((lp_sum + lp_val, seq + [node_idx], is_terminal))
-            beams = sorted(next_beams, key=lambda b: b[0], reverse=True)[:beam_width]
+            # Length-normalized beam ranking prevents short terminal branches (e.g., depth-2
+            # Hold-Fire) from beating deeper multi-weapon firing trajectories (depth 6-12),
+            # while remaining strictly equivalent to unnormalized sum on equal-depth Movement/Physical trees.
+            beams = sorted(
+                next_beams,
+                key=lambda b: b[0] / max(1, len(b[1])),
+                reverse=True,
+            )[:beam_width]
 
         best_lp, best_seq, _ = beams[0]
         return best_seq, best_lp
@@ -784,7 +818,7 @@ class MegaMekAgent(nn.Module):
     @staticmethod
     def _decode_trajectory(hetero_data, chosen_seq_indices):
         """
-        Decodes a sequence of chosen v2.1 ActionTree node indices into a MegaMek `RLActionResponse`
+        Decodes a sequence of chosen ActionTree node indices into a MegaMek `RLActionResponse`
         dict (when `raw_meta` is attached by `StateParser`), or returns `action_path` directly for
         `rust_sim`. Emits primary-target weapon attacks FIRST before secondary-target attacks so
         MegaMek `Compute.getSecondaryTargetMod` locks the exact intended primary target at +0.
@@ -881,8 +915,8 @@ class MegaMekAgent(nn.Module):
         return {"selected_entity_id": selected_entity_id, "selected_path_index": -1}
 
     @torch.no_grad()
-    def _score_tree_recursive(self, hetero_data, chosen_seq=None, max_depth: int = 4):
-        """Recursively scores reachable nodes in the v2.1 Action Tree (depth-bounded for UI debugger)."""
+    def _score_tree_recursive(self, hetero_data, chosen_seq=None, max_depth: int = 5):
+        """Recursively scores reachable nodes in the Action Tree (depth-bounded for UI debugger)."""
         if (
             hetero_data is None
             or "action" not in hetero_data.node_types
@@ -891,7 +925,7 @@ class MegaMekAgent(nn.Module):
         ):
             return {}, {}
 
-        _, memory, x_dict = self.encoder(hetero_data)
+        memory, x_dict = self.encoder(hetero_data)
         e_actions = self.actor_pointer.compute_action_embeddings(x_dict, hetero_data)
         next_parent_idx = hetero_data["action"].next_parent_idx
 
@@ -930,6 +964,8 @@ class MegaMekAgent(nn.Module):
                 obj["facing_prob"] = cond_probs.get(obj.get("node_idx", -1), 0.0)
             if "end_node_idx" in obj:
                 obj["end_prob"] = cond_probs.get(obj["end_node_idx"], 0.0)
+            if "declare_node_idx" in obj:
+                obj["declare_prob"] = cond_probs.get(obj["declare_node_idx"], 0.0)
             for v in obj.values():
                 cls._annotate_mask_recursive(v, cond_probs, joint_probs)
         elif isinstance(obj, list):
@@ -966,7 +1002,14 @@ class MegaMekAgent(nn.Module):
                 None,
             )
             if twist_dict is not None and "unit_node_idx" in twist_dict and "node_idx" in twist_dict:
-                chosen_seq = [twist_dict["unit_node_idx"], twist_dict["node_idx"]]
+                if "declare_node_idx" in twist_dict and int(twist_dict["declare_node_idx"]) >= 0:
+                    chosen_seq = [
+                        twist_dict["unit_node_idx"],
+                        twist_dict["declare_node_idx"],
+                        twist_dict["node_idx"],
+                    ]
+                else:
+                    chosen_seq = [twist_dict["unit_node_idx"], twist_dict["node_idx"]]
                 atks = partial_action.get("attacks", [])
                 if atks:
                     prim_t = int(atks[0].get("target_id", atks[0].get("target_entity_index", -1)))
@@ -1025,17 +1068,17 @@ class MegaMekAgent(nn.Module):
     def get_action(self, hetero_data, mask_tree=None, deterministic: bool = False, beam_width: int = 3):
         """
         Single-graph inference / sampling entrypoint.
-        Returns: `(response_dict, v_mean, probs, mu_log_prob)`.
+        Returns: `(response_dict, v_pred, probs, mu_log_prob)`.
         """
-        z, memory, x_dict = self.encoder(hetero_data)
-        v_mean, _ = self.compute_values(z)
+        memory, x_dict = self.encoder(hetero_data)
+        v_pred = self.compute_values(memory)
 
         if (
             "action" not in hetero_data.node_types
             or hetero_data["action"].x is None
             or hetero_data["action"].x.size(0) == 0
         ):
-            return {"selected_entity_id": -1, "selected_path_index": -1}, v_mean, torch.empty((0,)), 0.0
+            return {"selected_entity_id": -1, "selected_path_index": -1}, v_pred, torch.empty((0,)), 0.0
 
         e_actions = self.actor_pointer.compute_action_embeddings(x_dict, hetero_data)
         chosen_seq_indices, mu_log_prob = self._sample_agnostic_trajectory(
@@ -1046,5 +1089,5 @@ class MegaMekAgent(nn.Module):
             beam_width=beam_width,
         )
         response_dict = self._decode_trajectory(hetero_data, chosen_seq_indices)
-        probs = torch.empty((0,), device=z.device)
-        return response_dict, v_mean, probs, mu_log_prob
+        probs = torch.empty((0,), device=memory.device)
+        return response_dict, v_pred, probs, mu_log_prob

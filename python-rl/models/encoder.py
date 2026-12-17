@@ -4,7 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.utils import to_dense_batch
 
-# Canonical 28 bidirectional HGT edge types matching schema/v2_schema.json
+# Canonical 28 bidirectional HGT edge types matching schema/state_schema.json
 DEFAULT_METADATA = (
     ["hex", "unit", "weapon"],
     [
@@ -39,8 +39,8 @@ DEFAULT_METADATA = (
     ],
 )
 
-V2_FEATURE_DIMS = {"hex": 16, "unit": 66, "weapon": 14}
-V2_CONTEXT_DIM = 14
+DEFAULT_FEATURE_DIMS = {"hex": 16, "unit": 66, "weapon": 14}
+DEFAULT_CONTEXT_DIM = 12
 
 
 class ResidualHGTLayer(nn.Module):
@@ -357,18 +357,19 @@ class MegaMekHGTEncoder(nn.Module):
         num_layers: int | None = None,
         num_heads: int = 4,
         num_process_layers: int = 2,
-        schema_version: str = "2.1",
+        schema_version: str = "1.0",
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.metadata = metadata
         self.num_latent_queries = num_latent_queries
+        self.num_heads = num_heads
         self.schema_version = schema_version
 
         if feature_dims is None:
-            feature_dims = dict(V2_FEATURE_DIMS)
+            feature_dims = dict(DEFAULT_FEATURE_DIMS)
         if context_dim is None:
-            context_dim = V2_CONTEXT_DIM
+            context_dim = DEFAULT_CONTEXT_DIM
         self.feature_dims = dict(feature_dims)
         self.context_dim = int(context_dim)
 
@@ -443,9 +444,8 @@ class MegaMekHGTEncoder(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
         )
 
-        # Fixed Actor Decoder Memory has K + 1 tokens (33 tokens for K=32)
+        # Fixed shared latent memory has K + 1 tokens (e.g., 49 tokens for K=48)
         self.memory_tokens = num_latent_queries + 1
-        self.latent_dim = self.memory_tokens * hidden_dim
 
     def _get_batch_vectors(self, hetero_data, x_dict, device):
         batch_vecs = {}
@@ -465,9 +465,9 @@ class MegaMekHGTEncoder(nn.Module):
     def forward(self, hetero_data):
         """
         Forward pass producing:
-          - `z_global`: (B, (K + 1) * d) macro summary for the E=8 Critic Ensemble
-          - `memory`:   (B, K + 1, d) fixed-size Actor TransformerDecoder memory M_t
-          - `x_dict`:   dict[str, Tensor] Perceiver-enriched node embeddings (`hex`, `unit`, `weapon`)
+          - `memory`: (B, K + 1, d) fixed-size shared latent memory M_t = [Z_latent; z_ctx]
+            consumed by both `AttentionPooledCritic` and `ActionConditionedPointer`.
+          - `x_dict`: dict[str, Tensor] Perceiver-enriched node embeddings (`hex`, `unit`, `weapon`).
         """
         device = hetero_data["hex"].x.device
 
@@ -510,6 +510,5 @@ class MegaMekHGTEncoder(nn.Module):
         # 4. Context Projection & Fusion
         z_ctx = self.context_mlp(ctx)  # (B, d)
         memory = torch.cat([z_latent, z_ctx.unsqueeze(1)], dim=1)  # (B, K+1, d)
-        z_global = torch.cat([z_latent.reshape(batch_size, -1), z_ctx], dim=-1)  # (B, (K+1)*d)
 
-        return z_global, memory, x_dict
+        return memory, x_dict

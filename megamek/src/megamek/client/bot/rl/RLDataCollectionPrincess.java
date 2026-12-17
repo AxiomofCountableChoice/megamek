@@ -36,6 +36,7 @@ public class RLDataCollectionPrincess extends Princess {
         bs.setAutoFlee(false);
         bs.setForcedWithdrawal(false);
         setBehaviorSettings(bs);
+        startPrecognition();
         
         this.dataPipeline = new RLDataPipeline(this);
         if (listenPort > 0) {

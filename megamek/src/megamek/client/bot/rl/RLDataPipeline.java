@@ -56,7 +56,7 @@ import megamek.server.victory.VictoryResult;
 
 /**
  * Pure {@code v2.1} TCP MessagePack bridge between a MegaMek {@link BotClient} and Python RL
- * inference/gauntlet/debugging clients, backed directly by {@link RLV2TensorBuilder}.
+ * inference/gauntlet/debugging clients, backed directly by {@link RLTensorBuilder}.
  */
 public class RLDataPipeline {
     private static final MMLogger logger = MMLogger.create(RLDataPipeline.class);
@@ -72,13 +72,13 @@ public class RLDataPipeline {
     private OutputStream pythonOut;
 
     private boolean hasSentTopology = false;
-    private int v2TurnCounter = 0;
+    private int turnCounter = 0;
 
     private static final class CachedEntityMoves {
         final String stateSignature;
-        final List<RLV2TensorBuilder.CanonicalMove> moves;
+        final List<RLTensorBuilder.CanonicalMove> moves;
 
-        CachedEntityMoves(String stateSignature, List<RLV2TensorBuilder.CanonicalMove> moves) {
+        CachedEntityMoves(String stateSignature, List<RLTensorBuilder.CanonicalMove> moves) {
             this.stateSignature = stateSignature;
             this.moves = moves;
         }
@@ -88,7 +88,7 @@ public class RLDataPipeline {
     private final Map<Integer, Coords> lastKnownPositions = new HashMap<>();
     private int lastCachedRound = -1;
     private final List<String> pendingReports = new ArrayList<>();
-    private RLV2TensorBuilder.CanonicalRoster lastRoster = null;
+    private RLTensorBuilder.CanonicalRoster lastRoster = null;
 
     public RLDataPipeline(BotClient client) {
         this.baseClient = client;
@@ -166,7 +166,7 @@ public class RLDataPipeline {
             Map<String, Object> payloadMap = new HashMap<>();
             payloadMap.put("game_over", true);
             payloadMap.put("win", didWin);
-            payloadMap.put("schema_version", RLV2TensorBuilder.SCHEMA_VERSION);
+            payloadMap.put("schema_version", RLTensorBuilder.SCHEMA_VERSION);
             payloadMap.put("rewards", calculateRewards(didWin));
             payloadMap.put("reports", drainReports());
             sendPayload(payloadMap);
@@ -199,7 +199,7 @@ public class RLDataPipeline {
         try {
             Game game = (Game) baseClient.getGame();
             Board board = game.getBoard();
-            Map<String, Object> payload = RLV2TensorBuilder.buildTopologyPayload(board);
+            Map<String, Object> payload = RLTensorBuilder.buildTopologyPayload(board);
             sendPayload(payload);
         } catch (Exception e) {
             System.err.println("RLDataPipeline: Failed to send v2.1 topology: " + e.getMessage());
@@ -215,7 +215,7 @@ public class RLDataPipeline {
         try {
             Map<String, Object> payload = new HashMap<>();
             payload.put("context", "START_GAME");
-            payload.put("schema_version", RLV2TensorBuilder.SCHEMA_VERSION);
+            payload.put("schema_version", RLTensorBuilder.SCHEMA_VERSION);
             sendPayload(payload);
         } catch (Exception e) {
             logger.error(e, "RLDataPipeline: Failed to broadcast START_GAME");
@@ -229,17 +229,17 @@ public class RLDataPipeline {
         pythonOut.flush();
     }
 
-    public RLV2TensorBuilder.CanonicalRoster getCanonicalRoster() {
+    public RLTensorBuilder.CanonicalRoster getCanonicalRoster() {
         Game game = (Game) baseClient.getGame();
         if (game == null) {
             return null;
         }
-        lastRoster = RLV2TensorBuilder.collectCanonicalRoster(game);
+        lastRoster = RLTensorBuilder.collectCanonicalRoster(game);
         return lastRoster;
     }
 
     public Mounted<?> getWeaponByGlobalId(int globalId) {
-        RLV2TensorBuilder.CanonicalRoster roster = lastRoster != null ? lastRoster : getCanonicalRoster();
+        RLTensorBuilder.CanonicalRoster roster = lastRoster != null ? lastRoster : getCanonicalRoster();
         if (roster == null) {
             return null;
         }
@@ -247,7 +247,7 @@ public class RLDataPipeline {
     }
 
     public int getGlobalWeaponId(Entity shooter, Mounted<?> weapon) {
-        RLV2TensorBuilder.CanonicalRoster roster = lastRoster != null ? lastRoster : getCanonicalRoster();
+        RLTensorBuilder.CanonicalRoster roster = lastRoster != null ? lastRoster : getCanonicalRoster();
         if (roster == null) {
             return -1;
         }
@@ -258,7 +258,7 @@ public class RLDataPipeline {
         StringBuilder sb = new StringBuilder();
         sb.append(game.getRoundCount()).append('|');
         for (Entity e : game.getEntitiesVector()) {
-            if (e != null && RLV2TensorBuilder.isUnitAlive(e) && e.getPosition() != null) {
+            if (e != null && RLTensorBuilder.isUnitAlive(e) && e.getPosition() != null) {
                 sb.append(e.getId()).append(':')
                         .append(e.getPosition().getX()).append(',')
                         .append(e.getPosition().getY()).append(',')
@@ -268,14 +268,14 @@ public class RLDataPipeline {
         return sb.toString();
     }
 
-    private synchronized List<RLV2TensorBuilder.CanonicalMove> getOrComputeCanonicalMoves(
+    private synchronized List<RLTensorBuilder.CanonicalMove> getOrComputeCanonicalMoves(
             Game game, Entity mover, String boardOccSig) {
         int currentRound = game.getRoundCount();
         if (currentRound != lastCachedRound) {
             entityMoveCache.clear();
             lastCachedRound = currentRound;
         }
-        if (mover == null || mover.getPosition() == null || !RLV2TensorBuilder.isUnitAlive(mover) || mover.isImmobile()) {
+        if (mover == null || mover.getPosition() == null || !RLTensorBuilder.isUnitAlive(mover) || mover.isImmobile()) {
             return Collections.emptyList();
         }
         String stateSig = currentRound + "|" + mover.getId() + "|"
@@ -287,17 +287,17 @@ public class RLDataPipeline {
         if (cached != null && cached.stateSignature.equals(stateSig)) {
             return cached.moves;
         }
-        List<RLV2TensorBuilder.CanonicalMove> computed = RLV2TensorBuilder.computeCanonicalMoves(game, mover);
+        List<RLTensorBuilder.CanonicalMove> computed = RLTensorBuilder.computeCanonicalMoves(game, mover);
         entityMoveCache.put(mover.getId(), new CachedEntityMoves(stateSig, computed));
         return computed;
     }
 
-    private Map<Integer, List<RLV2TensorBuilder.CanonicalMove>> computeAllRosterMoves(
-            Game game, RLV2TensorBuilder.CanonicalRoster roster) {
+    private Map<Integer, List<RLTensorBuilder.CanonicalMove>> computeAllRosterMoves(
+            Game game, RLTensorBuilder.CanonicalRoster roster) {
         String occSig = computeBoardOccupancySignature(game);
-        Map<Integer, List<RLV2TensorBuilder.CanonicalMove>> out = new HashMap<>();
+        Map<Integer, List<RLTensorBuilder.CanonicalMove>> out = new HashMap<>();
         for (Entity u : roster.units) {
-            if (RLV2TensorBuilder.isUnitAlive(u) && !u.isImmobile()) {
+            if (RLTensorBuilder.isUnitAlive(u) && !u.isImmobile()) {
                 out.put(u.getId(), getOrComputeCanonicalMoves(game, u, occSig));
             }
         }
@@ -322,21 +322,21 @@ public class RLDataPipeline {
         long startTime = System.currentTimeMillis();
         try {
             Game game = (Game) baseClient.getGame();
-            RLV2TensorBuilder.CanonicalRoster roster = getCanonicalRoster();
-            Map<Integer, List<RLV2TensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
+            RLTensorBuilder.CanonicalRoster roster = getCanonicalRoster();
+            Map<Integer, List<RLTensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
 
-            Map<String, Object> stateMap = RLV2TensorBuilder.buildStatePayload(
+            Map<String, Object> stateMap = RLTensorBuilder.buildStatePayload(
                     game,
                     roster,
                     baseClient.getLocalPlayer(),
-                    v2TurnCounter,
+                    turnCounter,
                     lastKnownPositions,
                     movesById,
                     null,
                     null);
 
             Map<String, Object> payload = new HashMap<>();
-            payload.put("schema_version", RLV2TensorBuilder.SCHEMA_VERSION);
+            payload.put("schema_version", RLTensorBuilder.SCHEMA_VERSION);
             payload.put("context", actionContext);
             payload.put("state", stateMap);
             payload.put("mask", mask);
@@ -366,7 +366,7 @@ public class RLDataPipeline {
             dis.readFully(dataBytes);
 
             if (!"DEPLOYMENT".equals(actionContext)) {
-                v2TurnCounter++;
+                turnCounter++;
             }
 
             if (DEBUG_RL_SYNC) {
@@ -395,7 +395,7 @@ public class RLDataPipeline {
         }
     }
 
-    private void attachParityState(Map<String, Object> payload, Game g, RLV2TensorBuilder.CanonicalRoster roster) {
+    private void attachParityState(Map<String, Object> payload, Game g, RLTensorBuilder.CanonicalRoster roster) {
         Map<String, Object> parity = ParityStateSerializer.serializeGameState(g);
         // Include out-of-game destroyed ground combatants with last known positions for Layer 4 parity
         @SuppressWarnings("unchecked")
@@ -426,7 +426,7 @@ public class RLDataPipeline {
             for (Map<String, Object> em : serializedEnts) {
                 Object idObj = em.get("id");
                 if (!(idObj instanceof Number n)) continue;
-                Integer v2i = roster.v2IndexByEntityId.get(n.intValue());
+                Integer v2i = roster.indexByEntityId.get(n.intValue());
                 if (v2i == null || v2i < 0 || v2i >= roster.units.size()) continue;
                 Entity ent = roster.units.get(v2i);
                 List<Map<String, Object>> canonWs = new ArrayList<>();
@@ -446,9 +446,9 @@ public class RLDataPipeline {
 
         payload.put("parity_state", parity);
         payload.put("my_player_id", baseClient.getLocalPlayer() != null ? baseClient.getLocalPlayer().getId() : -1);
-        payload.put("turn_counter", v2TurnCounter);
+        payload.put("turn_counter", turnCounter);
         payload.put("initiative_winner_is_me",
-                RLV2TensorBuilder.didPlayerWinInitiative(g, baseClient.getLocalPlayer()));
+                RLTensorBuilder.didPlayerWinInitiative(g, baseClient.getLocalPlayer()));
         payload.put("entity_ids", roster.entityIds);
 
         Map<Integer, List<Integer>> weaponGlobalIds = new LinkedHashMap<>();
@@ -490,12 +490,12 @@ public class RLDataPipeline {
 
         double bv1 = 0;
         double bv2 = 0;
+        double aliveBv1 = 0;
+        double aliveBv2 = 0;
         double initialBv1 = 0;
         double initialBv2 = 0;
         double vp1 = 0;
         double vp2 = 0;
-        double tp1 = 0;
-        double tp2 = 0;
 
         VictoryResult vr = null;
         java.lang.reflect.Method getPlayerScoreMethod = null;
@@ -508,8 +508,8 @@ public class RLDataPipeline {
 
         for (Player p : game.getPlayersList()) {
             double bv = 0;
+            double aliveBv = 0;
             double initBv = 0;
-            double tp = 0;
             double vp = 0;
 
             boolean isFriendly = false;
@@ -539,22 +539,19 @@ public class RLDataPipeline {
             }
 
             for (Entity e : game.getEntitiesVector()) {
-                if (!RLV2TensorBuilder.isGroundCombatant(e)) continue;
+                if (!RLTensorBuilder.isGroundCombatant(e)) continue;
                 if (e.getOwnerId() == p.getId()) {
                     double unitInitBv = (e.getInitialBV() > 0) ? e.getInitialBV() : e.calculateBattleValue(true, true);
                     initBv += unitInitBv;
-                    if (RLV2TensorBuilder.isUnitAlive(e)) {
+                    if (RLTensorBuilder.isUnitAlive(e)) {
                         bv += e.calculateBattleValue(true, true);
+                        aliveBv += unitInitBv;
                     }
-                    if (e.getHeat() >= 5) tp += 1;
-                    if (e.getHeat() >= 8) tp += 1;
-                    if (e.getHeat() >= 14) tp += 1;
-                    if (e.getHeat() >= 19 && !e.getAmmo().isEmpty()) tp += 1;
                 }
             }
 
             for (Entity e : game.getOutOfGameEntitiesVector()) {
-                if (!RLV2TensorBuilder.isGroundCombatant(e)) continue;
+                if (!RLTensorBuilder.isGroundCombatant(e)) continue;
                 if (e.getOwnerId() == p.getId()) {
                     double unitInitBv = (e.getInitialBV() > 0) ? e.getInitialBV() : e.calculateBattleValue(true, true);
                     initBv += unitInitBv;
@@ -566,34 +563,34 @@ public class RLDataPipeline {
 
             if (isFriendly) {
                 bv1 += bv;
+                aliveBv1 += aliveBv;
                 initialBv1 += initBv;
                 vp1 += vp;
-                tp1 += tp;
             } else {
                 bv2 += bv;
+                aliveBv2 += aliveBv;
                 initialBv2 += initBv;
                 vp2 += vp;
-                tp2 += tp;
             }
         }
 
         rewards.put("bv1", bv1);
         rewards.put("bv2", bv2);
+        rewards.put("alive_bv1", aliveBv1);
+        rewards.put("alive_bv2", aliveBv2);
         rewards.put("initial_bv1", initialBv1);
         rewards.put("initial_bv2", initialBv2);
         rewards.put("vp1", vp1 - vp2);
         rewards.put("vp2", vp2 - vp1);
-        rewards.put("tp1", tp1);
-        rewards.put("tp2", tp2);
         return rewards;
     }
 
     public List<Integer> extractSelectableIndices(List<Entity> entities) {
-        RLV2TensorBuilder.CanonicalRoster roster = getCanonicalRoster();
+        RLTensorBuilder.CanonicalRoster roster = getCanonicalRoster();
         if (roster == null) {
             return Collections.emptyList();
         }
-        return RLV2TensorBuilder.extractSelectableV2Indices(roster, entities);
+        return RLTensorBuilder.extractSelectableIndices(roster, entities);
     }
 
     public List<MovePath> buildMovementMask(List<Entity> movers, List<RLActionMask.RLPathMask> serializedMaskOut) {
@@ -602,9 +599,9 @@ public class RLDataPipeline {
             serializedMaskOut.clear();
             return Collections.emptyList();
         }
-        RLV2TensorBuilder.CanonicalRoster roster = getCanonicalRoster();
-        Map<Integer, List<RLV2TensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
-        return RLV2TensorBuilder.buildMovementMaskV2(roster, movers, movesById, serializedMaskOut);
+        RLTensorBuilder.CanonicalRoster roster = getCanonicalRoster();
+        Map<Integer, List<RLTensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
+        return RLTensorBuilder.buildMovementMask(roster, movers, movesById, serializedMaskOut);
     }
 
     public List<RLActionMask.RLTwistMask> buildFiringMask(List<Entity> shooters) {
@@ -612,8 +609,8 @@ public class RLDataPipeline {
         if (game == null) {
             return Collections.emptyList();
         }
-        RLV2TensorBuilder.CanonicalRoster roster = getCanonicalRoster();
-        return RLV2TensorBuilder.buildFiringMaskV2(game, roster, shooters);
+        RLTensorBuilder.CanonicalRoster roster = getCanonicalRoster();
+        return RLTensorBuilder.buildFiringMask(game, roster, shooters);
     }
 
     public List<RLActionMask.RLTargetMask> buildPhysicalMask(List<Entity> shooters) {
@@ -621,8 +618,8 @@ public class RLDataPipeline {
         if (game == null) {
             return Collections.emptyList();
         }
-        RLV2TensorBuilder.CanonicalRoster roster = getCanonicalRoster();
-        return RLV2TensorBuilder.buildPhysicalMaskV2(game, roster, shooters);
+        RLTensorBuilder.CanonicalRoster roster = getCanonicalRoster();
+        return RLTensorBuilder.buildPhysicalMask(game, roster, shooters);
     }
 
     public void sendBehavioralCloningTrajectory(List<Entity> selectableEntities, Entity mover, MovePath princessChosenPath) {
@@ -630,10 +627,10 @@ public class RLDataPipeline {
         ensureTopologySent();
         try {
             Game game = (Game) baseClient.getGame();
-            RLV2TensorBuilder.CanonicalRoster roster = getCanonicalRoster();
-            Map<Integer, List<RLV2TensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
+            RLTensorBuilder.CanonicalRoster roster = getCanonicalRoster();
+            Map<Integer, List<RLTensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
             List<RLActionMask.RLPathMask> serializedMask = new ArrayList<>();
-            List<MovePath> calculatedPaths = RLV2TensorBuilder.buildMovementMaskV2(roster, selectableEntities, movesById, serializedMask);
+            List<MovePath> calculatedPaths = RLTensorBuilder.buildMovementMask(roster, selectableEntities, movesById, serializedMask);
 
             int chosenIndex = -1;
             boolean chosenIsJump = princessChosenPath.isJumping();
@@ -652,14 +649,14 @@ public class RLDataPipeline {
             if (chosenIndex == -1) return;
 
             RLActionMask maskData = new RLActionMask();
-            maskData.selectable_entities = RLV2TensorBuilder.extractSelectableV2Indices(roster, selectableEntities);
+            maskData.selectable_entities = RLTensorBuilder.extractSelectableIndices(roster, selectableEntities);
             maskData.valid_paths = serializedMask;
 
             Map<String, Object> payload = new HashMap<>();
-            payload.put("schema_version", RLV2TensorBuilder.SCHEMA_VERSION);
+            payload.put("schema_version", RLTensorBuilder.SCHEMA_VERSION);
             payload.put("context", "MOVEMENT_BC");
-            payload.put("state", RLV2TensorBuilder.buildStatePayload(
-                    game, roster, baseClient.getLocalPlayer(), v2TurnCounter, lastKnownPositions, movesById, null, null));
+            payload.put("state", RLTensorBuilder.buildStatePayload(
+                    game, roster, baseClient.getLocalPlayer(), turnCounter, lastKnownPositions, movesById, null, null));
             payload.put("mask", maskData);
             payload.put("rewards", calculateRewards());
             payload.put("reports", drainReports());
@@ -668,7 +665,7 @@ public class RLDataPipeline {
             targetAction.put("selected_path_index", chosenIndex);
             payload.put("target_action", targetAction);
             sendPayload(payload);
-            v2TurnCounter++;
+            turnCounter++;
         } catch (Exception e) {
             logger.error("RLDataPipeline: Failed to send Movement BC trajectory", e);
         }
@@ -680,15 +677,15 @@ public class RLDataPipeline {
         ensureTopologySent();
         try {
             Game game = (Game) baseClient.getGame();
-            RLV2TensorBuilder.CanonicalRoster roster = getCanonicalRoster();
-            Map<Integer, List<RLV2TensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
+            RLTensorBuilder.CanonicalRoster roster = getCanonicalRoster();
+            Map<Integer, List<RLTensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
 
             RLActionMask maskData = new RLActionMask();
-            maskData.selectable_entities = RLV2TensorBuilder.extractSelectableV2Indices(roster, selectableEntities);
-            maskData.valid_twists = RLV2TensorBuilder.buildFiringMaskV2(game, roster, selectableEntities);
+            maskData.selectable_entities = RLTensorBuilder.extractSelectableIndices(roster, selectableEntities);
+            maskData.valid_twists = RLTensorBuilder.buildFiringMask(game, roster, selectableEntities);
 
             RLActionMask.RLTargetAction targetAction = new RLActionMask.RLTargetAction();
-            targetAction.selected_entity_index = roster.v2IndexByEntityId.getOrDefault(shooter.getId(), -1);
+            targetAction.selected_entity_index = roster.indexByEntityId.getOrDefault(shooter.getId(), -1);
             targetAction.torso_twist = (attacks == null || attacks.isEmpty()) ? 0 : chosenTwist;
             targetAction.attacks = new ArrayList<>();
             if (attacks != null) {
@@ -698,7 +695,7 @@ public class RLDataPipeline {
                         Mounted<?> weapon = shooter.getEquipment(waa.getWeaponId());
                         if (target != null && weapon != null) {
                             RLActionMask.RLAttack att = new RLActionMask.RLAttack();
-                            att.target_entity_index = roster.v2IndexByEntityId.getOrDefault(target.getId(), -1);
+                            att.target_entity_index = roster.indexByEntityId.getOrDefault(target.getId(), -1);
                             att.weapon_id = roster.globalWeaponId(shooter, weapon);
                             targetAction.attacks.add(att);
                         }
@@ -708,16 +705,16 @@ public class RLDataPipeline {
             maskData.target_action = targetAction;
 
             Map<String, Object> payload = new HashMap<>();
-            payload.put("schema_version", RLV2TensorBuilder.SCHEMA_VERSION);
+            payload.put("schema_version", RLTensorBuilder.SCHEMA_VERSION);
             payload.put("context", "WEAPON_BC");
-            payload.put("state", RLV2TensorBuilder.buildStatePayload(
-                    game, roster, baseClient.getLocalPlayer(), v2TurnCounter, lastKnownPositions, movesById, null, null));
+            payload.put("state", RLTensorBuilder.buildStatePayload(
+                    game, roster, baseClient.getLocalPlayer(), turnCounter, lastKnownPositions, movesById, null, null));
             payload.put("mask", maskData);
             payload.put("rewards", calculateRewards());
             payload.put("reports", drainReports());
             payload.put("target_action", targetAction);
             sendPayload(payload);
-            v2TurnCounter++;
+            turnCounter++;
         } catch (Exception e) {
             logger.error("RLDataPipeline: Failed to send Weapon BC trajectory", e);
         }
@@ -729,15 +726,15 @@ public class RLDataPipeline {
         ensureTopologySent();
         try {
             Game game = (Game) baseClient.getGame();
-            RLV2TensorBuilder.CanonicalRoster roster = getCanonicalRoster();
-            Map<Integer, List<RLV2TensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
+            RLTensorBuilder.CanonicalRoster roster = getCanonicalRoster();
+            Map<Integer, List<RLTensorBuilder.CanonicalMove>> movesById = computeAllRosterMoves(game, roster);
 
             RLActionMask maskData = new RLActionMask();
-            maskData.selectable_entities = RLV2TensorBuilder.extractSelectableV2Indices(roster, selectableEntities);
-            maskData.valid_targets = RLV2TensorBuilder.buildPhysicalMaskV2(game, roster, selectableEntities);
+            maskData.selectable_entities = RLTensorBuilder.extractSelectableIndices(roster, selectableEntities);
+            maskData.valid_targets = RLTensorBuilder.buildPhysicalMask(game, roster, selectableEntities);
 
             RLActionMask.RLTargetAction targetAction = new RLActionMask.RLTargetAction();
-            targetAction.selected_entity_index = roster.v2IndexByEntityId.getOrDefault(shooter.getId(), -1);
+            targetAction.selected_entity_index = roster.indexByEntityId.getOrDefault(shooter.getId(), -1);
             targetAction.attacks = new ArrayList<>();
             if (attacks != null) {
                 for (EntityAction ea : attacks) {
@@ -746,7 +743,7 @@ public class RLDataPipeline {
                         Entity target = game.getEntity(paa.getTargetId());
                         if (target != null) {
                             RLActionMask.RLAttack att = new RLActionMask.RLAttack();
-                            att.target_entity_index = roster.v2IndexByEntityId.getOrDefault(target.getId(), -1);
+                            att.target_entity_index = roster.indexByEntityId.getOrDefault(target.getId(), -1);
                             if (paa instanceof PunchAttackAction punch) {
                                 att.physical_action_type = (punch.getArm() == PunchAttackAction.LEFT)
                                         ? PhysicalOption.PUNCH_LEFT : PhysicalOption.PUNCH_RIGHT;
@@ -768,16 +765,16 @@ public class RLDataPipeline {
             maskData.target_action = targetAction;
 
             Map<String, Object> payload = new HashMap<>();
-            payload.put("schema_version", RLV2TensorBuilder.SCHEMA_VERSION);
+            payload.put("schema_version", RLTensorBuilder.SCHEMA_VERSION);
             payload.put("context", "PHYSICAL_BC");
-            payload.put("state", RLV2TensorBuilder.buildStatePayload(
-                    game, roster, baseClient.getLocalPlayer(), v2TurnCounter, lastKnownPositions, movesById, null, null));
+            payload.put("state", RLTensorBuilder.buildStatePayload(
+                    game, roster, baseClient.getLocalPlayer(), turnCounter, lastKnownPositions, movesById, null, null));
             payload.put("mask", maskData);
             payload.put("rewards", calculateRewards());
             payload.put("reports", drainReports());
             payload.put("target_action", targetAction);
             sendPayload(payload);
-            v2TurnCounter++;
+            turnCounter++;
         } catch (Exception e) {
             logger.error("RLDataPipeline: Failed to send Physical BC trajectory", e);
         }

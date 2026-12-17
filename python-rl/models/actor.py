@@ -19,14 +19,14 @@ class PositionalEncoding(nn.Module):
 
 class ActionConditionedPointer(nn.Module):
     """
-    v2 Autoregressive Latent-Memory Pointer Actor (ARCHITECTURE.md §2.2):
+    Autoregressive Latent-Memory Pointer Actor (ARCHITECTURE.md §2.2):
       1. 3-Slot ActionMLP: e_{a_k} = ActionMLP(H_sourceUnit (+) H_targetNode (+) H_weapon (+) x_{a_k})
          binding source unit, target hex/unit, and weapon simultaneously without overwrite
          (unused slots with index < 0 are zero-masked).
       2. Dynamic Committed Heat Token: projects `[committed_heat/30, (unit_heat + committed_heat - heat_cap)/30]`
          and adds it to prior action tokens in the causal decoder sequence.
-      3. True 2-layer causal `nn.TransformerDecoder` cross-attending directly over the fixed-size
-         33-token Perceiver latent memory M_t = [Z_latent; z_ctx] (zero memory padding masks,
+      3. 2-layer causal `nn.TransformerDecoder` cross-attending directly over the fixed-size
+         Perceiver latent memory M_t = [Z_latent; z_ctx] (zero memory padding masks,
          single parallel GPU pass for all K teacher-forcing steps).
       4. Scaled Bilinear Pointer Scoring: Logits(zeta) = (1 / sqrt(d)) * s_k^T W_pointer e_zeta.
     """
@@ -34,16 +34,15 @@ class ActionConditionedPointer(nn.Module):
     def __init__(
         self,
         hidden_dim: int = 128,
-        action_feature_dim: int = 16,
+        action_feature_dim: int = 17,
         num_heads: int = 4,
         num_decoder_layers: int = 2,
-        latent_dim: int | None = None,  # kept for backward-compat kwargs
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.action_feature_dim = action_feature_dim
 
-        # 1. 3-Slot ActionMLP: H_sourceUnit (d) + H_targetNode (d) + H_weapon (d) + x_action (16)
+        # 1. 3-Slot ActionMLP: H_sourceUnit (d) + H_targetNode (d) + H_weapon (d) + x_action (17)
         input_dim = hidden_dim * 3 + action_feature_dim
         self.action_mlp = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),

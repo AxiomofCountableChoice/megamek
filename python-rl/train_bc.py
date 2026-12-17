@@ -1,389 +1,218 @@
-import torch
-from torch.optim import Adam
-import torch.nn.functional as F
-from torch_geometric.loader import DataLoader
-from torch.utils.data import IterableDataset
-from torch.utils.tensorboard import SummaryWriter
-from models.agent import MegaMekAgent
-import os
-import glob
+#!/usr/bin/env python3
+"""
+Stage 0 Behavioral Cloning (BC) CLI for BattleTech Classic.
+
+Supports:
+  - `--source rust` (default): High-throughput native Rust tactical heuristic bot
+    demonstration generation + pure teacher-forcing CE & scalar Critic MC warm-start
+    across arbitrary 1v1..4v4+ lances.
+  - `--source megamek`: Offline MegaMek `.pt` trajectory dataset BC training.
+  - `--ablate`: Empirical encoder stage ablation (`hgt_stages=(4,2)` vs `(2,2)` vs `(2,2,2)`).
+"""
+
+from __future__ import annotations
+
+import argparse
 import random
-import math
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from models.agent import MegaMekAgent
+from training.bc import (
+    generate_rust_bot_bc_dataset,
+    run_bc_epoch,
+    run_encoder_ablation,
+    train_bc_from_megamek,
+)
+from training.common import (
+    default_training_assets,
+    evaluate_vs_rust_bot,
+    load_checkpoint,
+    parse_stages,
+    parse_team_sizes,
+    save_checkpoint_atomic,
+)
 
 
-class BCIterableDataset(IterableDataset):
-    def __init__(self, file_paths, shuffle=False):
-        self.file_paths = file_paths
-        self.shuffle = shuffle
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Stage 0 Behavioral Cloning (BC) Trainer")
+    parser.add_argument("--source", choices=["rust", "megamek"], default="rust")
+    parser.add_argument("--ablate", action="store_true", help="Run HGT stage ablation instead of BC training")
+    parser.add_argument("--preset", choices=["fast", "standard", "extended"], default="extended")
+    parser.add_argument("--team-size", type=int, default=2)
+    parser.add_argument(
+        "--team-sizes",
+        type=str,
+        default=None,
+        help="Optional weighted comma-separated team sizes (e.g. '1,2,2,3,3,4,4')",
+    )
+    parser.add_argument("--bot-profile", choices=["princess", "princess_varied", "legacy"], default="princess_varied")
+    parser.add_argument("--bot-temp", type=float, default=0.05)
+    parser.add_argument("--winners-only", action="store_true", help="Keep only winning-side BC trajectories")
+    parser.add_argument("--samples", type=int, default=60000)
+    parser.add_argument("--num-envs", type=int, default=64)
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=6.0e-4)
+    parser.add_argument("--critic-weight", type=float, default=0.25)
+    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--num-latent-queries", type=int, default=48)
+    parser.add_argument("--num-heads", type=int, default=4)
+    parser.add_argument("--num-val-queries", type=int, default=4)
+    parser.add_argument("--hgt-stages", type=str, default="4,2")
+    parser.add_argument("--eval-matches", type=int, default=64)
+    parser.add_argument("--dataset-dir", type=Path, default=SCRIPT_DIR / "data" / "bc_trajectories")
+    parser.add_argument("--load", type=Path, default=None)
+    parser.add_argument("--checkpoint", type=Path, default=SCRIPT_DIR / "model_objects" / "bc_agent.pt")
+    parser.add_argument("--max-rounds", type=int, default=30)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
 
-    def __iter__(self):
-        worker_info = torch.utils.data.get_worker_info()
-        if worker_info is None:
-            files_to_process = self.file_paths
-        else:
-            per_worker = int(math.ceil(len(self.file_paths) / float(worker_info.num_workers)))
-            worker_id = worker_info.id
-            files_to_process = self.file_paths[
-                worker_id * per_worker : (worker_id + 1) * per_worker
-            ]
-
-        if self.shuffle:
-            files_to_process = files_to_process.copy()
-            random.shuffle(files_to_process)
-
-        for f in files_to_process:
-            try:
-                match_data = torch.load(f, weights_only=False, map_location="cpu")
-                trajectories = match_data.get("trajectories", [])
-                if len(trajectories) == 0:
-                    continue
-
-                # Compute returns chronologically in a canonical Player-0 frame
-                step_rewards_p0 = []
-                step_players = []
-                prev_bv_p0, prev_bv_p1 = None, None
-                prev_vp_p0 = 0.0
-                total_initial_bv = None
-
-                beta_bv = 0.1
-                beta_vp = 1.0
-                beta_tp = 0.0
-
-                for data in trajectories:
-                    if hasattr(data, "raw_rewards") and data.raw_rewards is not None:
-                        rr = data.raw_rewards[0]
-                        bv1 = float(rr[0].item())
-                        bv2 = float(rr[1].item())
-                        init_bv1 = float(rr[2].item())
-                        init_bv2 = float(rr[3].item())
-                        vp1 = float(rr[4].item())
-                        tp1 = float(rr[6].item())
-                        tp2 = float(rr[7].item())
-                        player_id = int(round(float(rr[8].item())))
-                    else:
-                        ctx = data.global_context[0]
-                        player_id = int(round(float(ctx[3].item())))
-                        bv1 = float(ctx[6].item())
-                        bv2 = float(ctx[7].item())
-                        init_bv1 = 0.0
-                        init_bv2 = 0.0
-                        vp1 = float(ctx[8].item())
-                        tp1 = float(ctx[10].item())
-                        tp2 = float(ctx[11].item())
-
-                    # Canonicalize to Player 0 perspective so alternating turns do not flip bv1/bv2
-                    if player_id == 0:
-                        bv_p0, bv_p1 = bv1, bv2
-                        vp_p0 = vp1
-                        tp_p0, tp_p1 = tp1, tp2
-                    else:
-                        bv_p0, bv_p1 = bv2, bv1
-                        vp_p0 = -vp1
-                        tp_p0, tp_p1 = tp2, tp1
-
-                    if prev_bv_p0 is None:
-                        prev_bv_p0, prev_bv_p1 = bv_p0, bv_p1
-                        prev_vp_p0 = vp_p0
-                        if (init_bv1 + init_bv2) > 0:
-                            total_initial_bv = init_bv1 + init_bv2
-                        else:
-                            total_initial_bv = max(bv_p0 + bv_p1, 1.0)
-
-                    delta_bv_p0 = bv_p0 - prev_bv_p0
-                    delta_bv_p1 = bv_p1 - prev_bv_p1
-                    delta_vp_p0 = vp_p0 - prev_vp_p0
-
-                    r_p0 = (
-                        beta_bv * 2.0 * (delta_bv_p0 - delta_bv_p1) / total_initial_bv
-                        + beta_vp * delta_vp_p0
-                        + beta_tp * (tp_p1 - tp_p0)
-                    )
-                    step_rewards_p0.append(r_p0)
-                    step_players.append(player_id)
-
-                    prev_bv_p0, prev_bv_p1 = bv_p0, bv_p1
-                    prev_vp_p0 = vp_p0
-
-                # Compute discounted returns G_t for each step using O(T) backward pass
-                T = len(trajectories)
-                gamma = 0.99
-                g0 = 0.0
-                g1 = 0.0
-                returns_p0 = [0.0] * T
-                returns_p1 = [0.0] * T
-                for t in reversed(range(T)):
-                    r_t_p0 = step_rewards_p0[t]
-                    r_t_p1 = -step_rewards_p0[t]
-                    g0 = r_t_p0 + gamma * g0
-                    g1 = r_t_p1 + gamma * g1
-                    returns_p0[t] = g0
-                    returns_p1[t] = g1
-
-                for t in range(T):
-                    active_player = step_players[t]
-                    g_t = returns_p0[t] if active_player == 0 else returns_p1[t]
-                    trajectories[t].y_value = torch.tensor([g_t], dtype=torch.float32)
-
-                if self.shuffle:
-                    random.shuffle(trajectories)
-
-                for data in trajectories:
-                    if hasattr(data, "y_sequence"):
-                        data.y_len = torch.tensor([data.y_sequence.size(0)], dtype=torch.long)
-                    else:
-                        data.y_len = torch.tensor([0], dtype=torch.long)
-
-                    if hasattr(data, "action_mask"):
-                        delattr(data, "action_mask")
-                    if (
-                        "weapon" in data.node_types
-                        and hasattr(data["weapon"], "x")
-                        and data["weapon"].x.size(0) > 0
-                    ):
-                        data["weapon"].x[data["weapon"].x < -1000.0] = 0.0
-
-                    yield data
-            except Exception as e:
-                print(f"Error loading {f}: {e}")
-
-
-def process_batch(
-    agent, batch, device, is_training=False, accumulation_steps=32, return_random_baseline=False
-):
-    batch = batch.to(device)
-
-    if return_random_baseline:
-        (
-            pi_log_prob_total,
-            entropy_total,
-            v_mean,
-            v_variance,
-            v_preds,
-            correct_total,
-            steps_total,
-            random_correct_total,
-        ) = agent.evaluate_actions(batch, return_random_baseline=True)
-    else:
-        (
-            pi_log_prob_total,
-            entropy_total,
-            v_mean,
-            v_variance,
-            v_preds,
-            correct_total,
-            steps_total,
-        ) = agent.evaluate_actions(batch, return_random_baseline=False)
-        random_correct_total = None
-
-    mask = steps_total > 0
-    if not mask.any():
-        if return_random_baseline:
-            return 0.0, 0.0, 0.0, 0, 0, 0.0, False
-        else:
-            return 0.0, 0.0, 0.0, 0, 0, False
-
-    loss_actor = -pi_log_prob_total[mask].mean()
-    if hasattr(batch, "y_value") and batch.y_value is not None:
-        v_preds_masked = v_preds[mask]  # [B_valid, E]
-        y_target = batch.y_value[mask].view(-1, 1).expand_as(v_preds_masked)
-        per_head_mse = F.mse_loss(v_preds_masked, y_target, reduction="none")
-        if is_training:
-            # Independent Bernoulli(0.63) bootstrap mask per sample and head
-            boot_mask = (torch.rand_like(v_preds_masked) < 0.63).float()
-            if boot_mask.sum() == 0:
-                boot_mask[:, 0] = 1.0
-            loss_critic = (per_head_mse * boot_mask).sum() / boot_mask.sum().clamp(min=1.0)
-        else:
-            loss_critic = per_head_mse.mean()
-    else:
-        loss_critic = torch.tensor(0.0, device=device)
-
-    loss_total = (loss_actor + 0.5 * loss_critic) / accumulation_steps
-
-    if is_training:
-        loss_total.backward()
-
-    if return_random_baseline:
-        return (
-            loss_total.item() * accumulation_steps,
-            loss_actor.item(),
-            loss_critic.item(),
-            int(correct_total.sum().item()),
-            int(steps_total.sum().item()),
-            float(random_correct_total.sum().item()),
-            True,
-        )
-    else:
-        return (
-            loss_total.item() * accumulation_steps,
-            loss_actor.item(),
-            loss_critic.item(),
-            int(correct_total.sum().item()),
-            int(steps_total.sum().item()),
-            True,
-        )
-
-
-def train():
+    torch.set_float32_matmul_precision("high")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using compute device: {device}")
+    board_paths, mech_paths = default_training_assets(args.preset)
+    stages = parse_stages(args.hgt_stages)
+    team_sizes = parse_team_sizes(args.team_sizes)
+    ts_desc = f"multi{team_sizes}" if team_sizes else f"{args.team_size}v{args.team_size}"
 
-    dataset_dir = "data/bc_trajectories"
-    if not os.path.exists(dataset_dir) or not os.listdir(dataset_dir):
-        print(
-            f"Dataset directory not found or empty at {dataset_dir}. Please run bc_generator.py first."
+    print(
+        f"train_bc | device={device} | source={args.source} | {ts_desc} | preset={args.preset} | "
+        f"bot={args.bot_profile} | d={args.hidden_dim} K={args.num_latent_queries} stages={stages}",
+        flush=True,
+    )
+
+    if args.ablate:
+        run_encoder_ablation(
+            board_paths,
+            mech_paths,
+            device=device,
+            team_size=args.team_size,
+            team_sizes=team_sizes,
+            num_samples=args.samples,
+            epochs=args.epochs,
+            hidden_dim=args.hidden_dim,
+            num_latent_queries=args.num_latent_queries,
+            num_heads=args.num_heads,
+            batch_size=args.batch_size,
+            seed=args.seed,
         )
         return
 
-    all_files = glob.glob(os.path.join(dataset_dir, "*.pt"))
-    all_files.sort()
-    random.seed(42)
-    random.shuffle(all_files)
+    if args.load is not None and args.load.is_file():
+        agent, _ = load_checkpoint(args.load, device)
+        print(f"Loaded initial weights from {args.load}", flush=True)
+    else:
+        torch.manual_seed(args.seed)
+        agent = MegaMekAgent(
+            hidden_dim=args.hidden_dim,
+            num_latent_queries=args.num_latent_queries,
+            hgt_stages=stages,
+            num_heads=args.num_heads,
+            num_val_queries=args.num_val_queries,
+        ).to(device)
 
-    val_size = int(len(all_files) * 0.2)
-    val_files = all_files[:val_size]
-    train_files = all_files[val_size:]
+    n_params = sum(p.numel() for p in agent.parameters())
+    print(f"Model parameters: {n_params / 1e6:.2f}M (schema={agent.schema_version})", flush=True)
+
+    if args.source == "megamek":
+        train_bc_from_megamek(
+            agent=agent,
+            dataset_dir=args.dataset_dir,
+            checkpoint_path=args.checkpoint,
+            device=device,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            critic_weight=args.critic_weight,
+            seed=args.seed,
+        )
+        return
 
     print(
-        f"Dataset split by files: {len(train_files)} training files, {len(val_files)} validation files."
+        f"\n=== Stage 0: Rust-Bot Behavioral Cloning ({args.samples} samples, {args.epochs} epochs) ===",
+        flush=True,
     )
+    t0 = time.perf_counter()
+    bc_dataset = generate_rust_bot_bc_dataset(
+        board_paths,
+        mech_paths,
+        num_samples=args.samples,
+        team_size=args.team_size,
+        team_sizes=team_sizes,
+        num_envs=max(16, args.num_envs),
+        bot_temperature=args.bot_temp,
+        bot_profile=args.bot_profile,
+        winners_only=args.winners_only,
+        seed=args.seed,
+        max_rounds=args.max_rounds,
+    )
+    print(f"Generated {len(bc_dataset)} BC samples in {time.perf_counter() - t0:.2f}s.", flush=True)
 
-    train_dataset = BCIterableDataset(train_files, shuffle=True)
-    val_dataset = BCIterableDataset(val_files, shuffle=False)
+    split = int(0.90 * len(bc_dataset))
+    train_set, val_set = bc_dataset[:split], bc_dataset[split:]
+    optimizer = torch.optim.AdamW(agent.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, args.epochs), eta_min=args.lr * 0.1
+    )
+    rng = random.Random(args.seed)
+    best_val_ce = float("inf")
+    latest_path = args.checkpoint.with_name(args.checkpoint.stem + "_latest" + args.checkpoint.suffix)
 
-    train_loader = DataLoader(train_dataset, batch_size=16)
-    val_loader = DataLoader(val_dataset, batch_size=16)
-
-    writer = SummaryWriter(log_dir="runs/bc_training_logs")
-
-    agent = MegaMekAgent(hidden_dim=128).to(device)
-    optimizer = Adam(agent.parameters(), lr=3e-4)
-
-    accumulation_steps = 64
-
-    epochs = 15
-    os.makedirs("model_objects", exist_ok=True)
-    save_path = "model_objects/bc_agent.pt"
-
-    start_epoch = 0
-    epoch_checkpoints = glob.glob("model_objects/bc_agent_epoch_*.pt")
-    if len(epoch_checkpoints) > 0:
-        epoch_nums = []
-        for cp in epoch_checkpoints:
-            try:
-                base = os.path.basename(cp)
-                num = int(base.replace("bc_agent_epoch_", "").replace(".pt", ""))
-                epoch_nums.append((num, cp))
-            except ValueError:
-                pass
-        if len(epoch_nums) > 0:
-            epoch_nums.sort(key=lambda x: x[0], reverse=True)
-            last_epoch, last_cp = epoch_nums[0]
-            print(
-                f"Found existing epoch checkpoint: {last_cp}. Auto-resuming from epoch {last_epoch + 1}...",
-                flush=True,
-            )
-            agent.load_state_dict(torch.load(last_cp, map_location=device), strict=False)
-            start_epoch = last_epoch
-
-    for epoch in range(start_epoch, epochs):
-        agent.train()
-        total_train_loss = 0.0
-        total_train_actor_loss = 0.0
-        total_train_critic_loss = 0.0
-        total_train_correct = 0
-        total_train_steps = 0
-        valid_train_batches = 0
-        optimizer.zero_grad()
-        for i, batch in enumerate(train_loader):
-            loss_val, actor_l, critic_l, correct, steps, valid = process_batch(
-                agent, batch, device, is_training=True, accumulation_steps=accumulation_steps
-            )
-            if valid:
-                total_train_loss += loss_val
-                total_train_actor_loss += actor_l
-                total_train_critic_loss += critic_l
-                total_train_correct += correct
-                total_train_steps += steps
-                valid_train_batches += 1
-
-            if (i + 1) % accumulation_steps == 0:
-                torch.nn.utils.clip_grad_norm_(agent.parameters(), max_norm=1.0)
-                optimizer.step()
-                optimizer.zero_grad()
-
-        torch.nn.utils.clip_grad_norm_(agent.parameters(), max_norm=1.0)
-        optimizer.step()
-        optimizer.zero_grad()
-
-        avg_train_loss = total_train_loss / valid_train_batches if valid_train_batches > 0 else 0
-        avg_train_actor_loss = (
-            total_train_actor_loss / valid_train_batches if valid_train_batches > 0 else 0
+    for ep in range(1, args.epochs + 1):
+        tr = run_bc_epoch(
+            agent, train_set, optimizer, args.batch_size, device, critic_weight=args.critic_weight, rng=rng
         )
-        avg_train_critic_loss = (
-            total_train_critic_loss / valid_train_batches if valid_train_batches > 0 else 0
+        va = run_bc_epoch(
+            agent, val_set, None, args.batch_size, device, critic_weight=args.critic_weight
         )
-        train_acc = total_train_correct / total_train_steps if total_train_steps > 0 else 0
-
-        agent.eval()
-        total_val_loss = 0.0
-        total_val_actor_loss = 0.0
-        total_val_critic_loss = 0.0
-        total_val_correct = 0
-        total_val_random_correct = 0.0
-        total_val_steps = 0
-        valid_val_batches = 0
-        with torch.no_grad():
-            for batch in val_loader:
-                loss_val, actor_l, critic_l, correct, steps, rand_correct, valid = process_batch(
-                    agent, batch, device, is_training=False, return_random_baseline=True
-                )
-                if valid:
-                    total_val_loss += loss_val
-                    total_val_actor_loss += actor_l
-                    total_val_critic_loss += critic_l
-                    total_val_correct += correct
-                    total_val_random_correct += rand_correct
-                    total_val_steps += steps
-                    valid_val_batches += 1
-
-        avg_val_loss = total_val_loss / valid_val_batches if valid_val_batches > 0 else 0
-        avg_val_actor_loss = (
-            total_val_actor_loss / valid_val_batches if valid_val_batches > 0 else 0
-        )
-        avg_val_critic_loss = (
-            total_val_critic_loss / valid_val_batches if valid_val_batches > 0 else 0
-        )
-        val_acc = total_val_correct / total_val_steps if total_val_steps > 0 else 0
-        val_rand_acc = total_val_random_correct / total_val_steps if total_val_steps > 0 else 0
-
+        scheduler.step()
         print(
-            f"Epoch {epoch+1}/{epochs} | Train Loss: {avg_train_loss:.4f} (Actor: {avg_train_actor_loss:.4f}, Critic: {avg_train_critic_loss:.4f}) Acc: {train_acc:.4f} | "
-            f"Val Loss: {avg_val_loss:.4f} (Actor: {avg_val_actor_loss:.4f}, Critic: {avg_val_critic_loss:.4f}) Acc: {val_acc:.4f} (Random Baseline Acc: {val_rand_acc:.4f})"
+            f"  [BC ep {ep:2d}/{args.epochs}] "
+            f"tr_CE={tr['ce_loss']:.4f} tr_Top1={tr['top1_acc']:.2%} | "
+            f"val_CE={va['ce_loss']:.4f} val_Top1={va['top1_acc']:.2%} val_Top3={va['top3_acc']:.2%} "
+            f"val_MSE={va['critic_mse']:.4f} ||w||={va['weight_norm']:.1f} ({tr['graphs_per_sec']:.0f} g/s)",
+            flush=True,
         )
+        meta = {
+            "stage": "bc",
+            "epoch": ep,
+            "val_ce": va["ce_loss"],
+            "val_top1": va["top1_acc"],
+            "val_top3": va["top3_acc"],
+            "weight_norm": va["weight_norm"],
+        }
+        save_checkpoint_atomic(latest_path, agent, optimizer, meta=meta)
+        if va["ce_loss"] < best_val_ce:
+            best_val_ce = va["ce_loss"]
+            save_checkpoint_atomic(args.checkpoint, agent, optimizer, meta=meta)
 
-        writer.add_scalars(
-            "Loss",
-            {
-                "Train_Total": avg_train_loss,
-                "Train_Actor": avg_train_actor_loss,
-                "Train_Critic": avg_train_critic_loss,
-                "Val_Total": avg_val_loss,
-                "Val_Actor": avg_val_actor_loss,
-                "Val_Critic": avg_val_critic_loss,
-            },
-            epoch,
+    if args.eval_matches > 0:
+        best_agent, _ = load_checkpoint(args.checkpoint, device)
+        ev0 = evaluate_vs_rust_bot(
+            best_agent,
+            board_paths,
+            mech_paths,
+            num_matches=args.eval_matches,
+            team_size=args.team_size,
+            team_sizes=team_sizes,
+            device=device,
+            bot_profile=args.bot_profile,
+            seed=8888,
+            max_rounds=args.max_rounds,
         )
-        writer.add_scalars(
-            "Accuracy", {"Train": train_acc, "Val": val_acc, "Val_Random": val_rand_acc}, epoch
+        print(
+            f"  >>> Post-BC EVAL vs Rust Bot ({int(ev0['matches'])} matches): "
+            f"WinRate={ev0['win_rate']:.1%} (Score={ev0['score_rate']:.1%})",
+            flush=True,
         )
-
-        torch.save(agent.state_dict(), f"model_objects/bc_agent_epoch_{epoch+1}.pt")
-        torch.save(agent.state_dict(), save_path)
-
-    writer.close()
-    print(f"Saved trained BC model to {save_path}")
 
 
 if __name__ == "__main__":
-    train()
+    main()

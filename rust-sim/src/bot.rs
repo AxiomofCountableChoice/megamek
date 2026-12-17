@@ -19,7 +19,9 @@
 //! - [`BotProfile::Legacy`] — original Phase-3 per-unit 2-pass heuristic retained as a fixed
 //!   regression baseline.
 
-use crate::action_tree::{ActionPayload, ActionTree, SubActionType};
+use crate::action_tree::{
+    ActionPayload, ActionTree, SubActionType, ACTION_CONT_OFFSET, ACTION_FEAT_DIM,
+};
 use crate::board::{coords_distance, is_in_arc, FiringArc};
 use crate::combat::calc_weapon_to_hit;
 use crate::heat::movement_heat;
@@ -35,9 +37,12 @@ use crate::unit::Unit;
 /// Selectable heuristic profile for `bot.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BotProfile {
-    /// Upgraded multi-unit MegaMek Princess-inspired tactical heuristic (default).
+    /// Upgraded multi-unit MegaMek Princess-inspired tactical heuristic (default balanced).
     #[default]
     Princess,
+    /// Per-episode varied Princess personalities mirroring MegaMek's BehaviorSettings presets
+    /// (Default, Ruthless, Berserk, Cautious Sniper, Cohesive Lance, Pirate + continuous jitter).
+    PrincessVaried,
     /// Original Phase-3 per-unit 2-pass heuristic (kept fixed for historical benchmarking).
     Legacy,
 }
@@ -46,9 +51,10 @@ impl BotProfile {
     pub fn parse_str(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "princess" | "v2" | "default" => Ok(Self::Princess),
+            "princess_varied" | "varied" | "princess-varied" => Ok(Self::PrincessVaried),
             "legacy" | "v1" | "phase3" => Ok(Self::Legacy),
             other => Err(format!(
-                "Unknown bot profile '{other}'; expected 'princess' or 'legacy'"
+                "Unknown bot profile '{other}'; expected 'princess', 'princess_varied', or 'legacy'"
             )),
         }
     }
@@ -56,7 +62,161 @@ impl BotProfile {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Princess => "princess",
+            Self::PrincessVaried => "princess_varied",
             Self::Legacy => "legacy",
+        }
+    }
+}
+
+/// Parameterized tactical personality mirroring MegaMek Princess `BehaviorSettings` dials.
+#[derive(Debug, Clone, Copy)]
+pub struct PrincessPersonality {
+    pub tmm_weight: f32,
+    pub cover_weight: f32,
+    pub fall_shame: f32,
+    pub herd_weight: f32,
+    pub anti_crowd_weight: f32,
+    pub bravery_scale: f32,
+    pub self_pres_scale: f32,
+    pub aggression_scale: f32,
+    pub range_bias: f32,
+    pub focus_fire_mult: f32,
+    pub heat_tolerance: f32,
+}
+
+impl Default for PrincessPersonality {
+    fn default() -> Self {
+        Self::default_balanced()
+    }
+}
+
+impl PrincessPersonality {
+    /// Exact default balanced Princess weights (bit-identical to original `BotProfile::Princess`).
+    pub const fn default_balanced() -> Self {
+        Self {
+            tmm_weight: 0.85,
+            cover_weight: 1.00,
+            fall_shame: 10.0,
+            herd_weight: 1.00,
+            anti_crowd_weight: 0.90,
+            bravery_scale: 1.40,
+            self_pres_scale: 0.98,
+            aggression_scale: 0.55,
+            range_bias: 0.0,
+            focus_fire_mult: 1.25,
+            heat_tolerance: 1.00,
+        }
+    }
+
+    /// MegaMek `RUTHLESS`: high TMM, strong anti-crowding, flanking, high self-preservation & aggression.
+    pub const fn ruthless() -> Self {
+        Self {
+            tmm_weight: 1.85,
+            cover_weight: 1.15,
+            fall_shame: 11.5,
+            herd_weight: 0.25,
+            anti_crowd_weight: 2.40,
+            bravery_scale: 1.65,
+            self_pres_scale: 1.38,
+            aggression_scale: 1.25,
+            range_bias: -1.0,
+            focus_fire_mult: 1.20,
+            heat_tolerance: 0.95,
+        }
+    }
+
+    /// MegaMek `BERSERK` (`HYPER_AGGRESSION=500`): relentless point-blank rush & kicks, pushes heat hard.
+    pub const fn berserk() -> Self {
+        Self {
+            tmm_weight: 0.25,
+            cover_weight: 0.25,
+            fall_shame: 2.5,
+            herd_weight: 0.65,
+            anti_crowd_weight: 0.10,
+            bravery_scale: 2.75,
+            self_pres_scale: 0.12,
+            aggression_scale: 4.20,
+            range_bias: -5.5,
+            focus_fire_mult: 1.25,
+            heat_tolerance: 0.55,
+        }
+    }
+
+    /// MegaMek `CAUTIOUS_SNIPER` (non-fleeing): long-range terrain defense, high self-preservation.
+    pub const fn cautious_sniper() -> Self {
+        Self {
+            tmm_weight: 1.55,
+            cover_weight: 1.95,
+            fall_shame: 18.0,
+            herd_weight: 1.55,
+            anti_crowd_weight: 1.15,
+            bravery_scale: 0.90,
+            self_pres_scale: 2.15,
+            aggression_scale: 0.10,
+            range_bias: 4.5,
+            focus_fire_mult: 1.35,
+            heat_tolerance: 1.40,
+        }
+    }
+
+    /// MegaMek `COHESIVE_LANCE`: tight mutually-supporting formation & concentrated focus fire.
+    pub const fn cohesive_lance() -> Self {
+        Self {
+            tmm_weight: 1.10,
+            cover_weight: 1.15,
+            fall_shame: 11.0,
+            herd_weight: 1.85,
+            anti_crowd_weight: 1.15,
+            bravery_scale: 1.55,
+            self_pres_scale: 1.20,
+            aggression_scale: 0.80,
+            range_bias: 0.0,
+            focus_fire_mult: 1.55,
+            heat_tolerance: 1.05,
+        }
+    }
+
+    /// MegaMek `PIRATE`: aggressive wolfpack focus-fire rush with moderate flanking/TMM.
+    pub const fn pirate() -> Self {
+        Self {
+            tmm_weight: 1.35,
+            cover_weight: 0.70,
+            fall_shame: 6.5,
+            herd_weight: 1.75,
+            anti_crowd_weight: 1.45,
+            bravery_scale: 2.05,
+            self_pres_scale: 0.75,
+            aggression_scale: 1.55,
+            range_bias: -1.5,
+            focus_fire_mult: 1.50,
+            heat_tolerance: 0.78,
+        }
+    }
+
+    /// Sample one of the 6 authentic Princess archetypes with 3/8 DEFAULT weighting + mild ±15% jitter.
+    pub fn sample_varied(rng: &mut impl RngSource) -> Self {
+        let base = match rng.random_int(8) {
+            0 | 1 | 2 => Self::default_balanced(),
+            3 => Self::ruthless(),
+            4 => Self::berserk(),
+            5 => Self::cautious_sniper(),
+            6 => Self::cohesive_lance(),
+            _ => Self::pirate(),
+        };
+        let mut jitter = || 0.85 + 0.30 * (rng.random_int(10_000) as f32 / 10_000.0);
+        let j_focus = 0.92 + 0.16 * ((jitter() - 0.85) / 0.30);
+        Self {
+            tmm_weight: (base.tmm_weight * jitter()).clamp(0.15, 2.5),
+            cover_weight: (base.cover_weight * jitter()).clamp(0.25, 2.0),
+            fall_shame: (base.fall_shame * jitter()).clamp(2.0, 20.0),
+            herd_weight: (base.herd_weight * jitter()).clamp(0.1, 2.4),
+            anti_crowd_weight: (base.anti_crowd_weight * jitter()).clamp(0.1, 3.0),
+            bravery_scale: (base.bravery_scale * jitter()).clamp(0.6, 2.8),
+            self_pres_scale: (base.self_pres_scale * jitter()).clamp(0.2, 2.4),
+            aggression_scale: (base.aggression_scale * jitter()).clamp(0.05, 5.5),
+            range_bias: (base.range_bias + (jitter() - 1.0) * 3.0).clamp(-7.0, 5.5),
+            focus_fire_mult: (base.focus_fire_mult * j_focus).clamp(1.05, 1.8),
+            heat_tolerance: (base.heat_tolerance * jitter()).clamp(0.5, 1.6),
         }
     }
 }
@@ -278,17 +438,34 @@ pub fn choose_bot_action_path_with_profile(
     temperature: f32,
     profile: BotProfile,
 ) -> Vec<usize> {
+    let personality = match profile {
+        BotProfile::PrincessVaried => PrincessPersonality::sample_varied(rng),
+        _ => PrincessPersonality::default_balanced(),
+    };
+    choose_bot_action_path_with_personality(state, tree, rng, temperature, profile, personality)
+}
+
+/// Choose a complete valid path through `tree` for `state.active_player` under `profile` and an
+/// explicit episode-consistent [`PrincessPersonality`].
+pub fn choose_bot_action_path_with_personality(
+    state: &GameState,
+    tree: &ActionTree,
+    rng: &mut impl RngSource,
+    temperature: f32,
+    profile: BotProfile,
+    personality: PrincessPersonality,
+) -> Vec<usize> {
     if tree.num_nodes == 0 {
         return Vec::new();
     }
     let path = match (profile, state.phase) {
-        (BotProfile::Princess, Phase::Movement) => {
-            choose_movement_path_princess(state, tree, rng, temperature)
+        (BotProfile::Princess | BotProfile::PrincessVaried, Phase::Movement) => {
+            choose_movement_path_princess(state, tree, rng, temperature, personality)
         }
-        (BotProfile::Princess, Phase::Firing) => {
-            choose_firing_path_princess(state, tree, rng, temperature)
+        (BotProfile::Princess | BotProfile::PrincessVaried, Phase::Firing) => {
+            choose_firing_path_princess(state, tree, rng, temperature, personality)
         }
-        (BotProfile::Princess, Phase::Physical) => {
+        (BotProfile::Princess | BotProfile::PrincessVaried, Phase::Physical) => {
             choose_physical_path(state, tree, rng, temperature, true)
         }
         (BotProfile::Legacy, Phase::Movement) => {
@@ -343,6 +520,7 @@ fn choose_movement_path_princess(
     tree: &ActionTree,
     rng: &mut impl RngSource,
     temperature: f32,
+    p: PrincessPersonality,
 ) -> Vec<usize> {
     let me = state.active_player;
     let my_team = state
@@ -441,7 +619,7 @@ fn choose_movement_path_princess(
             continue;
         }
         let u = &state.units[ui as usize];
-        let opt_range = optimal_engagement_range(u);
+        let opt_range = (optimal_engagement_range(u) + p.range_bias).clamp(1.0, 16.0);
         let heat_cap = u.heat_capacity_with_water(&state.board);
         let arm_ratio = u.total_armor() as f32 / u.max_total_armor().max(1) as f32;
         let wounded = (1.0 - arm_ratio).clamp(0.0, 1.0);
@@ -480,11 +658,11 @@ fn choose_movement_path_princess(
 
                 let mut score = 0.0f32;
                 // Modest Pass-1 mobility signal (not double-counting TMM heavily since Pass 2 runs exact GATOR)
-                score += (0.85 + 0.75 * wounded) * tmm;
+                score += (p.tmm_weight + 0.75 * wounded) * tmm;
                 if woods == 1 {
-                    score += 2.6 + 1.4 * wounded;
+                    score += (2.6 + 1.4 * wounded) * p.cover_weight;
                 } else if woods >= 2 {
-                    score += 4.3 + 2.0 * wounded;
+                    score += (4.3 + 2.0 * wounded) * p.cover_weight;
                 }
                 if water == 1 && u.heat >= 5 {
                     score += 2.0; // Cool down in depth-1 water when warm
@@ -494,7 +672,7 @@ fn choose_movement_path_princess(
                 if psr_risk {
                     // Princess `fallShame`: scaled by approximate PSR failure probability
                     let p_fail = 1.0 - prob_2d6_gte(u.piloting as i32);
-                    score -= 10.0 * p_fail.max(0.25);
+                    score -= p.fall_shame * p_fail.max(0.25);
                 }
                 if ends_prone {
                     score -= 11.0;
@@ -503,7 +681,7 @@ fn choose_movement_path_princess(
                 // Jump / run heat discipline
                 let mv_heat = movement_heat(mode, hexes_moved);
                 if u.heat + mv_heat > heat_cap + 3 {
-                    score -= 0.85 * (u.heat + mv_heat - heat_cap) as f32;
+                    score -= 0.85 * p.heat_tolerance * (u.heat + mv_heat - heat_cap) as f32;
                 }
                 // Avoid map edges/corners so we aren't trapped without flanking space
                 let edge_x = dest.x.min(w_i16 - 1 - dest.x) as f32;
@@ -522,13 +700,13 @@ fn choose_movement_path_princess(
                     let avg_ally_d = sum_ally_d / other_allies.len() as f32;
                     if avg_ally_d > 6.5 {
                         // Don't split the lance and get defeated in detail
-                        score -= 0.55 * (avg_ally_d - 6.5);
+                        score -= 0.55 * p.herd_weight * (avg_ally_d - 6.5);
                     } else if (2.0..=6.0).contains(&avg_ally_d) {
-                        score += 0.75;
+                        score += 0.75 * p.herd_weight;
                     }
                     if min_ally_d <= 1.0 {
                         // Anti-crowding: leave maneuvering lanes open
-                        score -= 0.90;
+                        score -= p.anti_crowd_weight;
                     }
                 }
 
@@ -547,7 +725,7 @@ fn choose_movement_path_princess(
                         if is_focus {
                             d_focus = d;
                         }
-                        let prio = princess_target_priority(e) * if is_focus { 1.25 } else { 1.0 };
+                        let prio = princess_target_priority(e) * if is_focus { p.focus_fire_mult } else { 1.0 };
                         // Slightly stronger penalty for being TOO FAR than slightly inside opt_range
                         let diff = if d > opt_range {
                             (d - opt_range) * 1.25
@@ -670,7 +848,7 @@ fn choose_movement_path_princess(
             0
         };
 
-        let opt_range = optimal_engagement_range(orig_u);
+        let opt_range = (optimal_engagement_range(orig_u) + p.range_bias).clamp(1.0, 16.0);
         let arm_ratio = orig_u.total_armor() as f32 / orig_u.max_total_armor().max(1) as f32;
         let wounded = (1.0 - arm_ratio).clamp(0.0, 1.0);
         let tmm = crate::types::target_movement_modifier(
@@ -818,8 +996,8 @@ fn choose_movement_path_princess(
         }
 
         // Princess `bravery` * (firing + physical) - selfPreservation * incoming - hyperAggression * dist
-        let bravery_w = 1.40 - 0.30 * wounded;
-        let threat_w = 0.98 + 0.48 * wounded;
+        let bravery_w = (p.bravery_scale - 0.30 * wounded).max(0.40);
+        let threat_w = p.self_pres_scale + 0.48 * wounded;
         let success_prob = if leaf.psr_risk {
             prob_2d6_gte(orig_u.piloting as i32)
         } else {
@@ -834,7 +1012,7 @@ fn choose_movement_path_princess(
         let range_excess = (leaf.d_focus - opt_range).max(0.0);
         let aggression_pen = if range_excess > 1.5 {
             let damp = if best_offense >= 8.0 { 0.35 } else { 1.0 };
-            0.55 * damp * (range_excess - 1.0)
+            p.aggression_scale * damp * (range_excess - 1.0)
         } else {
             0.0
         };
@@ -857,6 +1035,7 @@ fn choose_firing_path_princess(
     tree: &ActionTree,
     rng: &mut impl RngSource,
     temperature: f32,
+    p: PrincessPersonality,
 ) -> Vec<usize> {
     let me = state.active_player;
     let my_team = state
@@ -877,6 +1056,7 @@ fn choose_firing_path_princess(
         .filter(|u| u.team == my_team && u.is_alive())
         .collect();
     let focus_id = select_team_focus_target(&allies_all, &enemies);
+    let p_focus_mult = (p.focus_fire_mult - 0.03).max(1.0);
 
     // Accumulate expected friendly damage ALREADY committed this firing phase per target_id
     let mut pending_dmg_by_target: Vec<(u32, f32)> = Vec::new();
@@ -930,19 +1110,27 @@ fn choose_firing_path_princess(
             .any(|b| !b.destroyed && !b.exploded && b.shots_left > 0);
 
         let su_group = tree.next_parent[su_idx];
-        for &tw_idx in &tree.valid_children(su_group, 0) {
-            if tree.action_type[tw_idx] == SubActionType::EndOrHoldFire as u8 {
+        let mut twist_entries: Vec<(Option<usize>, usize)> = Vec::new();
+        for &kid_idx in &tree.valid_children(su_group, 0) {
+            if tree.action_type[kid_idx] == SubActionType::EndOrHoldFire as u8 {
                 let hold_bonus = if base_heat - heat_cap >= 10.0 {
                     1.6
                 } else {
                     0.1
                 };
-                plans.push((hold_bonus, vec![su_idx, tw_idx]));
-                continue;
+                plans.push((hold_bonus, vec![su_idx, kid_idx]));
+            } else if tree.action_type[kid_idx] == SubActionType::DeclareFire as u8 {
+                let df_group = tree.next_parent[kid_idx];
+                for &tw_idx in &tree.valid_children(df_group, 0) {
+                    if tree.action_type[tw_idx] == SubActionType::TorsoTwist as u8 {
+                        twist_entries.push((Some(kid_idx), tw_idx));
+                    }
+                }
+            } else if tree.action_type[kid_idx] == SubActionType::TorsoTwist as u8 {
+                twist_entries.push((None, kid_idx));
             }
-            if tree.action_type[tw_idx] != SubActionType::TorsoTwist as u8 {
-                continue;
-            }
+        }
+        for (declare_opt, tw_idx) in twist_entries {
             let twist_val = match tree.payloads[tw_idx] {
                 ActionPayload::TorsoTwist { twist, .. } => twist,
                 _ => 0,
@@ -952,15 +1140,6 @@ fn choose_firing_path_princess(
 
             let tw_group = tree.next_parent[tw_idx];
             for &br_idx in &tree.valid_children(tw_group, 0) {
-                if tree.action_type[br_idx] == SubActionType::EndOrHoldFire as u8 {
-                    let hold_bonus = if base_heat - heat_cap >= 10.0 {
-                        1.6
-                    } else {
-                        0.1
-                    };
-                    plans.push((hold_bonus, vec![su_idx, tw_idx, br_idx]));
-                    continue;
-                }
                 if tree.action_type[br_idx] != SubActionType::SelectPrimaryTarget as u8 {
                     continue;
                 }
@@ -1025,11 +1204,11 @@ fn choose_firing_path_princess(
                             continue;
                         }
                         if tree.action_type[nid] == SubActionType::WeaponAssignTarget as u8 {
-                            let base_f = nid * 16;
-                            let p_hit = tree.action_x[base_f + 10];
-                            let exp_dmg = tree.action_x[base_f + 12] * 20.0;
-                            let ammo_ratio = tree.action_x[base_f + 14];
-                            let is_rear = tree.action_x[base_f + 15] > 0.5;
+                            let base_f = nid * ACTION_FEAT_DIM + ACTION_CONT_OFFSET;
+                            let p_hit = tree.action_x[base_f];
+                            let exp_dmg = tree.action_x[base_f + 2] * 20.0;
+                            let ammo_ratio = tree.action_x[base_f + 4];
+                            let is_rear = tree.action_x[base_f + 5] > 0.5;
                             let heat_cost = tree.weapon_heat_delta[nid];
                             let ti = tree.target_node_idx[nid];
                             let (tid, mut prio, exposed) =
@@ -1037,7 +1216,7 @@ fn choose_firing_path_princess(
                                     let t = &state.units[ti as usize];
                                     let mut p = princess_target_priority(t);
                                     if focus_id == Some(t.id) {
-                                        p *= 1.22;
+                                        p *= p_focus_mult;
                                     }
                                     // Focus fire onto targets allies already declared against!
                                     let ally_pdmg = pending_for(t.id);
@@ -1129,7 +1308,7 @@ fn choose_firing_path_princess(
                     if proj_end_heat >= 24.0 {
                         pen += 12.5 * (proj_end_heat - 23.0);
                     }
-                    pen
+                    pen * p.heat_tolerance
                 };
 
                 let mut chosen_nodes: Vec<Option<usize>> = vec![None; slots.len()];
@@ -1192,8 +1371,11 @@ fn choose_firing_path_princess(
                     }
                 }
 
-                let mut full_path = Vec::with_capacity(3 + slots.len());
+                let mut full_path = Vec::with_capacity(4 + slots.len());
                 full_path.push(su_idx);
+                if let Some(df_idx) = declare_opt {
+                    full_path.push(df_idx);
+                }
                 full_path.push(tw_idx);
                 full_path.push(br_idx);
 
@@ -1514,30 +1696,29 @@ fn choose_firing_path_legacy(
             .any(|b| !b.destroyed && !b.exploded && b.shots_left > 0);
 
         let su_group = tree.next_parent[su_idx];
-        for &tw_idx in &tree.valid_children(su_group, 0) {
-            if tree.action_type[tw_idx] == SubActionType::EndOrHoldFire as u8 {
+        let mut twist_entries: Vec<(Option<usize>, usize)> = Vec::new();
+        for &kid_idx in &tree.valid_children(su_group, 0) {
+            if tree.action_type[kid_idx] == SubActionType::EndOrHoldFire as u8 {
                 let hold_bonus = if base_heat - heat_cap >= 10.0 {
                     1.5
                 } else {
                     0.1
                 };
-                plans.push((hold_bonus, vec![su_idx, tw_idx]));
-                continue;
+                plans.push((hold_bonus, vec![su_idx, kid_idx]));
+            } else if tree.action_type[kid_idx] == SubActionType::DeclareFire as u8 {
+                let df_group = tree.next_parent[kid_idx];
+                for &tw_idx in &tree.valid_children(df_group, 0) {
+                    if tree.action_type[tw_idx] == SubActionType::TorsoTwist as u8 {
+                        twist_entries.push((Some(kid_idx), tw_idx));
+                    }
+                }
+            } else if tree.action_type[kid_idx] == SubActionType::TorsoTwist as u8 {
+                twist_entries.push((None, kid_idx));
             }
-            if tree.action_type[tw_idx] != SubActionType::TorsoTwist as u8 {
-                continue;
-            }
+        }
+        for (declare_opt, tw_idx) in twist_entries {
             let tw_group = tree.next_parent[tw_idx];
             for &br_idx in &tree.valid_children(tw_group, 0) {
-                if tree.action_type[br_idx] == SubActionType::EndOrHoldFire as u8 {
-                    let hold_bonus = if base_heat - heat_cap >= 10.0 {
-                        1.5
-                    } else {
-                        0.1
-                    };
-                    plans.push((hold_bonus, vec![su_idx, tw_idx, br_idx]));
-                    continue;
-                }
                 if tree.action_type[br_idx] != SubActionType::SelectPrimaryTarget as u8 {
                     continue;
                 }
@@ -1589,8 +1770,8 @@ fn choose_firing_path_legacy(
                             continue;
                         }
                         if tree.action_type[nid] == SubActionType::WeaponAssignTarget as u8 {
-                            let base_f = nid * 16;
-                            let exp_dmg = tree.action_x[base_f + 12] * 20.0;
+                            let base_f = nid * ACTION_FEAT_DIM + ACTION_CONT_OFFSET;
+                            let exp_dmg = tree.action_x[base_f + 2] * 20.0;
                             let heat_cost = tree.weapon_heat_delta[nid];
                             let ti = tree.target_node_idx[nid];
                             let prio = if ti >= 0 && (ti as usize) < state.units.len() {
@@ -1694,8 +1875,11 @@ fn choose_firing_path_legacy(
                     }
                 }
 
-                let mut full_path = Vec::with_capacity(3 + slots.len());
+                let mut full_path = Vec::with_capacity(4 + slots.len());
                 full_path.push(su_idx);
+                if let Some(df_idx) = declare_opt {
+                    full_path.push(df_idx);
+                }
                 full_path.push(tw_idx);
                 full_path.push(br_idx);
 
@@ -1775,10 +1959,10 @@ fn choose_physical_path(
                 if tree.action_type[pa_idx] != SubActionType::PhysicalAttack as u8 {
                     continue;
                 }
-                let base_f = pa_idx * 16;
-                let p_hit = tree.action_x[base_f + 10];
-                let exp_dmg = tree.action_x[base_f + 12] * 20.0;
-                let self_psr = tree.action_x[base_f + 13];
+                let base_f = pa_idx * ACTION_FEAT_DIM + ACTION_CONT_OFFSET;
+                let p_hit = tree.action_x[base_f];
+                let exp_dmg = tree.action_x[base_f + 2] * 20.0;
+                let self_psr = tree.action_x[base_f + 3];
                 let risk_pen = self_psr * (1.0 - p_hit) * 3.0;
                 // Successful kick forces enemy PSR (+0 mod -> ~28-42% fall chance for free damage!)
                 let enemy_psr_bonus = if use_princess && self_psr > 0.5 {

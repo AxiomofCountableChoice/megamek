@@ -94,6 +94,11 @@ public class RLBotClient extends BotClient {
         List<Entity> selectable = new java.util.ArrayList<>();
         for (Entity e : myUnits) {
             if (e.isSelectableThisTurn()) {
+                // Immobile/shutdown units only have a single legal no-op move; resolve immediately
+                // so they never pollute the ActionTree with depth-2 Pass nodes or steal healthy units' turns.
+                if (e.isImmobile()) {
+                    return new MovePath(game, e);
+                }
                 selectable.add(e);
             }
         }
@@ -106,6 +111,18 @@ public class RLBotClient extends BotClient {
             maskData.selectable_entities = dataPipeline.extractSelectableIndices(selectable);
             List<RLActionMask.RLPathMask> serializedMask = new java.util.ArrayList<>();
             List<MovePath> calculatedPaths = dataPipeline.buildMovementMask(selectable, serializedMask);
+            // If any selectable unit has zero valid paths, resolve its no-op move immediately
+            java.util.Set<Integer> unitsWithPaths = new java.util.HashSet<>();
+            for (MovePath mp : calculatedPaths) {
+                if (mp != null && mp.getEntity() != null) {
+                    unitsWithPaths.add(mp.getEntity().getId());
+                }
+            }
+            for (Entity e : selectable) {
+                if (!unitsWithPaths.contains(e.getId())) {
+                    return new MovePath(game, e);
+                }
+            }
             maskData.valid_paths = serializedMask;
 
             RLActionResponse response = dataPipeline.queryPython("MOVEMENT_INFERENCE", maskData, RLActionResponse.class);
@@ -137,6 +154,13 @@ public class RLBotClient extends BotClient {
                     return chosenPath;
                 }
             }
+            // Respect the selected entity on fallback instead of defaulting to selectable.get(0)
+            if (response != null && response.selected_entity_game_id != null) {
+                Entity sel = game.getEntity(response.selected_entity_game_id);
+                if (sel != null && selectable.contains(sel)) {
+                    return new MovePath(game, sel);
+                }
+            }
         } catch (Throwable t) {
             t.printStackTrace();
         }
@@ -147,6 +171,9 @@ public class RLBotClient extends BotClient {
 
     @Override
     protected MovePath continueMovementFor(Entity entity) {
+        if (entity == null || entity.isImmobile()) {
+            return new MovePath(game, entity);
+        }
         try {
             RLActionMask maskData = new RLActionMask();
             List<RLActionMask.RLPathMask> serializedMask = new java.util.ArrayList<>();
@@ -154,6 +181,9 @@ public class RLBotClient extends BotClient {
             singleList.add(entity);
             maskData.selectable_entities = dataPipeline.extractSelectableIndices(singleList);
             List<MovePath> calculatedPaths = dataPipeline.buildMovementMask(singleList, serializedMask);
+            if (calculatedPaths.isEmpty()) {
+                return new MovePath(game, entity);
+            }
             maskData.valid_paths = serializedMask;
 
             RLActionResponse response = dataPipeline.queryPython("MOVEMENT_INFERENCE", maskData, RLActionResponse.class);
@@ -222,6 +252,11 @@ public class RLBotClient extends BotClient {
             List<Entity> shooters = new java.util.ArrayList<>();
             for (Entity e : getEntitiesOwned()) {
                 if (e != null && e.isSelectableThisTurn() && !e.isDone()) {
+                    // Shutdown / unconscious units cannot fire; resolve immediately matching rust-sim eligibility
+                    if (e.isShutDown() || (e.getCrew() != null && e.getCrew().isUnconscious())) {
+                        sendAttackData(e.getId(), new Vector<>(0));
+                        return;
+                    }
                     shooters.add(e);
                 }
             }
@@ -233,7 +268,26 @@ public class RLBotClient extends BotClient {
 
             RLActionMask maskData = new RLActionMask();
             maskData.selectable_entities = dataPipeline.extractSelectableIndices(shooters);
-            maskData.valid_twists = dataPipeline.buildFiringMask(shooters);
+            List<RLActionMask.RLTwistMask> validTwists = dataPipeline.buildFiringMask(shooters);
+            // If any selectable unit has zero valid targets across all twists, hold fire immediately
+            // so no-target units never inject forced depth-2 Hold-Fire nodes alongside active shooters.
+            RLTensorBuilder.CanonicalRoster rosterCheck = dataPipeline.getCanonicalRoster();
+            if (rosterCheck != null) {
+                java.util.Set<Integer> idxWithShots = new java.util.HashSet<>();
+                for (RLActionMask.RLTwistMask tm : validTwists) {
+                    if (tm.source_entity_index != null && tm.valid_targets != null && !tm.valid_targets.isEmpty()) {
+                        idxWithShots.add(tm.source_entity_index);
+                    }
+                }
+                for (Entity e : shooters) {
+                    Integer ui = rosterCheck.indexByEntityId.get(e.getId());
+                    if (ui == null || !idxWithShots.contains(ui)) {
+                        sendAttackData(e.getId(), new Vector<>(0));
+                        return;
+                    }
+                }
+            }
+            maskData.valid_twists = validTwists;
 
             RLActionResponse response = dataPipeline.queryPython("WEAPON_INFERENCE", maskData, RLActionResponse.class, declaredAttacksTracker);
 
@@ -248,7 +302,7 @@ public class RLBotClient extends BotClient {
                     shooter = game.getEntity(response.selected_entity_game_id);
                 }
                 if (shooter == null && response.selected_entity_id != null) {
-                    RLV2TensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
+                    RLTensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
                     if (roster != null && response.selected_entity_id >= 0 && response.selected_entity_id < roster.units.size()) {
                         shooter = roster.units.get(response.selected_entity_id);
                     } else if (response.selected_entity_id >= 0 && response.selected_entity_id < game.getEntitiesVector().size()) {
@@ -265,7 +319,7 @@ public class RLBotClient extends BotClient {
                         actions.add(new megamek.common.actions.TorsoTwistAction(shooter.getId(), newFacing));
                     }
 
-                    RLV2TensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
+                    RLTensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
                     if (response.attacks != null) {
                         for (Object attObj : response.attacks) {
                             if (attObj == null) continue;
@@ -308,7 +362,7 @@ public class RLBotClient extends BotClient {
                                         if (weapon instanceof megamek.common.equipment.WeaponMounted) {
                                             megamek.common.equipment.WeaponMounted wm = (megamek.common.equipment.WeaponMounted) weapon;
                                             megamek.common.equipment.AmmoMounted switchedBin =
-                                                    RLV2TensorBuilder.ensureWeaponLoadedFromPool(actualShooter, wm);
+                                                    RLTensorBuilder.ensureWeaponLoadedFromPool(actualShooter, wm);
                                             if (switchedBin != null) {
                                                 sendAmmoChange(actualShooter.getId(), localWeaponId,
                                                         actualShooter.getEquipmentNum(switchedBin), 0);
@@ -390,7 +444,7 @@ public class RLBotClient extends BotClient {
             RLActionResponse response = dataPipeline.queryPython("PHYSICAL_INFERENCE", maskData, RLActionResponse.class);
             
             if (response != null) {
-                RLV2TensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
+                RLTensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
                 Entity shooter = null;
                 if (response.selected_entity_game_id != null) {
                     shooter = game.getEntity(response.selected_entity_game_id);

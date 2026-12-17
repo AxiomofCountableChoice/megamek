@@ -1263,12 +1263,12 @@ def test_monte_carlo_50k_combat_distribution_parity(assets):
 
 @pytest.mark.bisimulation
 @pytest.mark.skipif(not _has_rust_sim_rules(), reason="Phase 2 rust-sim rules not implemented yet")
-def test_env_v2_schema_contract_and_replay_export(assets, tmp_path: Path):
-    """Layer 3: Verify BattleTechEnv & VecBattleTechEnv match schema/v2_schema.json & export HTML replay."""
+def test_env_schema_contract_and_replay_export(assets, tmp_path: Path):
+    """Layer 3: Verify BattleTechEnv & VecBattleTechEnv match schema/state_schema.json & export HTML replay."""
     import rust_sim  # type: ignore
     from render_game_state import generate_rust_replay_html
 
-    schema = json.loads((REPO_ROOT / "schema" / "v2_schema.json").read_text(encoding="utf-8"))
+    schema = json.loads((REPO_ROOT / "schema" / "state_schema.json").read_text(encoding="utf-8"))
     assert rust_sim.schema_version() == schema["schema_version"]
 
     expected_edges = {

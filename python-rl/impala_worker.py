@@ -111,8 +111,8 @@ class ImpalaWorker:
                         env_reward = next_payload.get("reward", 0.0) if next_payload else 0.0
                         rew_comps = next_payload.get("reward_components", {}) if next_payload else {}
                         reward_bv = rew_comps.get("bv", 0.0)
+                        reward_kill = rew_comps.get("kill", 0.0)
                         reward_vp = rew_comps.get("vp", 0.0)
-                        reward_tp = rew_comps.get("tp", 0.0)
 
                         reward = env_reward
                         episode_reward += reward
@@ -126,8 +126,8 @@ class ImpalaWorker:
                             "reward": reward,
                             "env_reward": env_reward,
                             "reward_bv": reward_bv,
+                            "reward_kill": reward_kill,
                             "reward_vp": reward_vp,
-                            "reward_tp": reward_tp,
                         })
 
                         state_graph = next_state
@@ -154,8 +154,8 @@ class ImpalaWorker:
                                 "reward": 0.0,
                                 "env_reward": 0.0,
                                 "reward_bv": 0.0,
+                                "reward_kill": 0.0,
                                 "reward_vp": 0.0,
-                                "reward_tp": 0.0,
                                 "is_terminal": True
                             })
                         break
@@ -237,7 +237,7 @@ if __name__ == "__main__":
     temp_logger = setup_logger(f"Worker {args.port}")
     temp_logger.info(f"Initializing IMPALA Worker on {device}...")
     
-    agent = MegaMekAgent(hidden_dim=128, ensemble_size=8).to(device)
+    agent = MegaMekAgent(hidden_dim=128).to(device)
     
     # Try to bootstrap from BC initially if impala_latest doesn't exist
     bc_model_path = os.path.join("model_objects", "bc_agent.pt")

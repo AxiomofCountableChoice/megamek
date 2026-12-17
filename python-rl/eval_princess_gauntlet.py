@@ -1,9 +1,10 @@
 """
-Phase 4 Live Headless MegaMek Princess Gauntlet Evaluator & Interactive HTML Replay Exporter.
+Live Headless MegaMek Princess Gauntlet Evaluator & Interactive HTML Replay Exporter.
 
-Evaluates a trained `v2.1` `MegaMekAgent` directly against live MegaMek Princess over TCP
-MessagePack using the native Java `RLV2TensorBuilder` -> Python `StateParser` bridge with
-ZERO runtime dependency on `rust-sim` (unless `--verify-parity` is explicitly requested).
+Evaluates a trained `MegaMekAgent` (or Product-of-Experts ensemble) directly against live
+MegaMek Princess over TCP MessagePack using the native Java `RLTensorBuilder` -> Python
+`StateParser` bridge with ZERO runtime dependency on `rust-sim` (unless `--verify-parity`
+is explicitly requested).
 
 Features:
   - Clean official 16x17 `.board` files via `-board` (or `-randomMap`), mirrored lance pairs
@@ -15,7 +16,7 @@ Features:
     torso-twist & heat discipline metrics, and zero-error bridge accounting.
   - Optional standalone interactive HTML replay export (`--export-replay`) featuring the SVG hex
     map, facing/torso-twist indicators, firing arcs, real MegaMek combat reports, unit HUD cards,
-    and an interactive Critic `V(s) +/- 2 sigma` epistemic uncertainty trajectory chart.
+    and an interactive Critic `V(s)` trajectory chart.
 """
 
 from __future__ import annotations
@@ -49,7 +50,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from env import MegaMekEnvironment
 from models.agent import MegaMekAgent
-from train_v2 import default_training_assets, load_checkpoint
+from training.common import default_training_assets, load_checkpoint
+from training.ensemble import EnsembleMegaMekAgent
 
 
 # ---------------------------------------------------------------------------
@@ -121,12 +123,23 @@ def terminate_proc_group(proc: Optional[subprocess.Popen]) -> None:
 # ---------------------------------------------------------------------------
 
 
+PRINCESS_PROFILES: Tuple[str, ...] = (
+    "DEFAULT",
+    "RUTHLESS",
+    "BERSERK",
+    "CAUTIOUS_SNIPER",
+    "COHESIVE_LANCE",
+    "PIRATE",
+)
+
+
 @dataclass
 class MatchSpec:
     match_idx: int
     board_path: Optional[str]
     p1_mechs: List[str]
     p2_mechs: List[str]
+    princess_profile: str = "DEFAULT"
 
 
 @dataclass
@@ -147,6 +160,7 @@ class MatchResult:
     initial_bv2: float
     surviving_bv_ratio_p1: float
     surviving_bv_ratio_p2: float
+    princess_profile: str = "DEFAULT"
     latencies_ms: List[float] = field(default_factory=list)
     firing_turns: int = 0
     nonzero_twists: int = 0
@@ -162,11 +176,14 @@ def build_match_schedule(
     team_size: int,
     preset: str,
     random_map: bool,
+    princess_profile: str = "DEFAULT",
+    vary_princess: bool = False,
+    start_match: int = 0,
 ) -> List[MatchSpec]:
     boards, mechs = default_training_assets(preset)
     assert len(mechs) >= 2 * team_size, f"Preset '{preset}' needs >= {2 * team_size} mechs, has {len(mechs)}"
 
-    # Create balanced paired rosters (match 2k = A vs B, match 2k+1 = B vs A on same board!)
+    # Create BV-balanced paired rosters (match 2k = A vs B, match 2k+1 = B vs A on identical board & Princess profile!)
     pairs: List[Tuple[List[str], List[str]]] = []
     if team_size == 1:
         # Classic balanced 1v1 duels (each pair closely matched in BV)
@@ -185,17 +202,56 @@ def build_match_schedule(
         ]
         if len(mechs) >= 8:
             pairs.append(([mechs[4], mechs[6]], [mechs[7], mechs[5]]))
+    elif team_size == 3:
+        # Balanced 3v3 lances
+        if len(mechs) >= 12:
+            pairs = [
+                ([mechs[7], mechs[2], mechs[1]], [mechs[5], mechs[3], mechs[6]]),
+                ([mechs[4], mechs[0], mechs[11]], [mechs[9], mechs[10], mechs[6]]),
+                ([mechs[8], mechs[1], mechs[11]], [mechs[5], mechs[10], mechs[0]]),
+            ]
+        else:
+            pairs = [
+                ([mechs[4], mechs[0], mechs[6]], [mechs[5], mechs[7], mechs[1]]),
+                ([mechs[7], mechs[2], mechs[1]], [mechs[5], mechs[3], mechs[6]]),
+            ]
     else:
-        # 4v4 company-scale lances
-        pairs = [
-            (mechs[:4], mechs[4:8]),
-            ([mechs[0], mechs[2], mechs[5], mechs[6]], [mechs[1], mechs[3], mechs[4], mechs[7]]),
-        ]
+        # 4v4 lance-on-lance pairings (all pairs within ~0.1% - 1.6% BV before mirroring!)
+        if len(mechs) >= 12:
+            pairs = [
+                # Pair 0: WHM+CPLT+WVR+JR7 (4674) vs AWS+HBK+SHD+CN9 (4655)
+                ([mechs[7], mechs[5], mechs[2], mechs[6]], [mechs[4], mechs[0], mechs[3], mechs[1]]),
+                # Pair 1: AS7+GRF+HBK+PNT (4979) vs AWS+TDR+WVR+CN9 (4986)
+                ([mechs[8], mechs[10], mechs[0], mechs[11]], [mechs[4], mechs[9], mechs[2], mechs[1]]),
+                # Pair 2: CPLT+TDR+SHD+JR7 (4673) vs WHM+GRF+WVR+CN9 (4617)
+                ([mechs[5], mechs[9], mechs[3], mechs[6]], [mechs[7], mechs[10], mechs[2], mechs[1]]),
+                # Pair 3: AS7+TDR+CN9+JR7 (5052) vs AWS+CPLT+WHM+PNT (5072)
+                ([mechs[8], mechs[9], mechs[1], mechs[6]], [mechs[4], mechs[5], mechs[7], mechs[11]]),
+                # Pair 4: GRF+WVR+HBK+PNT (4183) vs TDR+SHD+CN9+JR7 (4219)
+                ([mechs[10], mechs[2], mechs[0], mechs[11]], [mechs[9], mechs[3], mechs[1], mechs[6]]),
+                # Pair 5: AWS+WHM+SHD+PNT (4737) vs CPLT+GRF+HBK+WVR (4813)
+                ([mechs[4], mechs[7], mechs[3], mechs[11]], [mechs[5], mechs[10], mechs[0], mechs[2]]),
+            ]
+        else:
+            pairs = [
+                # Pair 0: WHM+CPLT+WVR+JR7 (4674) vs AWS+HBK+SHD+CN9 (4655)
+                ([mechs[7], mechs[5], mechs[2], mechs[6]], [mechs[4], mechs[0], mechs[3], mechs[1]]),
+                # Pair 1: AWS+WVR+SHD+JR7 (4645) vs CPLT+WHM+HBK+CN9 (4684)
+                ([mechs[4], mechs[2], mechs[3], mechs[6]], [mechs[5], mechs[7], mechs[0], mechs[1]]),
+            ]
 
     schedule: List[MatchSpec] = []
-    for i in range(num_matches):
-        pair_idx = (i // 2) % len(pairs)
-        board_idx = (i // 2) % len(boards)
+    for offset in range(num_matches):
+        i = start_match + offset
+        pair_num = i // 2
+        profile = (
+            PRINCESS_PROFILES[pair_num % len(PRINCESS_PROFILES)]
+            if vary_princess
+            else princess_profile.upper()
+        )
+        # Decorrelate lance pairs from Princess profiles across cycles
+        pair_idx = (pair_num + pair_num // len(PRINCESS_PROFILES)) % len(pairs)
+        board_idx = pair_num % len(boards)
         a_team, b_team = pairs[pair_idx]
         if i % 2 == 0:
             p1, p2 = list(a_team), list(b_team)
@@ -207,19 +263,20 @@ def build_match_schedule(
                 board_path=None if random_map else boards[board_idx],
                 p1_mechs=p1,
                 p2_mechs=p2,
+                princess_profile=profile,
             )
         )
     return schedule
 
 
 # ---------------------------------------------------------------------------
-# Single-Pass Neural Inference with Critic Uncertainty Capture
+# Single-Pass Neural Inference with Value Trajectory Capture
 # ---------------------------------------------------------------------------
 
 
 @torch.no_grad()
 def run_agent_step(
-    agent: MegaMekAgent,
+    agent: Any,
     state_graph,
     deterministic: bool,
     beam_width: int,
@@ -238,28 +295,31 @@ def run_agent_step(
             torch.cuda.synchronize(device)
         t0 = time.perf_counter()
 
-        z, memory, x_dict = agent.encoder(g)
-        v_mean_t, v_var_t = agent.compute_values(z)
-        v_mean = float(v_mean_t.squeeze().item())
-        v_std = float(math.sqrt(max(0.0, float(v_var_t.squeeze().item()))))
-
-        if (
-            "action" not in g.node_types
-            or g["action"].x is None
-            or g["action"].x.size(0) == 0
-        ):
-            action_dict = {"selected_entity_id": -1, "selected_path_index": -1}
-            lp = 0.0
+        if isinstance(agent, EnsembleMegaMekAgent):
+            action_dict, v_mean, v_std, lp = agent.infer_step(g, deterministic, beam_width)
         else:
-            e_actions = agent.actor_pointer.compute_action_embeddings(x_dict, g)
-            seq, lp = agent._sample_agnostic_trajectory(
-                memory,
-                e_actions,
-                g,
-                deterministic=deterministic,
-                beam_width=beam_width,
-            )
-            action_dict = agent._decode_trajectory(g, seq)
+            memory, x_dict = agent.encoder(g)
+            v_mean_t = agent.compute_values(memory)
+            v_mean = float(v_mean_t.squeeze().item())
+            v_std = 0.0
+
+            if (
+                "action" not in g.node_types
+                or g["action"].x is None
+                or g["action"].x.size(0) == 0
+            ):
+                action_dict = {"selected_entity_id": -1, "selected_path_index": -1}
+                lp = 0.0
+            else:
+                e_actions = agent.actor_pointer.compute_action_embeddings(x_dict, g)
+                seq, lp = agent._sample_agnostic_trajectory(
+                    memory,
+                    e_actions,
+                    g,
+                    deterministic=deterministic,
+                    beam_width=beam_width,
+                )
+                action_dict = agent._decode_trajectory(g, seq)
 
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -406,7 +466,7 @@ def export_live_megamek_replay_html(
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Live MegaMek v2.1 Policy vs. Princess — Interactive Replay</title>
+  <title>Live MegaMek RL Policy vs. Princess — Interactive Replay</title>
   <style>
     * {{ box-sizing: border-box; }}
     body {{ font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; height: 100vh; margin: 0; background: #111419; color: #e2e8f0; }}
@@ -457,7 +517,7 @@ def export_live_megamek_replay_html(
 <body>
   <div id="header">
     <div>
-      <strong>Live MegaMek v2.1 RL vs. Princess</strong>
+      <strong>Live MegaMek RL vs. Princess</strong>
       <span id="meta-banner" style="margin-left: 10px; color: #94a3b8; font-size: 12.5px;"></span>
     </div>
     <div id="controls">
@@ -475,7 +535,7 @@ def export_live_megamek_replay_html(
     <div id="sidebar">
       <div class="panel">
         <div class="panel-title">
-          <span>8-Head Bootstrapped Critic V(s) &plusmn; 2&sigma;</span>
+          <span>Attention-Pooled Critic V(s)</span>
           <span id="critic-readout" style="color: #38bdf8; font-family: monospace;"></span>
         </div>
         <svg id="critic-svg" viewBox="0 0 410 110"></svg>
@@ -649,7 +709,7 @@ def export_live_megamek_replay_html(
       scrubber.value = cur;
       document.getElementById("step-label").textContent = `${{cur}} / ${{FRAMES.length - 1}}`;
       document.getElementById("meta-banner").textContent =
-        `Board: ${{DATA.board_name}} | Outcome: ${{DATA.outcome}} | Rnd ${{fr.round}} | ${{fr.phase}} | Beam=${{DATA.beam_width}} (${{DATA.device}})`;
+        `Board: ${{DATA.board_name}} | Princess: ${{DATA.princess_profile || "DEFAULT"}} | Outcome: ${{DATA.outcome}} | Rnd ${{fr.round}} | ${{fr.phase}} | Beam=${{DATA.beam_width}} (${{DATA.device}})`;
       document.getElementById("critic-readout").textContent =
         `V=${{fr.v_mean >= 0 ? "+" : ""}}${{fr.v_mean.toFixed(3)}}  2\u03c3=\u00b1${{(2 * fr.v_std).toFixed(3)}}`;
       document.getElementById("latency-readout").textContent = `${{fr.latency_ms.toFixed(1)}} ms`;
@@ -863,6 +923,7 @@ def run_single_megamek_match(
         "-autogen",
         "-p1meks", ",".join(spec.p1_mechs),
         "-p2meks", ",".join(spec.p2_mechs),
+        "-princessProfile", spec.princess_profile,
         "-maxRounds", str(max_rounds),
     ]
     if spec.board_path:
@@ -992,7 +1053,7 @@ def run_single_megamek_match(
                 ctx_p = str(payload.get("context", ""))
                 ph_p = "MOVEMENT" if ctx_p.startswith("MOVEMENT") else ("FIRING" if ctx_p.startswith("WEAPON") else "PHYSICAL")
                 init_me = bool(payload.get("initiative_winner_is_me", False))
-                rust_obs = rust_sim_mod.extract_v2_obs_from_parity_json(
+                rust_obs = rust_sim_mod.extract_obs_from_parity_json(
                     spec.board_path,
                     board_w,
                     board_h,
@@ -1118,6 +1179,7 @@ def run_single_megamek_match(
             initial_bv2=init_bv2,
             surviving_bv_ratio_p1=r_p1,
             surviving_bv_ratio_p2=r_p2,
+            princess_profile=spec.princess_profile,
             latencies_ms=latencies,
             firing_turns=firing_turns,
             nonzero_twists=nonzero_twists,
@@ -1131,6 +1193,7 @@ def run_single_megamek_match(
         if record_replay and replay_frames:
             replay_bundle = {
                 "board_name": board_name,
+                "princess_profile": spec.princess_profile,
                 "width": board_w,
                 "height": board_h,
                 "hex_nodes": topo_payload.get("hex_nodes") or [],
@@ -1162,6 +1225,7 @@ def run_single_megamek_match(
             initial_bv2=float(last_rewards.get("initial_bv2", 0.0)),
             surviving_bv_ratio_p1=last_gc_bv[0],
             surviving_bv_ratio_p2=last_gc_bv[1],
+            princess_profile=spec.princess_profile,
             latencies_ms=latencies,
             firing_turns=firing_turns,
             nonzero_twists=nonzero_twists,
@@ -1191,21 +1255,34 @@ def run_single_megamek_match(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Evaluate v2.1 MegaMekAgent directly against live headless MegaMek Princess."
+        description="Evaluate MegaMekAgent directly against live headless MegaMek Princess."
     )
-    parser.add_argument("--checkpoint", type=Path, required=True, help="Path to v2.1 (or v2.0) .pt checkpoint")
-    parser.add_argument("--preset", choices=["fast", "standard"], default="fast")
-    parser.add_argument("--team-size", type=int, choices=[1, 2, 4], default=2)
+    parser.add_argument("--checkpoint", type=Path, required=True, help="Path to .pt checkpoint")
+    parser.add_argument("--ensemble-ckpts", type=str, default=None, help="Optional comma-separated extra checkpoints for Product-of-Experts ensemble")
+    parser.add_argument("--preset", choices=["fast", "standard", "extended"], default="fast")
+    parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4], default=2)
     parser.add_argument("--matches", type=int, default=6)
+    parser.add_argument("--start-match", type=int, default=0, help="Starting global match index for multi-wave gauntlets")
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--stochastic", action="store_true", help="Sample stochastically instead of deterministic beam search")
     parser.add_argument("--beam-width", type=int, default=3, help="Beam search width (1 = greedy, 3 = recommended)")
+    parser.add_argument(
+        "--princess-profile",
+        type=str,
+        default="DEFAULT",
+        help="Princess BehaviorSettings profile (DEFAULT, RUTHLESS, BERSERK, CAUTIOUS_SNIPER, COHESIVE_LANCE, PIRATE)",
+    )
+    parser.add_argument(
+        "--vary-princess",
+        action="store_true",
+        help="Cycle mirrored lance pairs across all 6 authentic Princess BehaviorSettings profiles",
+    )
     parser.add_argument("--base-port", type=int, default=24000)
     parser.add_argument("--timeout", type=float, default=240.0, help="Per-match timeout seconds")
     parser.add_argument("--max-rounds", type=int, default=30)
     parser.add_argument("--random-map", action="store_true", help="Use MegaMek random maps instead of official 16x17 boards")
-    parser.add_argument("--export-replay", type=Path, default=None, help="Save interactive HTML replay of Match 0")
+    parser.add_argument("--export-replay", type=Path, default=None, help="Save interactive HTML replay of best match")
     parser.add_argument("--verify-parity", action="store_true", help="Assert live atol=1e-6 parity against rust-sim")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON summary output path")
     args = parser.parse_args()
@@ -1219,17 +1296,35 @@ def main() -> None:
         torch.set_num_threads(min(4, max(1, (os.cpu_count() or 4) // max(1, args.workers))))
     deterministic = not args.stochastic
 
-    agent, ckpt = load_checkpoint(args.checkpoint, device=device, allow_v20_expand=True)
+    agent, ckpt = load_checkpoint(args.checkpoint, device=device)
     agent.eval()
+    if args.ensemble_ckpts:
+        members = [agent]
+        for extra_p in [Path(x.strip()) for x in args.ensemble_ckpts.split(",") if x.strip()]:
+            m_ag, _ = load_checkpoint(extra_p, device=device)
+            m_ag.eval()
+            members.append(m_ag)
+        agent = EnsembleMegaMekAgent(members)
+        print(f"Loaded Product-of-Experts Ensemble ({len(members)} models)", flush=True)
 
-    schedule = build_match_schedule(args.matches, args.team_size, args.preset, args.random_map)
+    schedule = build_match_schedule(
+        args.matches,
+        args.team_size,
+        args.preset,
+        args.random_map,
+        princess_profile=args.princess_profile,
+        vary_princess=args.vary_princess,
+        start_match=args.start_match,
+    )
+    prof_desc = "VARIED(6)" if args.vary_princess else args.princess_profile.upper()
     print(
-        f"=== Live MegaMek Princess Gauntlet ({args.team_size}v{args.team_size}, {args.matches} matches, "
+        f"=== Live MegaMek Princess Gauntlet ({args.team_size}v{args.team_size}, {args.matches} matches "
+        f"[idx {args.start_match}..{args.start_match + args.matches - 1}], princess={prof_desc}, preset={args.preset}, "
         f"workers={args.workers}, device={device}, det={deterministic}, beam={args.beam_width}, "
         f"max_rounds={args.max_rounds}, verify_parity={args.verify_parity}) ===",
         flush=True,
     )
-    print(f"Checkpoint: {args.checkpoint} (schema=v2.1, hgt_stages={ckpt.get('hgt_stages', [4, 2])})", flush=True)
+    print(f"Checkpoint: {args.checkpoint} (schema={ckpt.get('schema_version', '1.0')}, hgt_stages={ckpt.get('hgt_stages', [4, 2])})", flush=True)
 
     infer_lock = threading.Lock()
     port_lock = threading.Lock()
@@ -1268,7 +1363,7 @@ def main() -> None:
                 recorded_replays.append((res, rep_bundle))
             p50_m = float(np.median(res.latencies_ms)) if res.latencies_ms else 0.0
             print(
-                f"  [Match {res.match_idx:02d}] {res.outcome:8s} | {res.board_name:28s} | "
+                f"  [Match {res.match_idx:02d}] {res.outcome:8s} | {res.princess_profile:15s} | {res.board_name:28s} | "
                 f"Rnd={res.rounds_played:2d} Turns={res.rl_turns:3d} | "
                 f"BV% {res.surviving_bv_ratio_p1*100:5.1f}% vs {res.surviving_bv_ratio_p2*100:5.1f}% | "
                 f"p50={p50_m:5.1f}ms | {res.wall_seconds:5.1f}s"
@@ -1327,6 +1422,30 @@ def main() -> None:
     mean_rnds = float(np.mean([r.rounds_played for r in valid])) if valid else 0.0
     total_wall = time.perf_counter() - t_all
 
+    # Per-Princess-profile breakdown
+    by_profile: Dict[str, Dict[str, Any]] = {}
+    for r in valid:
+        entry = by_profile.setdefault(
+            r.princess_profile,
+            {"n": 0, "wins": 0, "adj_wins": 0, "draws": 0, "adj_losses": 0, "losses": 0, "score": 0.0},
+        )
+        entry["n"] += 1
+        if r.outcome == "WIN":
+            entry["wins"] += 1
+            entry["score"] += 1.0
+        elif r.outcome == "ADJ_WIN":
+            entry["adj_wins"] += 1
+            entry["score"] += 1.0
+        elif r.outcome == "DRAW":
+            entry["draws"] += 1
+            entry["score"] += 0.5
+        elif r.outcome == "ADJ_LOSS":
+            entry["adj_losses"] += 1
+        elif r.outcome == "LOSS":
+            entry["losses"] += 1
+    for p_name, entry in by_profile.items():
+        entry["wr"] = entry["score"] / max(1, entry["n"])
+
     print("\n" + "=" * 88)
     print(f"GAUNTLET SUMMARY ({n_valid}/{len(results)} completed, {len(errors)} bridge errors, {total_wall:.1f}s wall)")
     print(
@@ -1335,6 +1454,12 @@ def main() -> None:
     print(
         f"  Effective WR : {eff_wr*100:.1f}%  [95% Wilson CI: {ci_lo*100:.1f}% .. {ci_hi*100:.1f}%]"
     )
+    if by_profile:
+        prof_parts = [
+            f"{k}={v['score']:.1f}/{v['n']} ({v['wr']*100:.0f}%)"
+            for k, v in sorted(by_profile.items())
+        ]
+        print(f"  By Princess  : " + " | ".join(prof_parts))
     print(
         f"  Surviving BV : RL Agent {mean_bv1*100:.1f}% vs Princess {mean_bv2*100:.1f}% "
         f"(ratio={mean_bv1/max(mean_bv2, 1e-4):.2f}x) | Mean Rounds: {mean_rnds:.1f}"
@@ -1355,6 +1480,8 @@ def main() -> None:
         "checkpoint": str(args.checkpoint),
         "team_size": args.team_size,
         "preset": args.preset,
+        "princess_profile": prof_desc,
+        "start_match": args.start_match,
         "matches_requested": args.matches,
         "matches_completed": n_valid,
         "bridge_errors": len(errors),
@@ -1368,6 +1495,7 @@ def main() -> None:
         "raw_losses": raw_losses,
         "effective_win_rate": eff_wr,
         "wilson_ci_95": [ci_lo, ci_hi],
+        "by_princess_profile": by_profile,
         "mean_surviving_bv_p1": mean_bv1,
         "mean_surviving_bv_p2": mean_bv2,
         "mean_rounds": mean_rnds,

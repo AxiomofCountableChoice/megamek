@@ -1,6 +1,7 @@
-//! Frozen v2.1 `StateGraph` (hex:16, unit:66, weapon:14, global_context:14, 28 bidirectional HGT
-//! edge types) and Canonical Weapon-Ordered `ActionTree` (`action.x: 16`, 3-slot node bindings,
-//! `last_primary_capable_slot` + TW p. 109 bijection guard, dynamic heat metadata) matching `schema/v2_schema.json`.
+//! Canonical `StateGraph` (hex:16, unit:66, weapon:14, global_context:12, 28 bidirectional HGT
+//! edge types) and Canonical Weapon-Ordered `ActionTree` (`action.x: 17`, 11 sub-actions incl.
+//! `DECLARE_FIRE`, 3-slot node bindings, `last_primary_capable_slot` + TW p. 109 bijection guard,
+//! dynamic heat metadata) matching `schema/state_schema.json`.
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -22,11 +23,12 @@ use crate::unit::Unit;
 pub const HEX_FEAT_DIM: usize = 16;
 pub const UNIT_FEAT_DIM: usize = 66;
 pub const WEAPON_FEAT_DIM: usize = 14;
-pub const GLOBAL_CTX_DIM: usize = 14;
-pub const ACTION_FEAT_DIM: usize = 16;
+pub const GLOBAL_CTX_DIM: usize = 12;
+pub const ACTION_CONT_OFFSET: usize = 11;
+pub const ACTION_FEAT_DIM: usize = 17;
 pub const NUM_EDGE_TYPES: usize = 28;
 
-/// Canonical 28 bidirectional HGT edge names matching `schema/v2_schema.json:134-163`.
+/// Canonical 28 bidirectional HGT edge names matching `schema/state_schema.json`.
 pub const EDGE_TYPE_NAMES: [&str; NUM_EDGE_TYPES] = [
     "hex__hexAdj_0__hex",
     "hex__hexAdj_1__hex",
@@ -58,7 +60,7 @@ pub const EDGE_TYPE_NAMES: [&str; NUM_EDGE_TYPES] = [
     "hex__providesCoverAgainst__unit",
 ];
 
-/// Sub-action type IDs (`0..=9`) matching `schema/v2_schema.json:178-249`.
+/// Sub-action type IDs (`0..=10`) matching `schema/state_schema.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SubActionType {
@@ -72,6 +74,7 @@ pub enum SubActionType {
     SelectPhysicalTarget = 7,
     PhysicalAttack = 8,
     EndOrHoldFire = 9,
+    DeclareFire = 10,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +124,9 @@ pub enum ActionPayload {
         kind: PhysicalKind,
     },
     EndOrHoldFire {
+        unit_id: u32,
+    },
+    DeclareFire {
         unit_id: u32,
     },
 }
@@ -188,7 +194,7 @@ pub struct ActionTree {
     pub parent_idx: Vec<i32>,
     /// Group ID to transition to if selected (`-2` = terminal macro action).
     pub next_parent: Vec<i32>,
-    /// 3-slot node bindings (`schema/v2_schema.json:173`)
+    /// 3-slot node bindings (`schema/state_schema.json`)
     pub source_unit_idx: Vec<i32>,
     pub target_node_idx: Vec<i32>,
     /// `0=none, 1=hex, 2=unit`
@@ -247,7 +253,7 @@ impl ActionTree {
         self.num_nodes += 1;
         let mut feat = [0.0f32; ACTION_FEAT_DIM];
         feat[atype as usize] = 1.0;
-        feat[10..16].copy_from_slice(&cont);
+        feat[ACTION_CONT_OFFSET..ACTION_FEAT_DIM].copy_from_slice(&cont);
         self.action_x.extend_from_slice(&feat);
         self.action_type.push(atype as u8);
         self.parent_idx.push(parent_idx);
@@ -323,6 +329,10 @@ impl ActionTree {
                         ends_prone: *ends_prone,
                         psr_risk: *psr_risk,
                     });
+                }
+                ActionPayload::DeclareFire { unit_id: uid } => {
+                    unit_id = Some(*uid);
+                    is_firing = true;
                 }
                 ActionPayload::TorsoTwist { unit_id: uid, twist: tw } => {
                     unit_id = Some(*uid);
@@ -743,7 +753,7 @@ pub fn build_graph_and_action_tree(
         }
     }
 
-    // Global context (14 dims, schema/v2_schema.json:116-132)
+    // Global context (12 dims, schema/state_schema.json)
     let cur_bv = state.team_surviving_bv();
     let total_init_bv = (state.initial_team_bv[0] + state.initial_team_bv[1]).max(1.0);
     let my_idx = (perspective_player as usize).min(1);
@@ -767,10 +777,8 @@ pub fn build_graph_and_action_tree(
         cur_bv[en_idx] / total_init_bv,                             // 7: bv2_norm
         0.0,                                                        // 8: vp1
         0.0,                                                        // 9: vp2
-        0.0,                                                        // 10: tp1_norm
-        0.0,                                                        // 11: tp2_norm
-        w as f32 / 32.0,                                            // 12: board_width_norm
-        h as f32 / 34.0,                                            // 13: board_height_norm
+        w as f32 / 32.0,                                            // 10: board_width_norm
+        h as f32 / 34.0,                                            // 11: board_height_norm
     ];
 
     // Canonically sort all dynamic edge lists `(src, dst)` for exact element-wise Layer 4 parity
@@ -964,13 +972,12 @@ fn build_action_tree_internal(
                     .map(|(i, _)| i)
                     .collect();
 
+                // Precompute valid twists (only twists with >= 1 enemy reachable at to_hit <= 12)
+                let mut valid_twists: Vec<(i8, Unit, Vec<(usize, Vec<usize>, f32)>)> = Vec::new();
                 for &tw in twists {
-                    // Temporarily compute unit with twisted secondary facing
                     let mut twisted = u.clone();
                     twisted.secondary_facing = u.facing.rotate(tw);
 
-                    // Precompute valid to-hit table for every (weapon_idx, enemy_idx) as primary AND secondary
-                    // Only create TORSO_TWIST branch if at least 1 primary target has >= 1 valid weapon!
                     let mut primary_capable: Vec<(usize, Vec<usize>, f32)> = Vec::new();
                     for &ei in &enemy_indices {
                         let enemy = &state.units[ei];
@@ -991,14 +998,37 @@ fn build_action_tree_internal(
                         }
                     }
 
-                    if primary_capable.is_empty() {
-                        continue;
+                    if !primary_capable.is_empty() {
+                        valid_twists.push((tw, twisted, primary_capable));
                     }
+                }
 
+                // Emit single binary DECLARE_FIRE sibling under SELECT_UNIT iff >= 1 valid twist exists
+                if valid_twists.is_empty() {
+                    continue;
+                }
+                let declare_node = tree.push_node(
+                    SubActionType::DeclareFire,
+                    [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    u_node,
+                    -1,
+                    ui as i32,
+                    -1,
+                    0,
+                    -1,
+                    0.0,
+                    -1,
+                    false,
+                    false,
+                    ActionPayload::DeclareFire { unit_id: u.id },
+                );
+                tree.next_parent[declare_node as usize] = declare_node;
+
+                for (tw, twisted, primary_capable) in valid_twists {
                     let tw_node = tree.push_node(
                         SubActionType::TorsoTwist,
                         [tw as f32, 0.0, 0.0, 0.0, 0.0, 0.0],
-                        u_node,
+                        declare_node,
                         -1,
                         ui as i32,
                         -1,

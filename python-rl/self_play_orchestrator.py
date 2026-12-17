@@ -263,9 +263,6 @@ def master_runner(
     bc_warmup_steps=500,
     bc_decay_steps=5000,
     bc_schedule="cosine",
-    lam_epistemic=0.5,
-    lam_epistemic_final=0.0,
-    epistemic_decay_steps=10000,
     batch_size=4,
 ):
     """Runs the Impala Master trainer."""
@@ -280,9 +277,6 @@ def master_runner(
         "--bc-warmup-steps", str(bc_warmup_steps),
         "--bc-decay-steps", str(bc_decay_steps),
         "--bc-schedule", str(bc_schedule),
-        "--lam-epistemic", str(lam_epistemic),
-        "--lam-epistemic-final", str(lam_epistemic_final),
-        "--epistemic-decay-steps", str(epistemic_decay_steps),
     ]
     if force_bootstrap:
         cmd.append("--force-bootstrap")
@@ -372,9 +366,6 @@ def main():
     parser.add_argument("--bc-warmup-steps", type=int, default=500, help="Warmup steps before decaying lambda_bc")
     parser.add_argument("--bc-decay-steps", type=int, default=5000, help="Decay steps for lambda_bc")
     parser.add_argument("--bc-schedule", type=str, default="cosine", choices=["linear", "cosine", "exponential"], help="Annealing schedule for lambda_bc")
-    parser.add_argument("--lam-epistemic", type=float, default=0.5, help="Initial weight for epistemic exploration bonus")
-    parser.add_argument("--lam-epistemic-final", type=float, default=0.0, help="Final weight for epistemic exploration bonus")
-    parser.add_argument("--epistemic-decay-steps", type=int, default=10000, help="Decay steps for lam_epistemic")
     parser.add_argument("--batch-size", type=int, default=4, help="RL batch size for ImpalaMaster")
     parser.add_argument("--chunk-size", type=int, default=50, help="Trajectory chunk size for ImpalaWorker")
     parser.add_argument("--dataset-dir", type=str, default=None, help="Explicit dataset directory override")
@@ -439,9 +430,6 @@ def main():
                 args.bc_warmup_steps,
                 args.bc_decay_steps,
                 args.bc_schedule,
-                args.lam_epistemic,
-                args.lam_epistemic_final,
-                args.epistemic_decay_steps,
                 args.batch_size,
             ),
         )

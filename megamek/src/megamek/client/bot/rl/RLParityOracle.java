@@ -209,7 +209,7 @@ public class RLParityOracle {
             case "calc_weapon_to_hit" -> handleCalcWeaponToHit(req);
             case "calc_physical_to_hit" -> handleCalcPhysicalToHit(req);
             case "resolve_atomic_phase" -> handleResolveAtomicPhase(req);
-            case "extract_v2_obs" -> handleExtractV2Obs(req);
+            case "extract_obs" -> handleExtractObs(req);
             default -> throw new IllegalArgumentException("Unknown command: " + cmd);
         };
     }
@@ -585,7 +585,7 @@ public class RLParityOracle {
                     }
                 }
                 if (us.get("weapons_status") instanceof List<?> wsList) {
-                    List<WeaponMounted> wms = RLV2TensorBuilder.canonicalWeaponList(e);
+                    List<WeaponMounted> wms = RLTensorBuilder.canonicalWeaponList(e);
                     for (int wi = 0; wi < Math.min(wms.size(), wsList.size()); wi++) {
                         if (!(wsList.get(wi) instanceof Map<?, ?> ws)) continue;
                         if (Boolean.TRUE.equals(ws.get("destroyed"))) {
@@ -897,13 +897,13 @@ public class RLParityOracle {
     }
 
     /**
-     * Layer 4 Parity Oracle command: hydrates a full game state and returns the exact {@code v2.1}
-     * {@code TOPOLOGY} + step payload produced by {@link RLV2TensorBuilder} so
+     * Layer 4 Parity Oracle command: hydrates a full game state and returns the exact canonical
+     * {@code TOPOLOGY} + step payload produced by {@link RLTensorBuilder} so
      * {@code test_schema_parity.py} can verify {@code torch.allclose(..., atol=1e-6)} against
-     * {@code rust_sim.extract_v2_obs_from_parity_json}.
+     * {@code rust_sim.extract_obs_from_parity_json}.
      */
     @SuppressWarnings("unchecked")
-    private Map<String, Object> handleExtractV2Obs(Map<String, Object> req) throws Exception {
+    private Map<String, Object> handleExtractObs(Map<String, Object> req) throws Exception {
         Game game = buildHydratedGame(req);
         String phaseStr = ((String) req.getOrDefault("phase", "MOVEMENT")).toUpperCase();
         GamePhase gp;
@@ -964,7 +964,7 @@ public class RLParityOracle {
                 Entity ae = game.getEntity(aid);
                 Entity te = game.getEntity(tid);
                 if (ae != null && te != null) {
-                    List<WeaponMounted> awms = RLV2TensorBuilder.canonicalWeaponList(ae);
+                    List<WeaponMounted> awms = RLTensorBuilder.canonicalWeaponList(ae);
                     if (wOrd >= 0 && wOrd < awms.size()) {
                         int eqNum = ae.getEquipmentNum(awms.get(wOrd));
                         game.addAction(new WeaponAttackAction(aid, te.getTargetType(), tid, eqNum));
@@ -973,11 +973,11 @@ public class RLParityOracle {
             }
         }
 
-        RLV2TensorBuilder.CanonicalRoster roster = RLV2TensorBuilder.collectCanonicalRoster(game);
-        Map<Integer, List<RLV2TensorBuilder.CanonicalMove>> movesById = new HashMap<>();
+        RLTensorBuilder.CanonicalRoster roster = RLTensorBuilder.collectCanonicalRoster(game);
+        Map<Integer, List<RLTensorBuilder.CanonicalMove>> movesById = new HashMap<>();
         for (Entity u : roster.units) {
-            if (RLV2TensorBuilder.isUnitAlive(u) && !u.isImmobile()) {
-                movesById.put(u.getId(), RLV2TensorBuilder.computeCanonicalMoves(game, u));
+            if (RLTensorBuilder.isUnitAlive(u) && !u.isImmobile()) {
+                movesById.put(u.getId(), RLTensorBuilder.computeCanonicalMoves(game, u));
             }
         }
 
@@ -989,8 +989,8 @@ public class RLParityOracle {
                 if (sid instanceof Number n) selSet.add(n.intValue());
             }
             for (Entity u : roster.units) {
-                if (RLV2TensorBuilder.isFriendly(u, localPlayer)) {
-                    boolean isSel = selSet.contains(u.getId()) && RLV2TensorBuilder.isUnitAlive(u);
+                if (RLTensorBuilder.isFriendly(u, localPlayer)) {
+                    boolean isSel = selSet.contains(u.getId()) && RLTensorBuilder.isUnitAlive(u);
                     u.setDone(!isSel);
                     if (isSel) {
                         selectable.add(u);
@@ -999,37 +999,37 @@ public class RLParityOracle {
             }
         } else {
             for (Entity u : roster.units) {
-                if (RLV2TensorBuilder.isFriendly(u, localPlayer)
-                        && RLV2TensorBuilder.isEligibleForCurrentPhase(game, roster, u)) {
+                if (RLTensorBuilder.isFriendly(u, localPlayer)
+                        && RLTensorBuilder.isEligibleForCurrentPhase(game, roster, u)) {
                     selectable.add(u);
                 }
             }
         }
 
-        Map<String, Object> topology = RLV2TensorBuilder.buildTopologyPayload(game.getBoard());
-        Map<String, Object> stateMap = RLV2TensorBuilder.buildStatePayload(
+        Map<String, Object> topology = RLTensorBuilder.buildTopologyPayload(game.getBoard());
+        Map<String, Object> stateMap = RLTensorBuilder.buildStatePayload(
                 game, roster, localPlayer, turnCounter, lastKnownPos, movesById, initWinnerIsMe, initBvOverride);
 
         RLActionMask maskData = new RLActionMask();
-        maskData.selectable_entities = RLV2TensorBuilder.extractSelectableV2Indices(roster, selectable);
+        maskData.selectable_entities = RLTensorBuilder.extractSelectableIndices(roster, selectable);
         if (gp == GamePhase.MOVEMENT) {
             List<RLActionMask.RLPathMask> pmOut = new ArrayList<>();
-            RLV2TensorBuilder.buildMovementMaskV2(roster, selectable, movesById, pmOut);
+            RLTensorBuilder.buildMovementMask(roster, selectable, movesById, pmOut);
             maskData.valid_paths = pmOut;
         } else if (gp == GamePhase.FIRING) {
-            maskData.valid_twists = RLV2TensorBuilder.buildFiringMaskV2(game, roster, selectable);
+            maskData.valid_twists = RLTensorBuilder.buildFiringMask(game, roster, selectable);
         } else if (gp == GamePhase.PHYSICAL) {
-            maskData.valid_targets = RLV2TensorBuilder.buildPhysicalMaskV2(game, roster, selectable);
+            maskData.valid_targets = RLTensorBuilder.buildPhysicalMask(game, roster, selectable);
         }
 
         Map<String, Object> stepPayload = new LinkedHashMap<>();
-        stepPayload.put("schema_version", RLV2TensorBuilder.SCHEMA_VERSION);
+        stepPayload.put("schema_version", RLTensorBuilder.SCHEMA_VERSION);
         stepPayload.put("context", context);
         stepPayload.put("state", stateMap);
         stepPayload.put("mask", maskData);
         stepPayload.put("rewards", Map.of(
-                "bv1", 0.0, "bv2", 0.0, "initial_bv1", 0.0, "initial_bv2", 0.0,
-                "vp1", 0.0, "vp2", 0.0, "tp1", 0.0, "tp2", 0.0));
+                "bv1", 0.0, "bv2", 0.0, "alive_bv1", 0.0, "alive_bv2", 0.0,
+                "initial_bv1", 0.0, "initial_bv2", 0.0, "vp1", 0.0, "vp2", 0.0));
 
         Map<String, Object> res = okMap();
         res.put("topology", topology);

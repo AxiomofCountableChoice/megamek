@@ -313,7 +313,7 @@ impl CritSlot {
     }
 }
 
-/// Canonical 17 IntroTech 3025 weapons matching `schema/v2_schema.json` IDs `0..=16`.
+/// Canonical 17 IntroTech 3025 weapons matching `schema/state_schema.json` IDs `0..=16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum WeaponKind {

@@ -25,7 +25,7 @@ def build_mock_topology():
         hex_edges.append([i, i + 1, i % 6])
         hex_edges.append([i + 1, i, (i + 3) % 6])
     return {
-        "schema_version": "2.1",
+        "schema_version": "1.0",
         "width": 4,
         "height": 4,
         "hex_nodes": hex_nodes,
@@ -33,7 +33,7 @@ def build_mock_topology():
     }
 
 
-def _make_v21_unit(is_friendly, x, y, facing_idx=0):
+def _make_unit(is_friendly, x, y, facing_idx=0):
     u = [0.0] * 66
     u[0] = 1.0 if is_friendly else 0.0
     u[1] = float(x) / 3.0
@@ -64,7 +64,7 @@ def _make_v21_unit(is_friendly, x, y, facing_idx=0):
     return u
 
 
-def _make_v21_weapon(min_r, short_r, med_r, long_r, dmg, heat, ammo_ratio=1.0, rack=1.0, is_rear=0.0, tracks_sec=1.0):
+def _make_weapon(min_r, short_r, med_r, long_r, dmg, heat, ammo_ratio=1.0, rack=1.0, is_rear=0.0, tracks_sec=1.0):
     return [
         min_r / 24.0,
         short_r / 24.0,
@@ -85,17 +85,17 @@ def _make_v21_weapon(min_r, short_r, med_r, long_r, dmg, heat, ammo_ratio=1.0, r
 
 def build_mock_base_state():
     entities = [
-        _make_v21_unit(True, 1, 1, facing_idx=0),   # Friendly unit 0 at (1, 1) -> hex 5
-        _make_v21_unit(True, 2, 1, facing_idx=0),   # Friendly unit 1 at (2, 1) -> hex 6
-        _make_v21_unit(False, 2, 2, facing_idx=3),  # Enemy unit 2 at (2, 2) -> hex 10
+        _make_unit(True, 1, 1, facing_idx=0),   # Friendly unit 0 at (1, 1) -> hex 5
+        _make_unit(True, 2, 1, facing_idx=0),   # Friendly unit 1 at (2, 1) -> hex 6
+        _make_unit(False, 2, 2, facing_idx=3),  # Enemy unit 2 at (2, 2) -> hex 10
     ]
     weapons = [
-        _make_v21_weapon(0, 3, 6, 9, 5, 3),   # Weapon 0 on unit 0 (Medium Laser)
-        _make_v21_weapon(0, 5, 10, 15, 8, 8), # Weapon 1 on unit 0 (Large Laser)
-        _make_v21_weapon(0, 3, 6, 9, 5, 3),   # Weapon 2 on unit 1 (Medium Laser)
+        _make_weapon(0, 3, 6, 9, 5, 3),   # Weapon 0 on unit 0 (Medium Laser)
+        _make_weapon(0, 5, 10, 15, 8, 8), # Weapon 1 on unit 0 (Large Laser)
+        _make_weapon(0, 3, 6, 9, 5, 3),   # Weapon 2 on unit 1 (Medium Laser)
     ]
     return {
-        "schema_version": "2.1",
+        "schema_version": "1.0",
         "turn_number": 5,
         "round_number": 2,
         "current_player_id": 0,
@@ -125,7 +125,7 @@ def test_bc_and_inference_parsing():
     parser = StateParser()
     parser.handle_topology(build_mock_topology())
     base_state = build_mock_base_state()
-    rewards = {"bv1": 2800.0, "bv2": 2600.0, "initial_bv1": 3500.0, "initial_bv2": 3500.0, "vp1": 0.0, "vp2": 0.0, "tp1": 0.0, "tp2": 0.0}
+    rewards = {"bv1": 2800.0, "bv2": 2600.0, "alive_bv1": 3500.0, "alive_bv2": 3500.0, "initial_bv1": 3500.0, "initial_bv2": 3500.0, "vp1": 0.0, "vp2": 0.0}
 
     # 1a. MOVEMENT_BC
     move_mask = {
@@ -137,7 +137,7 @@ def test_bc_and_inference_parsing():
         ],
     }
     move_payload = {
-        "schema_version": "2.1",
+        "schema_version": "1.0",
         "context": "MOVEMENT_BC",
         "state": base_state,
         "mask": move_mask,
@@ -148,13 +148,13 @@ def test_bc_and_inference_parsing():
     assert g_move["hex"].x.shape == (16, 16)
     assert g_move["unit"].x.shape == (3, 66)
     assert g_move["weapon"].x.shape == (3, 14)
-    assert g_move.global_context.shape == (1, 14)
-    assert g_move["action"].x.shape[1] == 16
+    assert g_move.global_context.shape == (1, 12)
+    assert g_move["action"].x.shape[1] == 17
     assert g_move.y_sequence.tolist() and len(g_move.y_sequence) == 3, f"Expected 3-step MOVEMENT_BC y_sequence, got {g_move.y_sequence}"
     assert g_move["hex", "occupied_by", "unit"].edge_index.size(1) == 3, "Expected 3 occupied_by reverse edges"
     assert g_move["unit", "equipped_with", "weapon"].edge_index.size(1) == 3, "Expected 3 equipped_with reverse edges"
 
-    # 1b. WEAPON_BC (Canonical v2.1 Weapon-Ordered ActionTree)
+    # 1b. WEAPON_BC (Canonical Weapon-Ordered ActionTree with binary HOLD_FIRE vs DECLARE_FIRE)
     weapon_mask = {
         "selectable_entities": [0, 1],
         "valid_twists": [
@@ -197,7 +197,7 @@ def test_bc_and_inference_parsing():
         ],
     }
     weapon_bc_payload = {
-        "schema_version": "2.1",
+        "schema_version": "1.0",
         "context": "WEAPON_BC",
         "state": base_state,
         "mask": weapon_mask,
@@ -212,8 +212,9 @@ def test_bc_and_inference_parsing():
         },
     }
     g_weap, _ = parser.parse_to_heterodata(weapon_bc_payload)
-    # v2.1 Canonical sequence: [SELECT_UNIT(0), TORSO_TWIST(1), SELECT_PRIMARY_TARGET(2), ASSIGN(w0->2), ASSIGN(w1->2)] -> length 5
-    assert len(g_weap.y_sequence) == 5, f"Expected 5-step v2.1 WEAPON_BC y_sequence, got {g_weap.y_sequence.tolist()}"
+    # Canonical sequence: [SELECT_UNIT(0), DECLARE_FIRE, TORSO_TWIST(1), SELECT_PRIMARY_TARGET(2), ASSIGN(w0->2), ASSIGN(w1->2)] -> length 6
+    assert len(g_weap.y_sequence) == 6, f"Expected 6-step WEAPON_BC y_sequence, got {g_weap.y_sequence.tolist()}"
+    assert int(g_weap["action"].action_type_id[g_weap.y_sequence[1]].item()) == StateParser.ACTION_DECLARE_FIRE
 
     # 1c. PHYSICAL_BC
     phys_mask = {
@@ -232,7 +233,7 @@ def test_bc_and_inference_parsing():
         ],
     }
     phys_bc_payload = {
-        "schema_version": "2.1",
+        "schema_version": "1.0",
         "context": "PHYSICAL_BC",
         "state": base_state,
         "mask": phys_mask,
@@ -247,7 +248,7 @@ def test_bc_and_inference_parsing():
 
     # 1d. PHYSICAL_BC with unit 1 choosing NO attack (empty attacks list, unit 1 has no valid targets)
     phys_pass_payload = {
-        "schema_version": "2.1",
+        "schema_version": "1.0",
         "context": "PHYSICAL_BC",
         "state": base_state,
         "mask": phys_mask,
@@ -263,7 +264,7 @@ def test_bc_and_inference_parsing():
 def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon_payload, phys_payload):
     print("=== Test 2: Exact Log-Probability Equivalence (get_action vs evaluate_actions) ===")
     torch.manual_seed(42)
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, hgt_stages=(2, 2))
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2))
     agent.eval()
 
     reconstructed_graphs = []
@@ -276,7 +277,7 @@ def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon
 
         g_inf, mask_inf = parser.parse_to_heterodata(inf_payload)
         with torch.no_grad():
-            action_dict, v_mean, _, mu_log_prob = agent.get_action(g_inf, mask_inf, deterministic=False)
+            action_dict, v_pred, _, mu_log_prob = agent.get_action(g_inf, mask_inf, deterministic=False)
 
         # Re-parse with chosen action_dict as target_action (exact IMPALA Learner pathway)
         eval_payload = dict(inf_payload)
@@ -285,13 +286,13 @@ def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon
         assert g_eval.y_sequence.numel() > 0, f"{name}: Re-parsed y_sequence was empty for action_dict={action_dict}"
 
         with torch.no_grad():
-            pi_lp, ent, _, _, v_preds, _, steps = agent.evaluate_actions(g_eval)
+            pi_lp, ent, v_eval, _, steps = agent.evaluate_actions(g_eval)
 
         diff = abs(float(pi_lp.item()) - float(mu_log_prob))
         print(f"  [{name} stochastic] mu_log_prob={mu_log_prob:.6f}, pi_log_prob={pi_lp.item():.6f}, diff={diff:.2e}, steps={int(steps.item())}, action={action_dict}")
         assert diff < 1e-5, f"{name} stochastic log_prob mismatch! mu={mu_log_prob}, pi={pi_lp.item()}"
 
-        # Verify deterministic=True (Beam Search) exact log_prob equivalence and monotonicity
+        # Verify deterministic=True (Beam Search) exact log_prob equivalence and length-normalized monotonicity
         with torch.no_grad():
             det_action, _, _, det_lp = agent.get_action(g_inf, mask_inf, deterministic=True, beam_width=3)
             greedy_action, _, _, greedy_lp = agent.get_action(g_inf, mask_inf, deterministic=True, beam_width=1)
@@ -300,16 +301,17 @@ def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon
         g_det_eval, _ = parser.parse_to_heterodata(det_eval_payload)
         assert g_det_eval.y_sequence.numel() > 0, f"{name} deterministic: Re-parsed y_sequence was empty for {det_action}"
         with torch.no_grad():
-            det_pi_lp, _, _, _, _, _, _ = agent.evaluate_actions(g_det_eval)
+            det_pi_lp, _, _, _, det_steps = agent.evaluate_actions(g_det_eval)
         det_diff = abs(float(det_pi_lp.item()) - float(det_lp))
         print(f"  [{name} beam_search] det_lp={det_lp:.6f}, pi_lp={det_pi_lp.item():.6f}, greedy_lp={greedy_lp:.6f}, diff={det_diff:.2e}, action={det_action}")
         assert det_diff < 1e-5, f"{name} beam_search log_prob mismatch! det={det_lp}, pi={det_pi_lp.item()}"
-        assert det_lp >= greedy_lp - 1e-5, f"{name} beam_width=3 ({det_lp}) scored lower than greedy beam_width=1 ({greedy_lp})!"
+        g_greedy_eval, _ = parser.parse_to_heterodata(dict(inf_payload, target_action=greedy_action))
+        assert det_lp / max(1, len(g_det_eval.y_sequence)) >= greedy_lp / max(1, len(g_greedy_eval.y_sequence)) - 1e-5
 
         reconstructed_graphs.append(g_eval)
         sampled_log_probs.append(float(mu_log_prob))
 
-    # Also test multi-step beam search on single-unit WEAPON tree (forcing deep expansion through twists & weapons)
+    # Also test multi-step beam search on single-unit WEAPON tree (forcing deep expansion through DECLARE_FIRE & twists)
     deep_weap_payload = {
         "context": "WEAPON_INFERENCE",
         "state": weapon_payload["state"],
@@ -324,62 +326,61 @@ def test_get_action_vs_evaluate_actions_equivalence(parser, move_payload, weapon
         deep_action, _, _, deep_lp = agent.get_action(g_deep, m_deep, deterministic=True, beam_width=4)
         deep_greedy_action, _, _, deep_greedy_lp = agent.get_action(g_deep, m_deep, deterministic=True, beam_width=1)
     g_deep_eval, _ = parser.parse_to_heterodata(dict(deep_weap_payload, target_action=deep_action))
+    g_deep_greedy_eval, _ = parser.parse_to_heterodata(dict(deep_weap_payload, target_action=deep_greedy_action))
     with torch.no_grad():
-        deep_pi_lp, _, _, _, _, _, deep_steps = agent.evaluate_actions(g_deep_eval)
+        deep_pi_lp, _, _, _, deep_steps = agent.evaluate_actions(g_deep_eval)
     assert abs(float(deep_pi_lp.item()) - float(deep_lp)) < 1e-5, f"Deep beam search log_prob mismatch! {deep_lp} vs {deep_pi_lp.item()}"
-    assert deep_lp >= deep_greedy_lp - 1e-5, f"Deep beam_width=4 ({deep_lp}) < greedy ({deep_greedy_lp})"
+    assert deep_lp / max(1, len(g_deep_eval.y_sequence)) >= deep_greedy_lp / max(1, len(g_deep_greedy_eval.y_sequence)) - 1e-5
     print(f"  [DEEP WEAPON beam_search] steps={int(deep_steps.item())}, beam4_lp={deep_lp:.6f}, greedy_lp={deep_greedy_lp:.6f}, action={deep_action}")
 
     # Also verify batched evaluation across heterogeneous phases (validates ptr offset in compute_action_embeddings)
     batched = Batch.from_data_list(reconstructed_graphs)
     with torch.no_grad():
-        pi_lp_batch, _, _, _, v_preds_batch, _, _ = agent.evaluate_actions(batched)
+        pi_lp_batch, _, v_pred_batch, _, _ = agent.evaluate_actions(batched)
 
     for b, expected_lp in enumerate(sampled_log_probs):
         diff_b = abs(float(pi_lp_batch[b].item()) - expected_lp)
         assert diff_b < 1e-5, f"Batch item {b} log_prob mismatch! expected={expected_lp}, got={pi_lp_batch[b].item()}"
-    assert v_preds_batch.shape == (3, 8), f"Expected v_preds_batch shape (3, 8), got {v_preds_batch.shape}"
+    assert v_pred_batch.shape == (3,), f"Expected scalar v_pred_batch shape (3,), got {v_pred_batch.shape}"
     print("  [PASS] Single and batched evaluate_actions match get_action log_probs within < 1e-6 across all phases.")
 
 
-def test_bidirectional_gradients_and_ensemble_vtrace(g_move, g_weap, g_phys):
-    print("=== Test 3: Bidirectional HGT Gradients & Per-Head V-Trace Ensemble ===")
+def test_bidirectional_gradients_and_attention_critic_vtrace(g_move, g_weap, g_phys):
+    print("=== Test 3: Bidirectional HGT Gradients & AttentionPooledCritic V-Trace ===")
     torch.manual_seed(123)
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, hgt_stages=(2, 2))
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2))
     agent.train()
     agent.zero_grad()
 
     batch = Batch.from_data_list([g_move, g_weap, g_phys])
-    pi_lp, ent, v_mean, v_var, v_preds, _, _ = agent.evaluate_actions(batch)
+    pi_lp, ent, v_pred, _, _ = agent.evaluate_actions(batch)
 
-    # Check that hex features flow through reverse edges into unit/weapon nodes and into both Actor and Critic
-    boot_mask = (torch.rand_like(v_preds) < 0.63).float()
-    loss = -pi_lp.mean() + 0.5 * ((v_preds - 1.5) ** 2 * boot_mask).mean()
+    loss = -pi_lp.mean() + 0.5 * ((v_pred - 1.5) ** 2).mean()
     loss.backward()
 
     hex_grad_norm = agent.encoder.node_proj["hex"][1].weight.grad.norm().item()
     unit_grad_norm = agent.encoder.node_proj["unit"][1].weight.grad.norm().item()
     weapon_grad_norm = agent.encoder.node_proj["weapon"][1].weight.grad.norm().item()
-    print(f"  Gradient norms -> hex_proj: {hex_grad_norm:.6e}, unit_proj: {unit_grad_norm:.6e}, weapon_proj: {weapon_grad_norm:.6e}")
-    assert hex_grad_norm > 0.0, "Hex node projection received zero gradient! Reverse HGT edges are not connected."
+    critic_q_grad = agent.critic.val_queries.grad.norm().item()
+    print(
+        f"  Gradient norms -> hex_proj: {hex_grad_norm:.6e}, unit_proj: {unit_grad_norm:.6e}, "
+        f"weapon_proj: {weapon_grad_norm:.6e}, critic_val_queries: {critic_q_grad:.6e}"
+    )
+    assert hex_grad_norm > 0.0, "Hex node projection received zero gradient!"
     assert unit_grad_norm > 0.0, "Unit node projection received zero gradient!"
     assert weapon_grad_norm > 0.0, "Weapon node projection received zero gradient!"
+    assert critic_q_grad > 0.0, "AttentionPooledCritic val_queries received zero gradient!"
 
-    # Check that the 8 Critic heads have distinct gradients
-    head_grad_norms = [head[1].weight.grad.norm().item() for head in agent.ensembles]
-    unique_norms = len(set(round(gn, 6) for gn in head_grad_norms))
-    assert unique_norms > 1, f"Expected distinct Critic head gradients, got {head_grad_norms}"
-
-    # Verify per-head V-Trace recursion in ImpalaLearner and full learn_step execution
+    # Verify scalar V-Trace recursion in ImpalaLearner
     learner = ImpalaLearner(device="cpu", batch_size=1, expert_batch_size=2)
     rewards = torch.tensor([0.2, -0.1, 1.0])
-    v_preds_seq = torch.randn(4, 8)
+    v_preds_seq = torch.randn(4)
     mu_probs = torch.tensor([0.5, 0.4, 0.6])
     pi_probs = torch.tensor([0.5, 0.5, 0.6])
     vs, rhos = learner.compute_vtrace_targets(rewards, v_preds_seq, mu_probs, pi_probs)
-    assert vs.shape == (3, 8), f"Expected per-head V-Trace shape (3, 8), got {vs.shape}"
+    assert vs.shape == (3,), f"Expected scalar V-Trace shape (3,), got {vs.shape}"
     learner.close()
-    print("  [PASS] Bidirectional HGT gradients active and per-head V-Trace targets verified.")
+    print("  [PASS] Bidirectional HGT gradients and AttentionPooledCritic V-Trace targets verified.")
 
 
 def test_full_impala_learn_step(move_payload, weapon_payload, phys_payload, g_move, g_weap):
@@ -393,9 +394,6 @@ def test_full_impala_learn_step(move_payload, weapon_payload, phys_payload, g_mo
         bc_warmup_steps=10,
         bc_decay_steps=100,
         bc_schedule="cosine",
-        lam_epistemic_initial=0.5,
-        lam_epistemic_final=0.0,
-        epistemic_decay_steps=100,
     )
     topo = build_mock_topology()
     steps = [
@@ -480,7 +478,7 @@ def test_inspection_ui_and_lifecycle(parser, move_payload, weapon_payload, phys_
     from validations.render_game_state import generate_interactive_html
     from validations.inspect_gamelog import inspect_trajectory_file
 
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=8, hgt_stages=(2, 2))
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2))
     agent.eval()
 
     # 1. Test compute_ui_action_probabilities across Movement, Weapon, Physical
@@ -535,37 +533,42 @@ def test_inspection_ui_and_lifecycle(parser, move_payload, weapon_payload, phys_
     print("  [PASS] UI action probabilities, partial weapon scoring, inspect_gamelog, and HTML report rendering verified.")
 
 
-def test_phase1_bugfixes_and_v2_schema(g_move):
-    print("=== Test 7: Phase 1 Bug-Fix Regressions (TP Sign, 12-dim ExpertFilter) & v2_schema.json Integrity ===")
+def test_rewards_and_state_schema(g_move):
+    print("=== Test 7: Zero-Sum Lanchester Kill Shaping, ExpertFilter & state_schema.json Integrity ===")
     import json
     from impala_master import ExpertReplayBuffer
     from models.encoder import DEFAULT_METADATA
 
-    # 1. Verify RewardCalculator tertiary penalty zero-sum sign
-    rc_tp = RewardCalculator(beta_bv=0.0, beta_vp=0.0, beta_tp=0.05)
-    r_p1_pen = rc_tp.compute_reward({"rewards": {"bv1": 1000, "bv2": 1000, "vp1": 0, "tp1": 2, "tp2": 0}})
-    assert abs(r_p1_pen - (-0.10)) < 1e-6, f"Expected friendly TP penalty -0.10, got {r_p1_pen}"
-    r_p2_pen = rc_tp.compute_reward({"rewards": {"bv1": 1000, "bv2": 1000, "vp1": 0, "tp1": 0, "tp2": 3}})
-    assert abs(r_p2_pen - 0.15) < 1e-6, f"Expected enemy TP reward +0.15, got {r_p2_pen}"
-    r_sym = rc_tp.compute_reward({"rewards": {"bv1": 1000, "bv2": 1000, "vp1": 0, "tp1": 2, "tp2": 2}})
-    assert abs(r_sym) < 1e-6, f"Expected symmetric TP reward 0.0, got {r_sym}"
+    # 1. Verify RewardCalculator strictly zero-sum Lanchester unit-destruction BV shaping (no TP!)
+    rc_kill = RewardCalculator(beta_bv=0.0, beta_kill=0.5, beta_vp=0.0)
+    rc_kill.compute_reward(
+        {"rewards": {"bv1": 2000, "bv2": 2000, "alive_bv1": 2000, "alive_bv2": 2000, "initial_bv1": 2000, "initial_bv2": 2000, "vp1": 0}}
+    )
+    r_enemy_kill = rc_kill.compute_reward(
+        {"rewards": {"bv1": 2000, "bv2": 1000, "alive_bv1": 2000, "alive_bv2": 1000, "initial_bv1": 2000, "initial_bv2": 2000, "vp1": 0}}
+    )
+    assert abs(r_enemy_kill - 0.25) < 1e-6, f"Expected enemy kill reward +0.25, got {r_enemy_kill}"
+    r_friendly_loss = rc_kill.compute_reward(
+        {"rewards": {"bv1": 1000, "bv2": 1000, "alive_bv1": 1000, "alive_bv2": 1000, "initial_bv1": 2000, "initial_bv2": 2000, "vp1": 0}}
+    )
+    assert abs(r_friendly_loss - (-0.25)) < 1e-6, f"Expected friendly loss reward -0.25, got {r_friendly_loss}"
 
-    # 2. Verify ExpertReplayBuffer._is_valid_expert_graph accepts v2.1 (14-dim global_context, 16-dim action.x) and rejects legacy schemas
-    assert ExpertReplayBuffer._is_valid_expert_graph(g_move), "Expected valid v2.1 graph to be accepted!"
+    # 2. Verify ExpertReplayBuffer._is_valid_expert_graph accepts schema 1.0 (12-dim global_context, 17-dim action.x)
+    assert ExpertReplayBuffer._is_valid_expert_graph(g_move), "Expected valid schema 1.0 graph to be accepted!"
     g_bad_ctx = g_move.clone()
-    g_bad_ctx.global_context = torch.zeros((1, 12), dtype=torch.float32)
-    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_ctx), "Expected legacy 12-dim global_context graph to be rejected!"
+    g_bad_ctx.global_context = torch.zeros((1, 14), dtype=torch.float32)
+    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_ctx), "Expected stale 14-dim global_context graph to be rejected!"
     g_bad_act = g_move.clone()
-    g_bad_act["action"].x = torch.zeros((g_move["action"].x.size(0), 12), dtype=torch.float32)
-    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_act), "Expected legacy 12-dim action graph to be rejected!"
+    g_bad_act["action"].x = torch.zeros((g_move["action"].x.size(0), 16), dtype=torch.float32)
+    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_act), "Expected stale 16-dim action graph to be rejected!"
 
-    # 3. Verify schema/v2_schema.json structural integrity (v2.1)
-    schema_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "schema", "v2_schema.json"))
+    # 3. Verify schema/state_schema.json structural integrity ("1.0")
+    schema_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "schema", "state_schema.json"))
     assert os.path.exists(schema_path), f"Missing schema file: {schema_path}"
     with open(schema_path, "r", encoding="utf-8") as f:
         schema = json.load(f)
 
-    assert schema["schema_version"] == "2.1"
+    assert schema["schema_version"] == "1.0"
     for node_name, expected_dim in [("hex", 16), ("unit", 66), ("weapon", 14)]:
         node_spec = schema["nodes"][node_name]
         assert node_spec["dim"] == expected_dim
@@ -574,28 +577,28 @@ def test_phase1_bugfixes_and_v2_schema(g_move):
         assert [feat["index"] for feat in feats] == list(range(expected_dim)), f"{node_name}: non-contiguous indices"
 
     gc_spec = schema["global_context"]
-    assert gc_spec["dim"] == 14 and len(gc_spec["features"]) == 14
-    assert [feat["index"] for feat in gc_spec["features"]] == list(range(14))
+    assert gc_spec["dim"] == 12 and len(gc_spec["features"]) == 12
+    assert [feat["index"] for feat in gc_spec["features"]] == list(range(12))
 
     edge_tuples = [tuple(e) for e in schema["edge_types"]]
-    assert len(edge_tuples) == 28 and set(edge_tuples) == set(DEFAULT_METADATA[1]), "v2_schema edge types diverge from DEFAULT_METADATA!"
+    assert len(edge_tuples) == 28 and set(edge_tuples) == set(DEFAULT_METADATA[1]), "state_schema edge types diverge from DEFAULT_METADATA!"
 
     act_spec = schema["action_tree"]
-    assert act_spec["feature_dim"] == 16 and act_spec["one_hot_dim"] == 10 and act_spec["continuous_dim"] == 6
+    assert act_spec["feature_dim"] == 17 and act_spec["one_hot_dim"] == 11 and act_spec["continuous_dim"] == 6
     assert act_spec["dynamic_step_heat_dim"] == 2 and len(act_spec["node_binding_slots"]) == 3
-    assert [sa["id"] for sa in act_spec["sub_action_types"]] == list(range(10))
+    assert [sa["id"] for sa in act_spec["sub_action_types"]] == list(range(11))
 
-    weapons = schema["introtech_v1_scope"]["weapons"]
+    weapons = schema["introtech_scope"]["weapons"]
     assert len(weapons) == 17 and [w["id"] for w in weapons] == list(range(17))
-    print("  [PASS] TP sign fix, 12-dim ExpertReplayBuffer filter, and schema/v2_schema.json integrity verified.")
+    print("  [PASS] Zero-sum kill shaping, 12/17-dim ExpertReplayBuffer filter, and schema/state_schema.json integrity verified.")
 
 
 if __name__ == "__main__":
     parser, g_move, g_weap, g_phys, move_p, weap_p, phys_p = test_bc_and_inference_parsing()
     test_get_action_vs_evaluate_actions_equivalence(parser, move_p, weap_p, phys_p)
-    test_bidirectional_gradients_and_ensemble_vtrace(g_move, g_weap, g_phys)
+    test_bidirectional_gradients_and_attention_critic_vtrace(g_move, g_weap, g_phys)
     test_annealing_and_psi_rewards()
     test_full_impala_learn_step(move_p, weap_p, phys_p, g_move, g_weap)
     test_inspection_ui_and_lifecycle(parser, move_p, weap_p, phys_p)
-    test_phase1_bugfixes_and_v2_schema(g_move)
+    test_rewards_and_state_schema(g_move)
     print("\nALL UNIFIED ARCHITECTURE VALIDATION TESTS PASSED!")

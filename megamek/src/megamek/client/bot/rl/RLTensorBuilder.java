@@ -66,28 +66,28 @@ import megamek.common.units.Terrains;
 import megamek.common.weapons.infantry.InfantryWeapon;
 
 /**
- * Pure {@code v2.1} Shared StateGraph &amp; Canonical Action-Mask Builder conforming strictly to
- * {@code schema/v2_schema.json} (combined-arms ground sigma-algebra: {@code hex:16, unit:66,
- * weapon:14, global_context:14, action:16, 28 sorted edges}).
+ * Canonical Shared StateGraph &amp; Canonical Action-Mask Builder conforming strictly to
+ * {@code schema/state_schema.json} (combined-arms ground sigma-algebra: {@code hex:16, unit:66,
+ * weapon:14, global_context:12, action:17, 28 sorted edges}).
  *
  * <p>Shared directly by {@link RLDataPipeline} (live MegaMek play) and {@link RLParityOracle}
  * (Layer 4 {@code torch.allclose(atol=1e-6)} differential verification against {@code rust-sim}).
  */
-public final class RLV2TensorBuilder {
+public final class RLTensorBuilder {
 
-    public static final String SCHEMA_VERSION = "2.1";
+    public static final String SCHEMA_VERSION = "1.0";
     public static final int HEX_FEAT_DIM = 16;
     public static final int UNIT_FEAT_DIM = 66;
     public static final int WEAPON_FEAT_DIM = 14;
-    public static final int GLOBAL_CTX_DIM = 14;
-    public static final int ACTION_FEAT_DIM = 16;
+    public static final int GLOBAL_CTX_DIM = 12;
+    public static final int ACTION_FEAT_DIM = 17;
 
-    private RLV2TensorBuilder() {}
+    private RLTensorBuilder() {}
 
     /** Canonical unit roster sorted ascending by {@code Entity.getId()}, excluding ejected pilots &amp; aero. */
     public static final class CanonicalRoster {
         public final List<Entity> units;
-        public final Map<Integer, Integer> v2IndexByEntityId;
+        public final Map<Integer, Integer> indexByEntityId;
         public final List<Integer> entityIds;
         public final List<Integer> mmVecIndices;
         public final int[] weaponNodeOffset;
@@ -97,7 +97,7 @@ public final class RLV2TensorBuilder {
 
         CanonicalRoster(
                 List<Entity> units,
-                Map<Integer, Integer> v2IndexByEntityId,
+                Map<Integer, Integer> indexByEntityId,
                 List<Integer> entityIds,
                 List<Integer> mmVecIndices,
                 int[] weaponNodeOffset,
@@ -105,7 +105,7 @@ public final class RLV2TensorBuilder {
                 Map<String, Integer> globalWeaponIdByKey,
                 Map<Integer, List<WeaponMounted>> orderedWeaponsByEntityId) {
             this.units = units;
-            this.v2IndexByEntityId = v2IndexByEntityId;
+            this.indexByEntityId = indexByEntityId;
             this.entityIds = entityIds;
             this.mmVecIndices = mmVecIndices;
             this.weaponNodeOffset = weaponNodeOffset;
@@ -669,7 +669,7 @@ public final class RLV2TensorBuilder {
         return (float) Math.max(0, wt.getDamage());
     }
 
-    public static boolean isWeaponReadyV2(Entity owner, WeaponMounted wm) {
+    public static boolean isWeaponReady(Entity owner, WeaponMounted wm) {
         if (owner == null || wm == null) {
             return false;
         }
@@ -714,7 +714,7 @@ public final class RLV2TensorBuilder {
                 Math.max(0, wt.getMediumRange()) / 24.0f,  // 2: medium_range
                 Math.max(0, wt.getLongRange()) / 24.0f,    // 3: long_range
                 weaponMaxDamage(owner, wt) / 20.0f,        // 4: max_damage
-                isWeaponReadyV2(owner, wm) ? 1.0f : 0.0f,  // 5: is_operable
+                isWeaponReady(owner, wm) ? 1.0f : 0.0f,  // 5: is_operable
                 isCluster ? 1.0f : 0.0f,                   // 6: is_cluster
                 rackSize / 20.0f,                          // 7: rack_size
                 ammoRatio,                                 // 8: ammo_ratio
@@ -978,7 +978,7 @@ public final class RLV2TensorBuilder {
                     || (e.getCrew() != null && e.getCrew().isUnconscious())) {
                 return false;
             }
-            return !buildPhysicalMaskV2(game, roster, List.of(e)).isEmpty();
+            return !buildPhysicalMask(game, roster, List.of(e)).isEmpty();
         }
         return false;
     }
@@ -1126,7 +1126,7 @@ public final class RLV2TensorBuilder {
             EntityAction ea = it.nextElement();
             if (ea instanceof WeaponAttackAction waa) {
                 Entity shooter = game.getEntity(waa.getEntityId());
-                Integer ti = roster.v2IndexByEntityId.get(waa.getTargetId());
+                Integer ti = roster.indexByEntityId.get(waa.getTargetId());
                 if (shooter != null && ti != null) {
                     Mounted<?> m = shooter.getEquipment(waa.getWeaponId());
                     int gid = roster.globalWeaponId(shooter, m);
@@ -1236,7 +1236,7 @@ public final class RLV2TensorBuilder {
             sortEdgePairs(tmmEdges.get(b));
         }
 
-        // Global context (14 dims, schema/v2_schema.json:116-132)
+        // Global context (12 dims, schema/state_schema.json)
         double myCurBv = 0.0;
         double enCurBv = 0.0;
         double myInitBv = 0.0;
@@ -1284,10 +1284,8 @@ public final class RLV2TensorBuilder {
                 (float) enCurBv / totalInitBv,             // 7: bv2_norm
                 0.0f,                                      // 8: vp1
                 0.0f,                                      // 9: vp2
-                0.0f,                                      // 10: tp1_norm
-                0.0f,                                      // 11: tp2_norm
-                width / 32.0f,                             // 12: board_width_norm
-                height / 34.0f                             // 13: board_height_norm
+                width / 32.0f,                             // 10: board_width_norm
+                height / 34.0f                             // 11: board_height_norm
         };
 
         Map<String, Object> state = new LinkedHashMap<>();
@@ -1353,12 +1351,12 @@ public final class RLV2TensorBuilder {
     }
 
     /** Extract canonical v2 indices for selectable entities (sorted ascending by v2 unit index). */
-    public static List<Integer> extractSelectableV2Indices(CanonicalRoster roster, List<Entity> selectable) {
+    public static List<Integer> extractSelectableIndices(CanonicalRoster roster, List<Entity> selectable) {
         List<Integer> out = new ArrayList<>();
         if (selectable == null) return out;
         for (Entity e : selectable) {
             if (e == null) continue;
-            Integer idx = roster.v2IndexByEntityId.get(e.getId());
+            Integer idx = roster.indexByEntityId.get(e.getId());
             if (idx != null && !out.contains(idx)) {
                 out.add(idx);
             }
@@ -1368,7 +1366,7 @@ public final class RLV2TensorBuilder {
     }
 
     /** Build v2 Movement mask + executable MovePath list aligned with {@code path_index}. */
-    public static List<MovePath> buildMovementMaskV2(
+    public static List<MovePath> buildMovementMask(
             CanonicalRoster roster,
             List<Entity> movers,
             Map<Integer, List<CanonicalMove>> movesByEntityId,
@@ -1377,15 +1375,15 @@ public final class RLV2TensorBuilder {
         maskOut.clear();
         List<Entity> sortedMovers = new ArrayList<>();
         for (Entity m : movers) {
-            if (m != null && roster.v2IndexByEntityId.containsKey(m.getId())) {
+            if (m != null && roster.indexByEntityId.containsKey(m.getId())) {
                 sortedMovers.add(m);
             }
         }
-        sortedMovers.sort(Comparator.comparingInt(e -> roster.v2IndexByEntityId.get(e.getId())));
+        sortedMovers.sort(Comparator.comparingInt(e -> roster.indexByEntityId.get(e.getId())));
 
         int pathIdx = 0;
         for (Entity mover : sortedMovers) {
-            int srcIdx = roster.v2IndexByEntityId.get(mover.getId());
+            int srcIdx = roster.indexByEntityId.get(mover.getId());
             List<CanonicalMove> moves = movesByEntityId.getOrDefault(mover.getId(), List.of());
             for (CanonicalMove cm : moves) {
                 pathsOut.add(cm.path);
@@ -1416,21 +1414,21 @@ public final class RLV2TensorBuilder {
      * cutoff, {@code is_rear_arc}, {@code in_forward_arc} for TW p. 109 primary enforcement,
      * and full weapon kinematics for canonical weapon-slot construction in Python {@code StateParser}).
      */
-    public static List<RLActionMask.RLTwistMask> buildFiringMaskV2(
+    public static List<RLActionMask.RLTwistMask> buildFiringMask(
             Game game,
             CanonicalRoster roster,
             List<Entity> shooters) {
         List<RLActionMask.RLTwistMask> validTwists = new ArrayList<>();
         List<Entity> sortedShooters = new ArrayList<>();
         for (Entity s : shooters) {
-            if (s != null && roster.v2IndexByEntityId.containsKey(s.getId())) {
+            if (s != null && roster.indexByEntityId.containsKey(s.getId())) {
                 sortedShooters.add(s);
             }
         }
-        sortedShooters.sort(Comparator.comparingInt(e -> roster.v2IndexByEntityId.get(e.getId())));
+        sortedShooters.sort(Comparator.comparingInt(e -> roster.indexByEntityId.get(e.getId())));
 
         for (Entity shooter : sortedShooters) {
-            int srcIdx = roster.v2IndexByEntityId.get(shooter.getId());
+            int srcIdx = roster.indexByEntityId.get(shooter.getId());
             int originalSecFacing = shooter.getSecondaryFacing();
 
             List<Integer> twists;
@@ -1465,7 +1463,7 @@ public final class RLV2TensorBuilder {
                         List<WeaponMounted> wList = roster.orderedWeapons(shooter);
                         for (int wi = 0; wi < wList.size(); wi++) {
                             WeaponMounted wm = wList.get(wi);
-                            if (!isWeaponReadyV2(shooter, wm)) continue;
+                            if (!isWeaponReady(shooter, wm)) continue;
 
                             ensureWeaponLoadedFromPool(shooter, wm);
                             ToHitData toHit = WeaponAttackAction.toHit(
@@ -1527,21 +1525,21 @@ public final class RLV2TensorBuilder {
     }
 
     /** Build v2 Physical mask matching {@code action_tree.rs:1139-1256} (distance==1, to_hit<=12, exact damage). */
-    public static List<RLActionMask.RLTargetMask> buildPhysicalMaskV2(
+    public static List<RLActionMask.RLTargetMask> buildPhysicalMask(
             Game game,
             CanonicalRoster roster,
             List<Entity> shooters) {
         List<RLActionMask.RLTargetMask> targetsMask = new ArrayList<>();
         List<Entity> sortedShooters = new ArrayList<>();
         for (Entity s : shooters) {
-            if (s != null && roster.v2IndexByEntityId.containsKey(s.getId())) {
+            if (s != null && roster.indexByEntityId.containsKey(s.getId())) {
                 sortedShooters.add(s);
             }
         }
-        sortedShooters.sort(Comparator.comparingInt(e -> roster.v2IndexByEntityId.get(e.getId())));
+        sortedShooters.sort(Comparator.comparingInt(e -> roster.indexByEntityId.get(e.getId())));
 
         for (Entity shooter : sortedShooters) {
-            int srcIdx = roster.v2IndexByEntityId.get(shooter.getId());
+            int srcIdx = roster.indexByEntityId.get(shooter.getId());
             if (shooter.getPosition() == null) continue;
 
             for (int ti = 0; ti < roster.units.size(); ti++) {

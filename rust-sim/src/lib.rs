@@ -1,4 +1,4 @@
-//! rust_sim: Verified 3025 IntroTech Classic BattleTech Simulator (v2 shared contract).
+//! rust_sim: Verified 3025 IntroTech Classic BattleTech Simulator (`schema/state_schema.json`).
 
 pub mod action_tree;
 pub mod board;
@@ -22,8 +22,8 @@ pub mod py_bindings;
 #[cfg(kani)]
 mod kani_proofs;
 
-/// Frozen v2.1 tensor & action-tree contract version matching `schema/v2_schema.json`.
-pub const SCHEMA_VERSION: &str = "2.1";
+/// Canonical tensor & action-tree contract version matching `schema/state_schema.json`.
+pub const SCHEMA_VERSION: &str = "1.0";
 
 pub fn schema_version() -> &'static str {
     SCHEMA_VERSION
@@ -39,8 +39,8 @@ mod tests {
     };
 
     #[test]
-    fn test_schema_version_matches_v2() {
-        assert_eq!(schema_version(), "2.1");
+    fn test_schema_version_matches_contract() {
+        assert_eq!(schema_version(), "1.0");
     }
 
     #[test]

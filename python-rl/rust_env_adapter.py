@@ -1,6 +1,6 @@
 """
 Zero-copy / fast batch collation adapter bridging `rust_sim` NumPy observations
-directly into PyTorch Geometric `HeteroData` batches conforming to `schema/v2_schema.json`.
+directly into PyTorch Geometric `HeteroData` batches conforming to `schema/state_schema.json`.
 """
 
 from __future__ import annotations
@@ -212,7 +212,7 @@ def collate_rust_obs_batch(
             )
         )
     else:
-        batch["action"].x = torch.empty((0, 16), dtype=torch.float32)
+        batch["action"].x = torch.empty((0, 17), dtype=torch.float32)
         for attr in (
             "action_type_id",
             "parent_idx",

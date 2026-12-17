@@ -14,12 +14,12 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 from env import MegaMekEnvironment
 from models.agent import MegaMekAgent
 from state_parser import StateParser
-from train_v2 import load_checkpoint
+from training.common import load_checkpoint
 
 app = Flask(__name__, template_folder="templates")
 
 device = torch.device("cpu")
-agent = MegaMekAgent(hidden_dim=128, ensemble_size=8).to(device)
+agent = MegaMekAgent(hidden_dim=128).to(device)
 agent.eval()
 
 # Runtime state
@@ -46,9 +46,9 @@ def load_agent_checkpoint(model_path=None):
         [model_path]
         if model_path
         else [
-            os.path.join(base_dir, "v2_1_stage1_2v2_princess.pt"),
-            os.path.join(base_dir, "v2_stage1_2v2_princess.pt"),
-            os.path.join(base_dir, "v2_league_2v2.pt"),
+            os.path.join(base_dir, "rl_d256_league.pt"),
+            os.path.join(base_dir, "rl_d256_s1.pt"),
+            os.path.join(base_dir, "bc_d256.pt"),
         ]
     )
     for path in candidates:
@@ -57,11 +57,11 @@ def load_agent_checkpoint(model_path=None):
                 loaded_agent, _ = load_checkpoint(Path(path), device=device)
                 agent = loaded_agent
                 agent.eval()
-                print(f"[Debugger] Loaded v2.1 checkpoint: {path}")
+                print(f"[Debugger] Loaded checkpoint: {path}")
                 return True
             except Exception as e:
                 print(f"[Debugger] Failed to load {path}: {e}")
-    print("[Debugger] Using freshly initialized MegaMekAgent v2.1 weights.")
+    print("[Debugger] Using freshly initialized MegaMekAgent weights.")
     return False
 
 

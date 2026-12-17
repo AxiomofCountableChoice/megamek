@@ -52,6 +52,8 @@ public class PrincessOfflineTrainer {
         int maxRounds = 30;
         String p1Meks = "";
         String p2Meks = "";
+        String princessProfile = "DEFAULT";
+        String princessDials = "";
         int randomBVTarget = 0;
         int maxMeks = 4;
         boolean autoSaveMidGame = false;
@@ -85,6 +87,10 @@ public class PrincessOfflineTrainer {
                 p1Meks = args[++i];
             } else if (args[i].equalsIgnoreCase("-p2meks")) {
                 p2Meks = args[++i];
+            } else if (args[i].equalsIgnoreCase("-princessProfile")) {
+                princessProfile = args[++i];
+            } else if (args[i].equalsIgnoreCase("-princessDials")) {
+                princessDials = args[++i];
             } else if (args[i].equalsIgnoreCase("-randomBV")) {
                 randomBVTarget = Integer.parseInt(args[++i]);
             } else if (args[i].equalsIgnoreCase("-maxMeks")) {
@@ -257,10 +263,21 @@ public class PrincessOfflineTrainer {
                 p1 = new RLBotClient(targetP1Name, "localhost", resolver.port, resolver.port + 1000);
                 // Pass listenPort = 0 so P2 Princess does not stall 30s waiting on an unused BC socket
                 RLDataCollectionPrincess p2Bot = new RLDataCollectionPrincess(targetP2Name, "localhost", resolver.port, 0);
-                megamek.client.bot.princess.BehaviorSettings bs = p2Bot.getBehaviorSettings().getCopy();
-                bs.setAutoFlee(false);
-                bs.setForcedWithdrawal(false);
+                megamek.client.bot.princess.BehaviorSettings bs = buildPrincessBehavior(princessProfile, princessDials);
                 p2Bot.setBehaviorSettings(bs);
+                System.out.println(String.format(
+                        "Configured Princess P2 profile=%s (agg=%d pres=%d fall=%d herd=%d brav=%d anti=%d tmm=%d pirate=%s autoFlee=%s forcedWithdrawal=%s)",
+                        bs.getDescription(),
+                        bs.getHyperAggressionIndex(),
+                        bs.getSelfPreservationIndex(),
+                        bs.getFallShameIndex(),
+                        bs.getHerdMentalityIndex(),
+                        bs.getBraveryIndex(),
+                        bs.getAntiCrowding(),
+                        bs.getFavorHigherTMM(),
+                        bs.iAmAPirate(),
+                        bs.shouldAutoFlee(),
+                        bs.isForcedWithdrawal()));
                 p2 = p2Bot;
             } else {
                 // Used for bcDataGen or default manual operation
@@ -640,6 +657,75 @@ public class PrincessOfflineTrainer {
                 System.exit(0);
             }
         }
+    }
+
+    /**
+     * Constructs an authentic Princess BehaviorSettings profile with forcedWithdrawal=false
+     * and autoFlee=false always enforced so cautious/pirate profiles fight to the finish
+     * rather than retreating off-board.
+     */
+    private static megamek.client.bot.princess.BehaviorSettings buildPrincessBehavior(
+            String profileName, String dialsSpec) throws Exception {
+        megamek.client.bot.princess.BehaviorSettingsFactory factory =
+                megamek.client.bot.princess.BehaviorSettingsFactory.getInstance();
+        String key = (profileName == null ? "DEFAULT" : profileName.trim().toUpperCase(java.util.Locale.ROOT));
+        megamek.client.bot.princess.BehaviorSettings bs;
+        switch (key) {
+            case "RUTHLESS" -> bs = factory.RUTHLESS_BEHAVIOR.getCopy();
+            case "BERSERK" -> bs = factory.BERSERK_BEHAVIOR.getCopy();
+            case "CAUTIOUS_SNIPER", "COWARDLY" -> {
+                bs = factory.COWARDLY_BEHAVIOR.getCopy();
+                bs.setDescription("CAUTIOUS_SNIPER");
+                bs.setAntiCrowding(2);
+                bs.setFavorHigherTMM(5);
+            }
+            case "COHESIVE_LANCE", "COHESIVE" -> {
+                bs = factory.DEFAULT_BEHAVIOR.getCopy();
+                bs.setDescription("COHESIVE_LANCE");
+                bs.setHyperAggressionIndex(6);
+                bs.setSelfPreservationIndex(7);
+                bs.setFallShameIndex(6);
+                bs.setHerdMentalityIndex(9);
+                bs.setBraveryIndex(7);
+                bs.setAntiCrowding(2);
+                bs.setFavorHigherTMM(3);
+                bs.setNumberOfEnemiesToConsiderFacing(2);
+                bs.setExclusiveHerding(false);
+            }
+            case "PIRATE" -> bs = factory.PIRATE_BEHAVIOR.getCopy();
+            case "DEFAULT" -> bs = factory.DEFAULT_BEHAVIOR.getCopy();
+            default -> {
+                megamek.client.bot.princess.BehaviorSettings named = factory.getBehavior(profileName);
+                bs = (named != null) ? named.getCopy() : factory.DEFAULT_BEHAVIOR.getCopy();
+            }
+        }
+        if (dialsSpec != null && !dialsSpec.isBlank()) {
+            for (String token : dialsSpec.split(",")) {
+                String[] kv = token.trim().split("=", 2);
+                if (kv.length != 2) continue;
+                String k = kv[0].trim().toLowerCase(java.util.Locale.ROOT);
+                String v = kv[1].trim();
+                switch (k) {
+                    case "agg", "hyperaggression" -> bs.setHyperAggressionIndex(Integer.parseInt(v));
+                    case "pres", "selfpreservation" -> bs.setSelfPreservationIndex(Integer.parseInt(v));
+                    case "fall", "fallshame" -> bs.setFallShameIndex(Integer.parseInt(v));
+                    case "herd", "herdmentality" -> bs.setHerdMentalityIndex(Integer.parseInt(v));
+                    case "brav", "bravery" -> bs.setBraveryIndex(Integer.parseInt(v));
+                    case "anti", "anticrowding" -> bs.setAntiCrowding(Integer.parseInt(v));
+                    case "tmm", "favorhighertmm" -> bs.setFavorHigherTMM(Integer.parseInt(v));
+                    case "enemiesfacing" -> bs.setNumberOfEnemiesToConsiderFacing(Integer.parseInt(v));
+                    case "facingtol" -> bs.setAllowFacingTolerance(Integer.parseInt(v));
+                    case "exclherd" -> bs.setExclusiveHerding(Boolean.parseBoolean(v));
+                    case "pirate" -> bs.setIAmAPirate(Boolean.parseBoolean(v));
+                    default -> System.out.println("WARNING: Unknown princess dial key: " + k);
+                }
+            }
+        }
+        // Scientific integrity invariant: never let Princess flee off-board for free wins.
+        bs.setAutoFlee(false);
+        bs.setForcedWithdrawal(false);
+        bs.setDestinationEdge(megamek.client.bot.princess.CardinalEdge.NONE);
+        return bs;
     }
 
     private static java.util.List<megamek.common.units.Entity> generateForceByBV(int targetBV, java.util.List<megamek.common.loaders.MekSummary> validMeks, int maxMeksPerSide) {

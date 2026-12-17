@@ -1,0 +1,302 @@
+"""
+Shared utilities for BattleTech RL training, checkpointing, annealing schedules,
+weight-norm diagnostics, Rust-bot evaluation, and replay export.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+
+PYTHON_RL_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = PYTHON_RL_DIR.parent
+MM_DATA_DIR = REPO_ROOT.parent / "mm-data" / "data"
+if str(PYTHON_RL_DIR) not in sys.path:
+    sys.path.insert(0, str(PYTHON_RL_DIR))
+
+from models.agent import MegaMekAgent
+from rust_env_adapter import collate_rust_obs_batch
+
+
+def default_training_assets(preset: str = "standard") -> Tuple[List[str], List[str]]:
+    """Return official `16x17` IntroTech boards & iconic 3025 BattleMechs."""
+    boards = [
+        MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Grassland 3.board",
+        MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Desert 2.board",
+        MM_DATA_DIR / "boards" / "Deserts" / "16x17 Mines 1.board",
+        MM_DATA_DIR / "boards" / "Deserts" / "16x17 Mines 2.board",
+        MM_DATA_DIR / "boards" / "GrassLands" / "16x17 Grasslands Lakes.board",
+    ]
+    base = MM_DATA_DIR / "mekfiles" / "meks" / "3039u"
+    if preset == "fast":
+        mechs = [
+            base / "Hunchback HBK-4G.mtf",
+            base / "Centurion CN9-A.mtf",
+            base / "Wolverine WVR-6R.mtf",
+            base / "Shadow Hawk SHD-2H.mtf",
+        ]
+        boards = boards[:3]
+    elif preset == "extended":
+        mechs = [
+            base / "Hunchback HBK-4G.mtf",
+            base / "Centurion CN9-A.mtf",
+            base / "Wolverine WVR-6R.mtf",
+            base / "Shadow Hawk SHD-2H.mtf",
+            base / "Awesome AWS-8Q.mtf",
+            base / "Catapult CPLT-C1.mtf",
+            base / "Jenner JR7-D.mtf",
+            base / "Warhammer WHM-6R.mtf",
+            base / "Atlas AS7-D.mtf",
+            base / "Thunderbolt TDR-5S.mtf",
+            base / "Griffin GRF-1N.mtf",
+            base / "Panther PNT-9R.mtf",
+        ]
+    else:
+        mechs = [
+            base / "Hunchback HBK-4G.mtf",
+            base / "Centurion CN9-A.mtf",
+            base / "Wolverine WVR-6R.mtf",
+            base / "Shadow Hawk SHD-2H.mtf",
+            base / "Awesome AWS-8Q.mtf",
+            base / "Catapult CPLT-C1.mtf",
+            base / "Jenner JR7-D.mtf",
+            base / "Warhammer WHM-6R.mtf",
+        ]
+    return [str(p) for p in boards], [str(p) for p in mechs]
+
+
+def parse_stages(s: str) -> Tuple[int, ...]:
+    return tuple(int(x.strip()) for x in s.split(",") if x.strip())
+
+
+def parse_team_sizes(s: Optional[str]) -> Optional[List[int]]:
+    if not s:
+        return None
+    vals = [int(x.strip()) for x in s.split(",") if x.strip()]
+    return vals if vals else None
+
+
+def compute_annealed_weight(
+    step: int,
+    initial: float,
+    final: float = 0.0,
+    warmup_steps: int = 0,
+    decay_steps: int = 5000,
+    schedule: str = "cosine",
+) -> float:
+    """Scalar annealing schedule (`cosine`, `linear`, or `exponential`) with warmup."""
+    if step < warmup_steps:
+        return float(initial)
+    if decay_steps <= 0 or step >= warmup_steps + decay_steps:
+        return float(final)
+    progress = min(1.0, max(0.0, (step - warmup_steps) / float(decay_steps)))
+    if schedule == "linear":
+        return float(initial + (final - initial) * progress)
+    if schedule == "exponential":
+        if initial <= 0.0:
+            return float(final)
+        ratio = max(final, 1e-6) / initial
+        val = initial * (ratio ** progress)
+        return float(final if progress >= 1.0 else val)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return float(final + (initial - final) * cosine)
+
+
+@torch.no_grad()
+def compute_weight_norm(model: nn.Module) -> float:
+    """Global L2 norm of all trainable parameters (monitors weight decay & grokking dynamics)."""
+    sq_sum = 0.0
+    for p in model.parameters():
+        sq_sum += float(p.detach().float().pow(2).sum().item())
+    return math.sqrt(sq_sum)
+
+
+def save_checkpoint_atomic(
+    path: Path,
+    agent: MegaMekAgent,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    meta: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Atomically write a canonical schema `1.0` MegaMekAgent checkpoint."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    payload = {
+        "schema_version": agent.schema_version,
+        "feature_dims": dict(agent.encoder.feature_dims),
+        "context_dim": agent.encoder.context_dim,
+        "action_feature_dim": agent.action_feature_dim,
+        "hidden_dim": agent.hidden_dim,
+        "hgt_stages": agent.encoder.hgt_stages,
+        "num_latent_queries": agent.encoder.num_latent_queries,
+        "num_heads": getattr(agent.encoder, "num_heads", 4),
+        "num_val_queries": agent.num_val_queries,
+        "model_state_dict": agent.state_dict(),
+        "meta": meta or {},
+    }
+    if optimizer is not None:
+        payload["optimizer_state_dict"] = optimizer.state_dict()
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dict[str, Any]]:
+    """Load a canonical schema `1.0` MegaMekAgent checkpoint cleanly."""
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    agent = MegaMekAgent(
+        hidden_dim=int(ckpt.get("hidden_dim", 128)),
+        action_feature_dim=int(ckpt.get("action_feature_dim", 17)),
+        num_latent_queries=int(ckpt.get("num_latent_queries", 32)),
+        hgt_stages=tuple(ckpt.get("hgt_stages", (4, 2))),
+        num_heads=int(ckpt.get("num_heads", 4)),
+        num_val_queries=int(ckpt.get("num_val_queries", 4)),
+        feature_dims=ckpt.get("feature_dims"),
+        context_dim=ckpt.get("context_dim"),
+        schema_version=str(ckpt.get("schema_version", "1.0")),
+    ).to(device)
+    agent.load_state_dict(ckpt["model_state_dict"])
+    return agent, ckpt
+
+
+@torch.no_grad()
+def evaluate_vs_rust_bot(
+    agent: MegaMekAgent,
+    board_paths: Sequence[str],
+    mech_paths: Sequence[str],
+    num_matches: int = 32,
+    team_size: int = 1,
+    team_sizes: Optional[Sequence[int]] = None,
+    device: torch.device = torch.device("cuda"),
+    deterministic: bool = True,
+    bot_temperature: float = 0.0,
+    bot_profile: str = "princess",
+    seed: int = 7777,
+    max_rounds: int = 30,
+) -> Dict[str, float]:
+    """
+    Evaluate `agent` against the native Rust tactical heuristic bot over `num_matches`
+    full skirmishes (balanced 50/50 between P0 and P1 sides, unbiased full waves).
+    """
+    import rust_sim  # type: ignore
+
+    was_training = agent.training
+    agent.eval()
+
+    num_envs = min(num_matches, 64)
+    vec = rust_sim.VecBattleTechEnv(
+        num_envs,
+        list(board_paths),
+        list(mech_paths),
+        team_size=team_size,
+        seed=seed,
+        max_rounds=max_rounds,
+        team_sizes=list(team_sizes) if team_sizes else None,
+    )
+    vec.set_bot_profile(bot_profile)
+    vec.set_shaping_weights(0.0, 0.0)
+    policy_sides = [i % 2 for i in range(num_envs)]
+    obs_list = vec.reset_vs_bot(policy_sides, bot_temperature)
+
+    wins = 0
+    losses = 0
+    draws = 0
+    completed = 0
+    total_steps = 0
+
+    use_amp = device.type == "cuda"
+    while completed < num_matches:
+        wave_target = min(num_envs, num_matches - completed)
+        wave_done = [i >= wave_target for i in range(num_envs)]
+        while not all(wave_done):
+            batch = collate_rust_obs_batch(obs_list, device=device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                paths, _lps, _vp = agent.act_batch(batch, deterministic=deterministic)
+            obs_list, _rews, dones, winners = vec.step_batch_vs_bot(
+                paths, policy_sides, bot_temperature
+            )
+            total_steps += num_envs
+            for i in range(wave_target):
+                if not wave_done[i] and bool(dones[i]):
+                    wave_done[i] = True
+                    completed += 1
+                    w = winners[i]
+                    if w is None:
+                        draws += 1
+                    elif int(w) == policy_sides[i]:
+                        wins += 1
+                    else:
+                        losses += 1
+        if completed < num_matches:
+            obs_list = vec.reset_vs_bot(policy_sides, bot_temperature)
+
+    agent.train(was_training)
+    return {
+        "matches": float(completed),
+        "wins": float(wins),
+        "losses": float(losses),
+        "draws": float(draws),
+        "win_rate": wins / max(completed, 1),
+        "score_rate": (wins + 0.5 * draws) / max(completed, 1),
+        "eval_steps": float(total_steps),
+    }
+
+
+@torch.no_grad()
+def export_policy_vs_bot_replay(
+    agent: MegaMekAgent,
+    board_path: str,
+    team0_mtfs: Sequence[str],
+    team1_mtfs: Sequence[str],
+    out_html: Path,
+    device: torch.device,
+    seed: int = 2026,
+    max_rounds: int = 20,
+) -> Dict[str, Any]:
+    """Play one full recorded match (P0 = trained agent, P1 = Rust bot) & render HTML replay."""
+    import rust_sim  # type: ignore
+
+    val_dir = str(PYTHON_RL_DIR / "validations")
+    if val_dir not in sys.path:
+        sys.path.insert(0, val_dir)
+    from render_game_state import generate_rust_replay_html
+
+    was_training = agent.training
+    agent.eval()
+    env = rust_sim.BattleTechEnv(
+        board_path,
+        list(team0_mtfs),
+        list(team1_mtfs),
+        seed=seed,
+        max_rounds=max_rounds,
+        record_replay=True,
+    )
+    obs = env.obs()
+    done = False
+    steps = 0
+    while not done and steps < 400:
+        if int(obs["active_player"]) == 0:
+            batch = collate_rust_obs_batch([obs], device=device)
+            paths, _, _ = agent.act_batch(batch, deterministic=True)
+            path = paths[0]
+        else:
+            path = env.bot_action_path(0.0)
+        obs, _rew, done, _info = env.step_action_path(path)
+        steps += 1
+
+    agent.train(was_training)
+    replay_data = json.loads(env.export_replay_json())
+    out_html.parent.mkdir(parents=True, exist_ok=True)
+    generate_rust_replay_html(replay_data, out_html)
+    return {
+        "frames": len(replay_data["frames"]),
+        "steps": steps,
+        "winner": replay_data.get("winner"),
+        "rounds": replay_data.get("rounds"),
+        "html_path": str(out_html),
+    }

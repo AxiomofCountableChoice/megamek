@@ -1,6 +1,6 @@
 """
-Pure v2.1 StateParser translating MegaMek `RLDataPipeline` / `RLV2TensorBuilder` MessagePack
-payloads directly into PyTorch Geometric `HeteroData` graphs matching `schema/v2_schema.json`
+Canonical StateParser translating MegaMek `RLDataPipeline` / `RLTensorBuilder` MessagePack
+payloads directly into PyTorch Geometric `HeteroData` graphs matching `schema/state_schema.json`
 and `rust-sim/src/action_tree.rs` bit-for-bit (`torch.allclose(..., atol=1e-6)`).
 """
 
@@ -15,23 +15,24 @@ from torch_geometric.data import HeteroData
 
 class StateParser:
     """
-    Converts v2.1 MegaMek `TOPOLOGY` + step delta payloads into PyG `HeteroData` graphs with:
+    Converts MegaMek `TOPOLOGY` + step delta payloads into PyG `HeteroData` graphs with:
       - `hex.x` `(N_hex, 16)`, `unit.x` `(N_unit, 66)`, `weapon.x` `(N_weapon, 14)`
-      - `global_context` `(1, 14)`
+      - `global_context` `(1, 12)`
       - All 28 canonically sorted bidirectional HGT edge types
-      - Canonical Weapon-Ordered ActionTree on `HeteroData['action']` (`action.x: 16`,
-        3-slot node bindings, `last_primary_capable_slot` + TW p. 109 bijection guard,
-        dynamic `weapon_heat_delta`, and `raw_meta` for live MegaMek decoding).
+      - Canonical Weapon-Ordered ActionTree on `HeteroData['action']` (`action.x: 17`,
+        with binary `HOLD_FIRE` vs. `DECLARE_FIRE` branching in Firing Phase, 3-slot node
+        bindings, `last_primary_capable_slot` + TW p. 109 bijection guard, dynamic
+        `weapon_heat_delta`, and `raw_meta` for live MegaMek decoding).
     """
 
-    SCHEMA_VERSION = "2.1"
+    SCHEMA_VERSION = "1.0"
     HEX_FEAT_DIM = 16
     UNIT_FEAT_DIM = 66
     WEAPON_FEAT_DIM = 14
-    GLOBAL_CTX_DIM = 14
-    ACTION_FEAT_DIM = 16
+    GLOBAL_CTX_DIM = 12
+    ACTION_FEAT_DIM = 17
 
-    # Canonical v2.1 Sub-Action Type IDs (0..9) matching schema/v2_schema.json
+    # Canonical Sub-Action Type IDs (0..10) matching schema/state_schema.json
     ACTION_SELECT_UNIT = 0
     ACTION_MOVE_HEX = 1
     ACTION_MOVE_PATH = 2
@@ -42,6 +43,7 @@ class StateParser:
     ACTION_SELECT_PHYSICAL_TARGET = 7
     ACTION_PHYSICAL_ATTACK = 8
     ACTION_END_OR_HOLD_FIRE = 9
+    ACTION_DECLARE_FIRE = 10
 
     # Exact 2d6 cumulative probability table P(2d6 >= N) for target numbers 2..12
     _TWO_D6_PROBS = {
@@ -175,14 +177,14 @@ class StateParser:
         f5: float = 0.0,
     ) -> List[float]:
         vec = [0.0] * cls.ACTION_FEAT_DIM
-        if 0 <= action_type_id < 10:
+        if 0 <= action_type_id < 11:
             vec[action_type_id] = 1.0
-        vec[10] = float(f0)
-        vec[11] = float(f1)
-        vec[12] = float(f2)
-        vec[13] = float(f3)
-        vec[14] = float(f4)
-        vec[15] = float(f5)
+        vec[11] = float(f0)
+        vec[12] = float(f1)
+        vec[13] = float(f2)
+        vec[14] = float(f3)
+        vec[15] = float(f4)
+        vec[16] = float(f5)
         return vec
 
     def handle_topology(self, payload: Dict[str, Any]) -> None:
@@ -224,16 +226,16 @@ class StateParser:
             phase_id = 2
         phase_norm = phase_id / 2.0
 
-        # 1. Global context (14 dims) + raw rewards metadata
+        # 1. Global context (12 dims) + raw rewards metadata
         rewards_dict = (payload.get("rewards") or {}) if payload else {}
         bv1 = float(rewards_dict.get("bv1", 0.0))
         bv2 = float(rewards_dict.get("bv2", 0.0))
+        alive_bv1 = float(rewards_dict.get("alive_bv1", bv1))
+        alive_bv2 = float(rewards_dict.get("alive_bv2", bv2))
         init_bv1 = float(rewards_dict.get("initial_bv1", 0.0))
         init_bv2 = float(rewards_dict.get("initial_bv2", 0.0))
         vp1 = float(rewards_dict.get("vp1", 0.0))
         vp2 = float(rewards_dict.get("vp2", 0.0))
-        tp1 = float(rewards_dict.get("tp1", 0.0))
-        tp2 = float(rewards_dict.get("tp2", 0.0))
         cur_pid = float(raw_state.get("current_player_id", 0))
 
         raw_gc = raw_state.get("global_context")
@@ -259,8 +261,6 @@ class StateParser:
                     bv2 / tot_ibv,
                     0.0,
                     0.0,
-                    0.0,
-                    0.0,
                     w_val / 32.0,
                     h_val / 34.0,
                 ]],
@@ -268,7 +268,7 @@ class StateParser:
             )
 
         data.raw_rewards = torch.tensor(
-            [[bv1, bv2, init_bv1, init_bv2, vp1, vp2, tp1, tp2, cur_pid]],
+            [[bv1, bv2, alive_bv1, alive_bv2, init_bv1, init_bv2, vp1, vp2, cur_pid]],
             dtype=torch.float32,
         )
 
@@ -368,8 +368,8 @@ class StateParser:
                 f"reachableTMM_{b}",
             )
 
-        # 7. Canonical Weapon-Ordered ActionTree (`action.x: 16`, 3-slot bindings, bijection guard)
-        self._build_action_tree_v2(
+        # 7. Canonical Weapon-Ordered ActionTree (`action.x: 17`, 3-slot bindings, bijection guard)
+        self._build_action_tree(
             data=data,
             context=context,
             phase_norm=phase_norm,
@@ -379,7 +379,7 @@ class StateParser:
         )
         return data, mask
 
-    def _build_action_tree_v2(
+    def _build_action_tree(
         self,
         data: HeteroData,
         context: str,
@@ -636,10 +636,10 @@ class StateParser:
                     (-1, 0, -1, -1, sgid, -1),
                 )
 
-                # Index twist branches by canonical twist order (-1, 0, +1)
+                # Precompute valid twists in canonical twist order (-1, 0, +1)
+                # Only twists with >= 1 enemy reachable at to_hit <= 12 are kept.
                 tw_list = sorted(twists_by_src.get(ui, []), key=lambda t: int(t.get("twist", 0)))
-                bc_twist_nodes: Dict[int, Tuple[int, Dict[int, Tuple[int, bool, List[Tuple[int, Dict[int, int], int]]]]]] = {}
-
+                prepared_twists = []
                 for tw_dict in tw_list:
                     tw = int(tw_dict.get("twist", 0))
                     raw_targets = sorted(
@@ -647,11 +647,8 @@ class StateParser:
                         key=lambda tg: int(tg.get("target_entity_index", -1)),
                     )
 
-                    # Primary-capable targets: targets with >= 1 valid weapon (to_hit <= 12)
                     primary_capable: List[Tuple[Dict[str, Any], List[Dict[str, Any]], float]] = []
-                    # Also collect map: (weapon_ord, weapon_id) -> weapon metadata across all usable weapons
                     usable_w_by_ord: Dict[int, Dict[str, Any]] = {}
-                    # Map (target_idx, weapon_ord) -> weapon mask entry
                     tw_weapon_lookup: Dict[Tuple[int, int], Dict[str, Any]] = {}
                     target_by_idx: Dict[int, Dict[str, Any]] = {}
 
@@ -674,13 +671,48 @@ class StateParser:
                             max_edmg += self.expected_weapon_damage(w_m, int(w_m["to_hit"]))
                         primary_capable.append((tg, valid_ws, max_edmg))
 
-                    if not primary_capable:
-                        continue
+                    if primary_capable:
+                        prepared_twists.append(
+                            (tw_dict, tw, primary_capable, usable_w_by_ord, tw_weapon_lookup, target_by_idx)
+                        )
 
+                bc_twist_nodes: Dict[
+                    int,
+                    Tuple[int, int, Dict[int, Tuple[int, bool, List[Tuple[int, Dict[int, int], int]]]]],
+                ] = {}
+
+                if prepared_twists:
+                    # Emit single binary DECLARE_FIRE sibling under SELECT_UNIT iff >= 1 valid twist exists
+                    declare_node = push_node(
+                        self.ACTION_DECLARE_FIRE,
+                        (phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0),
+                        u_node,
+                        -999,
+                        ui,
+                        -1,
+                        0,
+                        -1,
+                        0.0,
+                        -1,
+                        False,
+                        False,
+                        (-1, 0, -1, -1, sgid, -1),
+                    )
+                else:
+                    declare_node = -1
+
+                for (
+                    tw_dict,
+                    tw,
+                    primary_capable,
+                    usable_w_by_ord,
+                    tw_weapon_lookup,
+                    target_by_idx,
+                ) in prepared_twists:
                     tw_node = push_node(
                         self.ACTION_TORSO_TWIST,
                         (float(tw), 0.0, 0.0, 0.0, 0.0, 0.0),
-                        u_node,
+                        declare_node,
                         -999,
                         ui,
                         -1,
@@ -693,6 +725,7 @@ class StateParser:
                         (-1, tw, -1, -1, sgid, -1),
                     )
                     tw_dict["node_idx"] = tw_node
+                    tw_dict["declare_node_idx"] = declare_node
                     tw_dict["unit_node_idx"] = u_node
                     tw_dict["end_node_idx"] = hold_node
 
@@ -825,14 +858,14 @@ class StateParser:
                             bc_slots_info.append((w_gid, assign_by_tgt, skip_node))
 
                         bc_prim_map[p_ei] = (prim_node, p_in_front, bc_slots_info)
-                    bc_twist_nodes[tw] = (tw_node, bc_prim_map)
+                    bc_twist_nodes[tw] = (declare_node, tw_node, bc_prim_map)
 
                 # Reconstruct canonical teacher-forcing y_sequence for WEAPON_BC if matching unit
                 if target_action and (ui == chosen_u or (chosen_u == -1 and len(selectable_units) == 1)):
                     if not chosen_atks:
                         true_seq = [u_node, hold_node]
                     elif chosen_tw in bc_twist_nodes:
-                        tw_node, bc_prim_map = bc_twist_nodes[chosen_tw]
+                        dec_node, tw_node, bc_prim_map = bc_twist_nodes[chosen_tw]
                         # Determine TW p. 109 primary target: first forward-arc attacked target, else first attacked target
                         atk_by_wid: Dict[int, int] = {}
                         ordered_tgts: List[int] = []
@@ -856,7 +889,7 @@ class StateParser:
                                     break
                         if prim_t >= 0:
                             prim_node, _, bc_slots_info = bc_prim_map[prim_t]
-                            seq = [u_node, tw_node, prim_node]
+                            seq = [u_node, dec_node, tw_node, prim_node]
                             for w_gid, assign_by_tgt, skip_node in bc_slots_info:
                                 want_t = atk_by_wid.get(w_gid, -1)
                                 if want_t in assign_by_tgt:

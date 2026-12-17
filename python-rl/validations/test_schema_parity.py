@@ -1,23 +1,24 @@
 """
-Phase 4 Layer 4 Verification Gate: Java Native v2.1 Bridge vs. rust-sim Neural Tensor Parity.
+Layer 4 Verification Gate: Java Native Bridge vs. rust-sim Neural Tensor Parity (Schema 1.0).
 
 Proves bit-for-bit (`torch.allclose(..., atol=1e-6)`) equivalence between:
-  Path A (Live MegaMek Deployment): Java `RLV2TensorBuilder` / `RLDataPipeline` -> Python `StateParser`
-  Path B (Fast Rust Training Sim):  Rust `action_tree.rs` (`extract_v2_obs_from_parity_json`) -> `obs_to_heterodata`
+  Path A (Live MegaMek Deployment): Java `RLTensorBuilder` / `RLDataPipeline` -> Python `StateParser`
+  Path B (Fast Rust Training Sim):  Rust `action_tree.rs` (`extract_obs_from_parity_json`) -> `obs_to_heterodata`
 
 Covers:
   1. 15 diverse hydrated scenarios via `RLParityOracle` (1v1/2v2/4v4, Movement/Firing/Physical,
-     destroyed locations & `-1` armor clamping, rear armor, prone/locked secondary facing,
-     shutdown, unconscious pilot, pilot hits, immobile TMM `-4 -> 0`, gyro/engine/sensor/limb crits,
-     explosive ammo bins & depletion, ammo pooling, rear-mounted weapons, outOfGameEntitiesVector,
-     EjectedCrew exclusion, TW p. 109 Forced Forward-Arc Primary Target split-fire, `to_hit == 12`
-     cutoff, distinct pavement vs road, water/woods/elevation, P1 perspective & initiative).
+     binary `HOLD_FIRE` vs `DECLARE_FIRE` Firing tree, destroyed locations & `-1` armor clamping,
+     rear armor, prone/locked secondary facing, shutdown, unconscious pilot, pilot hits, immobile
+     TMM `-4 -> 0`, gyro/engine/sensor/limb crits, explosive ammo bins & depletion, ammo pooling,
+     rear-mounted weapons, outOfGameEntitiesVector, EjectedCrew exclusion, TW p. 109 Forced
+     Forward-Arc Primary Target split-fire, `to_hit == 12` cutoff, distinct pavement vs road,
+     water/woods/elevation, P1 perspective & initiative).
   2. TRO 3025 combined-arms ground encoding (`Mek`, turreted `Tank` unlocked & locked, turretless
      `Tank`, and `Infantry` platoon) through `StateParser` + `MegaMekAgent`.
-  3. Full `MegaMekAgent(hidden_dim=128, hgt_stages=(4, 2))` neural logit & 8-head Critic parity
-     (`atol=1e-6`) across all 3 phases.
-  4. `_decode_trajectory` banker's rounding (`0.5 -> Firing`), Physical ID `8`, and primary-target-first
-     weapon ordering.
+  3. Full `MegaMekAgent(hidden_dim=128, hgt_stages=(4, 2))` neural logit & `AttentionPooledCritic`
+     parity (`atol=1e-6`) across all 3 phases.
+  4. `_decode_trajectory` banker's rounding (`0.5 -> Firing`), `DECLARE_FIRE` skipping, Physical ID `8`,
+     and primary-target-first weapon ordering.
   5. Live TCP MessagePack round-trip against a real headless MegaMek JVM (`RL_INCLUDE_PARITY_STATE=true`)
      verifying `atol=1e-6` live tensor parity with zero `rust-sim` runtime dependency in the bridge.
 """
@@ -92,13 +93,13 @@ def parity_assets() -> Dict[str, Path]:
     }
 
 
-def _call_rust_extract_v2(scenario: Dict[str, Any]) -> Dict[str, Any]:
+def _call_rust_extract_obs(scenario: Dict[str, Any]) -> Dict[str, Any]:
     active_p = int(scenario.get("active_player", 0))
     init_me = bool(scenario.get("initiative_winner_is_me", True))
     init_winner = active_p if init_me else (1 - active_p)
     sel_ids = [int(x) for x in (scenario.get("selectable_ids") or [])]
     pending = scenario.get("pending_weapon_attacks") or []
-    return rust_sim.extract_v2_obs_from_parity_json(
+    return rust_sim.extract_obs_from_parity_json(
         scenario.get("board") or scenario.get("board_path"),
         int(scenario.get("width", 16)),
         int(scenario.get("height", 17)),
@@ -121,18 +122,17 @@ def _extract_java_and_rust_graphs(
 ) -> Tuple[Any, Any, Dict[str, Any], Dict[str, Any]]:
     """Run identical scenario JSON through Java RLParityOracle -> StateParser and rust_sim."""
     req = dict(scenario)
-    req["cmd"] = "extract_v2_obs"
+    req["cmd"] = "extract_obs"
     if "board" in req and "board_path" not in req:
         req["board_path"] = req["board"]
     mm_resp = oracle.request(req)
-    assert mm_resp.get("ok"), f"Oracle extract_v2_obs failed: {mm_resp}"
+    assert mm_resp.get("ok"), f"Oracle extract_obs failed: {mm_resp}"
 
     parser = StateParser()
     parser.handle_topology(mm_resp["topology"])
     g_java, mask_java = parser.parse_to_heterodata(mm_resp["payload"])
 
-    # Rust extraction from identical scenario JSON
-    rust_obs = _call_rust_extract_v2(scenario)
+    rust_obs = _call_rust_extract_obs(scenario)
     g_rust = obs_to_heterodata(rust_obs)
     return g_java, g_rust, mm_resp["payload"], rust_obs
 
@@ -613,16 +613,30 @@ def _build_parity_scenarios(a: Dict[str, Path]) -> List[Tuple[str, Dict[str, Any
     return scenarios
 
 
-def test_oracle_v2_1_tensor_parity_scenarios(oracle: OracleClient, parity_assets: Dict[str, Path]):
+def test_oracle_tensor_parity_scenarios(oracle: OracleClient, parity_assets: Dict[str, Path]):
     """Verify exact Layer 4 tensor & ActionTree parity across all 15 hydrated scenarios."""
     scenarios = _build_parity_scenarios(parity_assets)
     tw_p109_checked = False
+    declare_fire_checked = False
 
     for name, scen in scenarios:
         g_java, g_rust, _, _ = _extract_java_and_rust_graphs(oracle, scen)
         assert_graphs_parity(g_java, g_rust, label=name, atol=1e-6)
+        assert g_java.global_context.shape == (1, 12)
+        assert g_java["action"].x.shape[1] == 17
 
-        # Spot-check key v2.1 sigma-algebra semantics directly
+        if scen["phase"] == "FIRING":
+            act = g_java["action"]
+            dec_mask = act.action_type_id == StateParser.ACTION_DECLARE_FIRE
+            if dec_mask.any():
+                declare_fire_checked = True
+                # Every TORSO_TWIST must have a DECLARE_FIRE parent!
+                tw_mask = act.action_type_id == StateParser.ACTION_TORSO_TWIST
+                for tw_idx in tw_mask.nonzero(as_tuple=True)[0].tolist():
+                    par = int(act.parent_idx[tw_idx].item())
+                    assert int(act.action_type_id[par].item()) == StateParser.ACTION_DECLARE_FIRE
+
+        # Spot-check key sigma-algebra semantics directly
         if name == "02_1v1_firing_rear_weapon_and_explosive_ammo":
             # CN9-A has a rear-mounted Medium Laser -> weapon.x[:, 12] must have at least one 1.0
             assert (g_java["weapon"].x[:, 12] > 0.5).any(), "Expected rear-mounted weapon flag on CN9-A"
@@ -665,6 +679,7 @@ def test_oracle_v2_1_tensor_parity_scenarios(oracle: OracleClient, parity_assets
             tw_p109_checked = True
 
     assert tw_p109_checked
+    assert declare_fire_checked
 
 
 # ---------------------------------------------------------------------------
@@ -672,11 +687,11 @@ def test_oracle_v2_1_tensor_parity_scenarios(oracle: OracleClient, parity_assets
 # ---------------------------------------------------------------------------
 
 
-def test_combined_arms_tank_and_infantry_v2_1_encoding(oracle: OracleClient, parity_assets: Dict[str, Path]):
-    """Verify Java RLV2TensorBuilder -> StateParser -> MegaMekAgent handles Meks, Tanks & Infantry cleanly."""
+def test_combined_arms_tank_and_infantry_encoding(oracle: OracleClient, parity_assets: Dict[str, Path]):
+    """Verify Java RLTensorBuilder -> StateParser -> MegaMekAgent handles Meks, Tanks & Infantry cleanly."""
     for unlocked_or_locked in (False, True):
         req = {
-            "cmd": "extract_v2_obs",
+            "cmd": "extract_obs",
             "board_path": str(parity_assets["grassland_3"]),
             "phase": "FIRING",
             "round": 2,
@@ -699,7 +714,7 @@ def test_combined_arms_tank_and_infantry_v2_1_encoding(oracle: OracleClient, par
             ],
         }
         resp = oracle.request(req)
-        assert resp.get("ok"), f"Combined-arms extract_v2_obs failed: {resp}"
+        assert resp.get("ok"), f"Combined-arms extract_obs failed: {resp}"
 
         parser = StateParser()
         parser.handle_topology(resp["topology"])
@@ -741,16 +756,16 @@ def test_combined_arms_tank_and_infantry_v2_1_encoding(oracle: OracleClient, par
 
         # Verify MegaMekAgent forward + action decoding works cleanly on combined-arms graph
         torch.manual_seed(7)
-        agent = MegaMekAgent(hidden_dim=64, ensemble_size=4, hgt_stages=(2, 2))
+        agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2))
         agent.eval()
         with torch.no_grad():
-            action_dict, v_mean, _, lp = agent.get_action(g, mask, deterministic=True, beam_width=2)
-        assert torch.isfinite(v_mean).all() and np.isfinite(lp)
+            action_dict, v_pred, _, lp = agent.get_action(g, mask, deterministic=True, beam_width=2)
+        assert torch.isfinite(v_pred).all() and np.isfinite(lp)
         assert "selected_entity_id" in action_dict and "attacks" in action_dict
 
 
 # ---------------------------------------------------------------------------
-# 3. End-to-End Neural Logit & 8-Head Critic Parity (atol=1e-6)
+# 3. End-to-End Neural Logit & AttentionPooledCritic Parity (atol=1e-6)
 # ---------------------------------------------------------------------------
 
 
@@ -764,7 +779,7 @@ def test_neural_logit_and_critic_parity(oracle: OracleClient, parity_assets: Dic
     ]
 
     torch.manual_seed(2026)
-    agent = MegaMekAgent(hidden_dim=128, ensemble_size=8, hgt_stages=(4, 2))
+    agent = MegaMekAgent(hidden_dim=128, hgt_stages=(4, 2))
     agent.eval()
 
     for name, scen in selected:
@@ -772,15 +787,13 @@ def test_neural_logit_and_critic_parity(oracle: OracleClient, parity_assets: Dic
         assert_graphs_parity(g_java, g_rust, label=f"neural_{name}", atol=1e-6)
 
         with torch.no_grad():
-            z_j, mem_j, xd_j = agent.encoder(g_java)
-            z_r, mem_r, xd_r = agent.encoder(g_rust)
-            assert torch.allclose(z_j, z_r, atol=1e-6), f"{name}: encoder z diff={(z_j - z_r).abs().max():.3e}"
+            mem_j, xd_j = agent.encoder(g_java)
+            mem_r, xd_r = agent.encoder(g_rust)
             assert torch.allclose(mem_j, mem_r, atol=1e-6), f"{name}: encoder memory diff={(mem_j - mem_r).abs().max():.3e}"
 
-            vm_j, vv_j = agent.compute_values(z_j)
-            vm_r, vv_r = agent.compute_values(z_r)
-            assert torch.allclose(vm_j, vm_r, atol=1e-6), f"{name}: v_mean mismatch"
-            assert torch.allclose(vv_j, vv_r, atol=1e-6), f"{name}: v_var mismatch"
+            vp_j = agent.compute_values(mem_j)
+            vp_r = agent.compute_values(mem_r)
+            assert torch.allclose(vp_j, vp_r, atol=1e-6), f"{name}: scalar critic v_pred mismatch"
 
             ea_j = agent.actor_pointer.compute_action_embeddings(xd_j, g_java)
             ea_r = agent.actor_pointer.compute_action_embeddings(xd_r, g_rust)
@@ -807,30 +820,31 @@ def test_neural_logit_and_critic_parity(oracle: OracleClient, parity_assets: Dic
             g_rust.y_sequence = torch.tensor(seq, dtype=torch.long)
             g_rust.y_len = torch.tensor([len(seq)], dtype=torch.long)
 
-            pi_j, ent_j, _, _, vp_j, _, _ = agent.evaluate_actions(g_java)
-            pi_r, ent_r, _, _, vp_r, _, _ = agent.evaluate_actions(g_rust)
+            pi_j, ent_j, vp_eval_j, _, _ = agent.evaluate_actions(g_java)
+            pi_r, ent_r, vp_eval_r, _, _ = agent.evaluate_actions(g_rust)
             assert torch.allclose(pi_j, pi_r, atol=1e-6), f"{name}: evaluate_actions log_prob diff"
             assert torch.allclose(ent_j, ent_r, atol=1e-6), f"{name}: entropy diff"
-            assert torch.allclose(vp_j, vp_r, atol=1e-6), f"{name}: 8-head critic v_preds diff"
+            assert torch.allclose(vp_eval_j, vp_eval_r, atol=1e-6), f"{name}: scalar critic v_pred diff"
 
 
 # ---------------------------------------------------------------------------
-# 4. _decode_trajectory: Primary-First Ordering & Phase Rounding Unit Test
+# 4. _decode_trajectory: Primary-First Ordering, DECLARE_FIRE & Phase Rounding
 # ---------------------------------------------------------------------------
 
 
-def test_v2_decode_trajectory_primary_first_and_phase_rounding():
-    """Verify Firing (0.5 -> 1), Physical (1.0 -> 2, ID=8), and Primary-First split-fire ordering."""
+def test_decode_trajectory_primary_first_and_phase_rounding():
+    """Verify Firing (0.5 -> 1, skipping DECLARE_FIRE), Physical (1.0 -> 2, ID=8), and Primary-First ordering."""
     from torch_geometric.data import HeteroData
 
     # 4a. Firing phase (global_context[0, 2] == 0.5) where w0 shoots Secondary E2 and w1 shoots Primary E1
     g_fire = HeteroData()
-    g_fire.global_context = torch.zeros((1, 14), dtype=torch.float32)
+    g_fire.global_context = torch.zeros((1, 12), dtype=torch.float32)
     g_fire.global_context[0, 2] = 0.5  # Python round(0.5) == 0, MUST use int(round(val * 2.0)) == 1!
-    g_fire["action"].x = torch.zeros((5, 16), dtype=torch.float32)
+    g_fire["action"].x = torch.zeros((6, 17), dtype=torch.float32)
     g_fire["action"].action_type_id = torch.tensor(
         [
             StateParser.ACTION_SELECT_UNIT,
+            StateParser.ACTION_DECLARE_FIRE,
             StateParser.ACTION_TORSO_TWIST,
             StateParser.ACTION_SELECT_PRIMARY_TARGET,
             StateParser.ACTION_WEAPON_ASSIGN_TARGET,  # slot 0 -> secondary E2 (game id 202)
@@ -838,11 +852,12 @@ def test_v2_decode_trajectory_primary_first_and_phase_rounding():
         ],
         dtype=torch.long,
     )
-    g_fire["action"].source_unit_idx = torch.tensor([0, 0, 0, 0, 0], dtype=torch.long)
-    g_fire["action"].hits_primary_target = torch.tensor([False, False, False, False, True], dtype=torch.bool)
+    g_fire["action"].source_unit_idx = torch.tensor([0, 0, 0, 0, 0, 0], dtype=torch.long)
+    g_fire["action"].hits_primary_target = torch.tensor([False, False, False, False, False, True], dtype=torch.bool)
     # raw_meta: [path_idx, twist, target_idx, weapon_or_phys_id, source_game_id, target_game_id]
     g_fire["action"].raw_meta = torch.tensor(
         [
+            [-1, 0, -1, -1, 101, -1],
             [-1, 0, -1, -1, 101, -1],
             [-1, 1, -1, -1, 101, -1],
             [-1, 1, 1, -1, 101, 201],
@@ -851,20 +866,19 @@ def test_v2_decode_trajectory_primary_first_and_phase_rounding():
         ],
         dtype=torch.long,
     )
-    resp_fire = MegaMekAgent._decode_trajectory(g_fire, [0, 1, 2, 3, 4])
+    resp_fire = MegaMekAgent._decode_trajectory(g_fire, [0, 1, 2, 3, 4, 5])
     assert resp_fire["selected_entity_id"] == 0
     assert resp_fire["selected_entity_game_id"] == 101
     assert resp_fire["twist"] == 1
     assert len(resp_fire["attacks"]) == 2
-    # Primary attack (E1, w1) MUST come FIRST so MegaMek applies +0 primary modifier to E1!
     assert resp_fire["attacks"][0] == {"target_id": 1, "weapon_id": 1, "target_game_id": 201}
     assert resp_fire["attacks"][1] == {"target_id": 2, "weapon_id": 0, "target_game_id": 202}
 
     # 4b. Physical phase (global_context[0, 2] == 1.0, ACTION_PHYSICAL_ATTACK == 8)
     g_phys = HeteroData()
-    g_phys.global_context = torch.zeros((1, 14), dtype=torch.float32)
+    g_phys.global_context = torch.zeros((1, 12), dtype=torch.float32)
     g_phys.global_context[0, 2] = 1.0
-    g_phys["action"].x = torch.zeros((3, 16), dtype=torch.float32)
+    g_phys["action"].x = torch.zeros((3, 17), dtype=torch.float32)
     g_phys["action"].action_type_id = torch.tensor(
         [
             StateParser.ACTION_SELECT_UNIT,
@@ -893,11 +907,11 @@ def test_v2_decode_trajectory_primary_first_and_phase_rounding():
 # ---------------------------------------------------------------------------
 
 
-def test_live_socket_megamek_v2_1_parity(parity_assets: Dict[str, Path]):
+def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
     """
     Spawn a real headless MegaMek JVM on a clean 16x17 board with `RL_INCLUDE_PARITY_STATE=true`,
     step live Movement + Firing turns over TCP MessagePack, and verify `atol=1e-6` parity
-    between the live native Java v2.1 bridge and `rust_sim.extract_v2_obs_from_parity_json`.
+    between the live native Java bridge and `rust_sim.extract_obs_from_parity_json`.
     """
     assert MEGAMEK_BIN.is_file(), f"MegaMek dist binary missing: {MEGAMEK_BIN} (run :megamek:installDist)"
     server_port, rl_port = _free_port_pair()
@@ -939,7 +953,7 @@ def test_live_socket_megamek_v2_1_parity(parity_assets: Dict[str, Path]):
     )
 
     torch.manual_seed(17)
-    agent = MegaMekAgent(hidden_dim=64, ensemble_size=4, hgt_stages=(2, 2))
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2))
     agent.eval()
 
     mm_env = None
@@ -969,7 +983,7 @@ def test_live_socket_megamek_v2_1_parity(parity_assets: Dict[str, Path]):
 
         for step_idx in range(12):
             assert payload is not None
-            assert payload.get("schema_version") == "2.1", f"Expected live schema_version 2.1, got {payload.get('schema_version')}"
+            assert payload.get("schema_version") == "1.0", f"Expected live schema_version 1.0, got {payload.get('schema_version')}"
             parity_state = payload.get("parity_state")
             assert parity_state is not None, "Missing parity_state when RL_INCLUDE_PARITY_STATE=true"
 
@@ -1027,7 +1041,7 @@ def test_live_socket_megamek_v2_1_parity(parity_assets: Dict[str, Path]):
                 "pending_weapon_attacks": payload.get("pending_weapon_attacks", []),
                 "units": rust_units,
             }
-            rust_obs = _call_rust_extract_v2(rust_req)
+            rust_obs = _call_rust_extract_obs(rust_req)
             g_rust = obs_to_heterodata(rust_obs)
 
             assert_graphs_parity(state_graph, g_rust, label=f"live_step_{step_idx}_{ctx}", atol=1e-6)
