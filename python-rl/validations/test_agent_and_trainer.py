@@ -32,6 +32,12 @@ import rust_sim  # type: ignore
 from models.agent import AttentionPooledCritic, MegaMekAgent
 from rust_env_adapter import collate_rust_obs_batch, obs_to_heterodata
 from state_parser import StateParser
+from training.backends import (
+    MEGAMEK_BIN,
+    MegaMekSocketBackend,
+    RustSimBackend,
+    build_match_schedule,
+)
 from training.bc import generate_rust_bot_bc_dataset, run_bc_epoch
 from training.common import (
     compute_weight_norm,
@@ -41,6 +47,8 @@ from training.common import (
 )
 from training.distill import distill_poe_student
 from training.ensemble import EnsembleMegaMekAgent, act_batch_poe
+from training.impala_engine import AsyncActorPool, ImpalaActorWorker, ImpalaEngine
+from training.league import NashLeagueCoordinator, PayoffMatrix, solve_symmetric_nash
 from training.rl_loops import train_stage1_vs_bot, train_stage2_league
 from training.vtrace import compute_macro_vtrace
 
@@ -649,3 +657,227 @@ def test_training_pipeline_bc_rl_league_distill_and_clis_smoke(fast_assets, tmp_
             check=False,
         )
         assert res.returncode == 0, f"{cli} --help failed: {res.stderr}"
+
+
+def test_impala_engine_sync_vs_async_lag_and_prefix_rn(fast_assets):
+    """Verify max_lag=0 exact sync, max_lag=1 async overlap, staleness drop, and Prefix-RN wiring."""
+    boards, mechs = fast_assets
+    torch.manual_seed(101)
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2)).to(DEVICE)
+
+    # 1. Exact sync (max_lag=0): policy_lag == 0, rho_mean ~ 1.0, Prefix-RN entropy >= 0
+    s0 = train_stage1_vs_bot(
+        agent,
+        boards,
+        mechs,
+        device=DEVICE,
+        team_size=1,
+        num_envs=8,
+        unroll_length=6,
+        total_updates=3,
+        microbatch_size=32,
+        envs_per_step=4,
+        accum_chunks=True,
+        max_lag=0,
+        eval_every=0,
+        seed=101,
+    )
+    assert all(m["policy_lag"] == 0.0 for m in s0["history"])
+    assert 0.90 <= s0["final_metrics"]["rho_mean"] <= 1.10
+    assert s0["final_metrics"]["entropy"] >= 0.0
+
+    # 2. Async 1-step prefetch (max_lag=1): bounded lag 0 <= lag <= 1, explicit staleness drop
+    engine = ImpalaEngine(
+        agent=agent,
+        device=DEVICE,
+        lr=1e-4,
+        max_lag=1,
+        envs_per_step=4,
+        microbatch_size=32,
+        accum_chunks=True,
+        seed=102,
+    )
+    backend = RustSimBackend(
+        num_envs=8,
+        board_paths=boards,
+        mech_paths=mechs,
+        team_size=1,
+        mode="vs_bot",
+        bot_profile="princess_varied",
+        seed=102,
+    )
+    worker = ImpalaActorWorker(
+        worker_id=0,
+        role_name="test_async",
+        backend=backend,
+        replica=engine.replica,
+        unroll_length=6,
+        device=DEVICE,
+    )
+    pool = AsyncActorPool([worker], max_lag=1)
+    pool.start()
+    try:
+        for _ in range(3):
+            chunk = pool.get_chunk(timeout_s=30.0)
+            res = engine.learn_from_chunk(chunk)
+            assert not res["dropped"]
+            assert 0.0 <= res["policy_lag"] <= 1.0
+            assert len(chunk.mu_step_log_probs) == chunk.unroll_length
+
+        # Verify staleness guard drops chunk with k - k_beh > max_lag
+        stale_chunk = pool.get_chunk(timeout_s=30.0)
+        stale_chunk.policy_version = -10
+        res_stale = engine.learn_from_chunk(stale_chunk)
+        assert res_stale["dropped"] is True
+        assert engine.dropped_stale_chunks == 1
+    finally:
+        pool.stop(close_backends=True)
+
+
+def test_payoff_matrix_nash_solver_and_pfsp():
+    """Verify exact Regret Matching+ Nash Equilibrium on RPS & dominated games + PFSP + JSON."""
+    import numpy as np
+
+    # 1. Exact cyclic Rock-Paper-Scissors: unique Nash is (1/3, 1/3, 1/3), exploitability ~ 0
+    rps = np.array([[0.0, -1.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 1.0, 0.0]], dtype=np.float64)
+    sigma, expl = solve_symmetric_nash(rps, iterations=4000)
+    assert np.allclose(sigma, np.array([1 / 3, 1 / 3, 1 / 3]), atol=1e-3), f"RPS sigma={sigma}"
+    assert expl < 1e-3, f"RPS exploitability={expl}"
+
+    # 2. RPS + strictly dominated 4th strategy -> 4th gets ~0 mass
+    rps_dom = np.array(
+        [
+            [0.0, -1.0, 1.0, 0.8],
+            [1.0, 0.0, -1.0, 0.8],
+            [-1.0, 1.0, 0.0, 0.8],
+            [-0.8, -0.8, -0.8, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    sigma_d, expl_d = solve_symmetric_nash(rps_dom, iterations=4000)
+    assert sigma_d[3] < 1e-3 and expl_d < 1e-3
+
+    # 3. PayoffMatrix PFSP & main_exploitability + JSON round-trip
+    pm = PayoffMatrix(k_factor=24.0)
+    for _ in range(10):
+        pm.record_outcome("main", "easy_opp", 1.0)
+        pm.record_outcome("main", "hard_opp", 0.0)
+    w_easy, w_hard = pm.pfsp_weights("main", ["easy_opp", "hard_opp"], p_exp=2.0)
+    assert w_hard > 4.0 * w_easy
+    expl_m, hardest = pm.main_exploitability("main", ["easy_opp", "hard_opp"], min_games=4)
+    assert hardest == "hard_opp" and expl_m > 0.35
+
+    pm_rt = PayoffMatrix.from_dict(pm.to_dict())
+    assert abs(pm_rt.win_prob("main", "hard_opp") - pm.win_prob("main", "hard_opp")) < 1e-9
+    assert abs(pm_rt.elos["main"] - pm.elos["main"]) < 1e-9
+
+
+def test_nash_league_3role_smoke_and_exploiter_reset(fast_assets, tmp_path: Path):
+    """Verify 3-Role AlphaStar Nash League (Main + MainExploiter + LeagueExploiter) + graduation + resume."""
+    boards, mechs = fast_assets
+    torch.manual_seed(202)
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2)).to(DEVICE)
+    league_dir = tmp_path / "nash_league"
+    ckpt = tmp_path / "nash_main.pt"
+
+    coord1 = NashLeagueCoordinator(
+        main_agent=agent,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=DEVICE,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        role_weights={"main": 2, "main_exploiter": 1, "league_exploiter": 1},
+        team_size=1,
+        num_envs=8,
+        unroll_length=4,
+        envs_per_step=4,
+        microbatch_size=32,
+        max_lag=1,
+        snapshot_every=2,
+        min_exploiter_updates=1,
+        max_exploiter_updates=2,
+        league_dir=league_dir,
+        checkpoint_path=ckpt,
+        seed=202,
+    )
+    res1 = coord1.run(total_main_updates=5, eval_every=5, eval_matches=4)
+    assert ckpt.is_file()
+    assert (league_dir / "league_state.json").is_file()
+    assert (league_dir / "league_history.jsonl").is_file()
+    assert len(res1["graduations"]) >= 1, "Expected at least one Exploiter graduation & reset"
+    assert res1["league_size"] >= 4
+
+    # Resume seamlessly from league_dir and verify pool & active Exploiter state restored
+    reloaded, _ = load_checkpoint(ckpt, DEVICE)
+    coord2 = NashLeagueCoordinator(
+        main_agent=reloaded,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=DEVICE,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        team_size=1,
+        num_envs=8,
+        unroll_length=4,
+        envs_per_step=4,
+        microbatch_size=32,
+        max_lag=0,
+        snapshot_every=2,
+        min_exploiter_updates=1,
+        max_exploiter_updates=2,
+        league_dir=league_dir,
+        checkpoint_path=ckpt,
+        seed=203,
+    )
+    assert len(coord2.league.members) == res1["league_size"]
+    res2 = coord2.run(total_main_updates=2, eval_every=2, eval_matches=4)
+    assert res2["league_size"] >= res1["league_size"]
+
+
+def test_backends_protocol_rust_and_megamek_smoke(fast_assets):
+    """Verify swappable BatchedEnvBackend on RustSimBackend and live MegaMekSocketBackend."""
+    boards, mechs = fast_assets
+    torch.manual_seed(303)
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2)).to(DEVICE)
+    agent.eval()
+
+    # 1. RustSimBackend (vs_bot)
+    r_be = RustSimBackend(num_envs=4, board_paths=boards, mech_paths=mechs, team_size=1, mode="vs_bot", seed=303)
+    obs = r_be.reset()
+    b = r_be.collate_obs(obs, device=DEVICE)
+    with torch.no_grad():
+        paths, lps, _, slps = agent.act_batch(b, deterministic=False, return_step_log_probs=True)
+    sr = r_be.step(paths)
+    assert len(sr.obs_list) == 4 and sr.rewards.shape == (4,)
+    r_be.close()
+
+    # 2. Live MegaMekSocketBackend (1 headless JVM, 3 real steps via identical act_batch & evaluate_actions!)
+    if not MEGAMEK_BIN.is_file():
+        pytest.skip(f"MegaMek dist binary not built at {MEGAMEK_BIN}")
+    sched = build_match_schedule(num_matches=2, team_size=1, preset="fast", princess_profile="DEFAULT")
+    mm_be = MegaMekSocketBackend(
+        schedule=sched,
+        num_envs=1,
+        base_port=28100,
+        max_rounds=10,
+        timeout_s=90.0,
+        auto_reset=False,
+    )
+    try:
+        mm_obs = mm_be.reset()
+        assert len(mm_obs) == 1
+        for _ in range(3):
+            mb = mm_be.collate_obs(mm_obs, device=DEVICE)
+            with torch.no_grad():
+                mm_paths, mm_lps, _, mm_slps = agent.act_batch(
+                    mb, deterministic=False, return_step_log_probs=True
+                )
+            mb_eval = mm_be.collate_obs(mm_obs, y_sequences=mm_paths, device=DEVICE)
+            pi_lp, ent, vp, _, _ = agent.evaluate_actions(mb_eval, mu_step_log_probs=mm_slps)
+            assert torch.allclose(pi_lp.float(), mm_lps.float(), atol=1e-4)
+            assert float(ent.item()) >= 0.0 and torch.isfinite(vp).all()
+            mm_sr = mm_be.step(mm_paths)
+            mm_obs = mm_sr.obs_list
+            if bool(mm_sr.dones[0]):
+                break
+    finally:
+        mm_be.close()

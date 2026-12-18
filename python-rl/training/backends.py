@@ -1,0 +1,757 @@
+"""
+Swappable Batched Environment Backends (`BatchedEnvBackend` protocol):
+  - `RustSimBackend`: wraps GIL-free Rayon `rust_sim.VecBattleTechEnv` for high-throughput
+    single-player (`vs_bot`) and two-player (`two_player`) RL training and evaluation.
+  - `MegaMekSocketBackend`: manages a concurrent pool of headless MegaMek JVMs over TCP
+    MessagePack (`MegaMekEnvironment`), translating ActionTree path indices via
+    `MegaMekAgent._decode_trajectory` so the exact same IMPALA actor / evaluator code runs
+    seamlessly across both Rust and live MegaMek.
+"""
+
+from __future__ import annotations
+
+import atexit
+import concurrent.futures
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
+
+import numpy as np
+import torch
+from torch_geometric.data import Batch, HeteroData
+
+PYTHON_RL_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = PYTHON_RL_DIR.parent
+MEGAMEK_DIR = REPO_ROOT / "megamek"
+MEGAMEK_BIN = MEGAMEK_DIR / "build" / "install" / "MegaMek" / "bin" / "megamek"
+
+if str(PYTHON_RL_DIR) not in sys.path:
+    sys.path.insert(0, str(PYTHON_RL_DIR))
+
+from env import MegaMekEnvironment
+from models.agent import MegaMekAgent
+from rust_env_adapter import collate_rust_obs_batch
+from training.common import default_training_assets
+
+
+# ---------------------------------------------------------------------------
+# Shared Princess Profiles, Port Allocation & JVM Process-Group Hygiene
+# ---------------------------------------------------------------------------
+
+PRINCESS_PROFILES: Tuple[str, ...] = (
+    "DEFAULT",
+    "RUTHLESS",
+    "BERSERK",
+    "CAUTIOUS_SNIPER",
+    "COHESIVE_LANCE",
+    "PIRATE",
+)
+
+HARD_PRINCESS_PROFILES: Tuple[str, ...] = (
+    "DEFAULT",
+    "DEFAULT_HARD",
+    "HARD_UTILITY",
+    "AGGRESSIVE_SWARM",
+)
+
+_GLOBAL_PORT_LOCK = threading.Lock()
+_GLOBAL_USED_PORTS: set[int] = set()
+
+
+def allocate_port_pair(
+    preferred_base: int,
+    used_ports: Optional[set[int]] = None,
+    lock: Optional[threading.Lock] = None,
+) -> Tuple[int, int]:
+    """Allocate a verified-free `(server_port, rl_port = server_port + 1000)` pair."""
+    u_ports = _GLOBAL_USED_PORTS if used_ports is None else used_ports
+    p_lock = _GLOBAL_PORT_LOCK if lock is None else lock
+    with p_lock:
+        cand = preferred_base
+        for _ in range(400):
+            rl_cand = cand + 1000
+            if cand in u_ports or rl_cand in u_ports:
+                cand += 7
+                continue
+            s1 = s2 = None
+            try:
+                s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s1.bind(("127.0.0.1", cand))
+                s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s2.bind(("127.0.0.1", rl_cand))
+                u_ports.add(cand)
+                u_ports.add(rl_cand)
+                return cand, rl_cand
+            except OSError:
+                cand += 7
+            finally:
+                if s1 is not None:
+                    s1.close()
+                if s2 is not None:
+                    s2.close()
+    raise RuntimeError(f"Could not allocate free (server_port, rl_port) pair near {preferred_base}")
+
+
+def terminate_proc_group(proc: Optional[subprocess.Popen]) -> None:
+    """Gracefully terminate a subprocess and its entire POSIX process group."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            try:
+                proc.wait(timeout=8.0)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                proc.wait(timeout=5.0)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Match Scheduling & Shared Backend Result Types
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MatchSpec:
+    match_idx: int
+    board_path: Optional[str]
+    p1_mechs: List[str]
+    p2_mechs: List[str]
+    princess_profile: str = "DEFAULT"
+    princess_skill: Optional[str] = None
+
+
+@dataclass
+class EpisodeOutcome:
+    env_idx: int
+    won: Optional[bool]  # True = policy won, False = policy lost, None = draw
+    policy_side: int
+    opponent_name: str
+    rounds: int = 0
+    final_bv_ratio_p1: float = 0.0
+    final_bv_ratio_p2: float = 0.0
+
+
+@dataclass
+class BatchStepResult:
+    obs_list: List[Any]
+    rewards: np.ndarray  # (N,) float32 for vs_opponent, or (N, 2) float32 for two_player
+    dones: np.ndarray  # (N,) bool
+    winners: List[Optional[int]]
+    outcomes: List[EpisodeOutcome] = field(default_factory=list)
+    infos: List[Dict[str, Any]] = field(default_factory=list)
+
+
+def build_match_schedule(
+    num_matches: int,
+    team_size: int,
+    preset: str = "extended",
+    random_map: bool = False,
+    princess_profile: str = "DEFAULT",
+    vary_princess: bool = False,
+    princess_suite: Optional[str] = None,
+    princess_skill: Optional[str] = None,
+    start_match: int = 0,
+) -> List[MatchSpec]:
+    """Build mirrored, BV-balanced official `16x17` board match schedules for `1v1..5v5`."""
+    boards, mechs = default_training_assets(preset)
+    assert len(mechs) >= 2 * team_size, f"Preset '{preset}' needs >= {2 * team_size} mechs, has {len(mechs)}"
+
+    pairs: List[Tuple[List[str], List[str]]] = []
+    if team_size == 1:
+        pairs = [
+            ([mechs[0]], [mechs[1]]),
+            ([mechs[2]], [mechs[3]]),
+        ]
+        if len(mechs) >= 8:
+            pairs.append(([mechs[4]], [mechs[7]]))
+            pairs.append(([mechs[5]], [mechs[2]]))
+    elif team_size == 2:
+        pairs = [
+            ([mechs[0], mechs[2]], [mechs[1], mechs[3]]),
+            ([mechs[0], mechs[3]], [mechs[1], mechs[2]]),
+        ]
+        if len(mechs) >= 8:
+            pairs.append(([mechs[4], mechs[6]], [mechs[7], mechs[5]]))
+    elif team_size == 3:
+        if len(mechs) >= 12:
+            pairs = [
+                ([mechs[7], mechs[2], mechs[1]], [mechs[5], mechs[3], mechs[6]]),
+                ([mechs[4], mechs[0], mechs[11]], [mechs[9], mechs[10], mechs[6]]),
+                ([mechs[8], mechs[1], mechs[11]], [mechs[5], mechs[10], mechs[0]]),
+            ]
+        else:
+            pairs = [
+                ([mechs[4], mechs[0], mechs[6]], [mechs[5], mechs[7], mechs[1]]),
+                ([mechs[7], mechs[2], mechs[1]], [mechs[5], mechs[3], mechs[6]]),
+            ]
+    elif team_size == 4:
+        if len(mechs) >= 12:
+            pairs = [
+                ([mechs[7], mechs[5], mechs[2], mechs[6]], [mechs[4], mechs[0], mechs[3], mechs[1]]),
+                ([mechs[8], mechs[10], mechs[0], mechs[11]], [mechs[4], mechs[9], mechs[2], mechs[1]]),
+                ([mechs[5], mechs[9], mechs[3], mechs[6]], [mechs[7], mechs[10], mechs[2], mechs[1]]),
+                ([mechs[8], mechs[9], mechs[1], mechs[6]], [mechs[4], mechs[5], mechs[7], mechs[11]]),
+                ([mechs[10], mechs[2], mechs[0], mechs[11]], [mechs[9], mechs[3], mechs[1], mechs[6]]),
+                ([mechs[4], mechs[7], mechs[3], mechs[11]], [mechs[5], mechs[10], mechs[0], mechs[2]]),
+            ]
+        else:
+            pairs = [
+                ([mechs[7], mechs[5], mechs[2], mechs[6]], [mechs[4], mechs[0], mechs[3], mechs[1]]),
+                ([mechs[4], mechs[2], mechs[3], mechs[6]], [mechs[5], mechs[7], mechs[0], mechs[1]]),
+            ]
+    else:
+        pairs = [
+            ([mechs[8], mechs[7], mechs[2], mechs[0], mechs[11]], [mechs[4], mechs[5], mechs[9], mechs[1], mechs[6]]),
+            ([mechs[8], mechs[5], mechs[10], mechs[1], mechs[6]], [mechs[4], mechs[9], mechs[7], mechs[2], mechs[3]]),
+            ([mechs[8], mechs[9], mechs[3], mechs[0], mechs[11]], [mechs[4], mechs[5], mechs[10], mechs[1], mechs[6]]),
+            ([mechs[4], mechs[7], mechs[10], mechs[1], mechs[11]], [mechs[5], mechs[9], mechs[2], mechs[3], mechs[0]]),
+            ([mechs[8], mechs[10], mechs[2], mechs[1], mechs[11]], [mechs[5], mechs[9], mechs[7], mechs[3], mechs[6]]),
+            ([mechs[4], mechs[9], mechs[2], mechs[0], mechs[6]], [mechs[8], mechs[7], mechs[3], mechs[1], mechs[11]]),
+        ]
+
+    active_suite: Optional[Tuple[str, ...]] = None
+    if princess_suite == "hard4":
+        active_suite = HARD_PRINCESS_PROFILES
+    elif princess_suite == "varied6" or vary_princess:
+        active_suite = PRINCESS_PROFILES
+
+    schedule: List[MatchSpec] = []
+    for offset in range(num_matches):
+        i = start_match + offset
+        pair_num = i // 2
+        if active_suite is not None:
+            profile = active_suite[pair_num % len(active_suite)]
+            suite_len = len(active_suite)
+        else:
+            profile = princess_profile.upper()
+            suite_len = len(PRINCESS_PROFILES)
+        pair_idx = (pair_num + pair_num // suite_len) % len(pairs)
+        board_idx = pair_num % len(boards)
+        a_team, b_team = pairs[pair_idx]
+        if i % 2 == 0:
+            p1, p2 = list(a_team), list(b_team)
+        else:
+            p1, p2 = list(b_team), list(a_team)
+        schedule.append(
+            MatchSpec(
+                match_idx=i,
+                board_path=None if random_map else boards[board_idx],
+                p1_mechs=p1,
+                p2_mechs=p2,
+                princess_profile=profile,
+                princess_skill=princess_skill,
+            )
+        )
+    return schedule
+
+
+# ---------------------------------------------------------------------------
+# Unified BatchedEnvBackend Protocol
+# ---------------------------------------------------------------------------
+
+
+class BatchedEnvBackend(Protocol):
+    num_envs: int
+    backend_name: str
+
+    def collate_obs(
+        self,
+        obs_list: Sequence[Any],
+        y_sequences: Optional[Sequence[Sequence[int]]] = None,
+        device: Optional[torch.device | str] = None,
+    ) -> HeteroData: ...
+
+    def reset(self) -> List[Any]: ...
+
+    def step(self, paths: List[List[int]]) -> BatchStepResult: ...
+
+    def set_shaping_weights(self, bv_weight: float, kill_weight: float = 0.0) -> None: ...
+
+    def close(self) -> None: ...
+
+
+# ---------------------------------------------------------------------------
+# RustSimBackend (GIL-Free Rayon VecBattleTechEnv)
+# ---------------------------------------------------------------------------
+
+
+class RustSimBackend:
+    """
+    High-throughput native Rust `VecBattleTechEnv` backend conforming to `BatchedEnvBackend`.
+    Supports:
+      - `mode="vs_bot"`: stationary MDP stepping against Rust Princess/HardTactical bots.
+      - `mode="two_player"`: full two-player stepping (`active_players`, `step_two_player`,
+        `bot_action_paths`) for Nash Self-Play League training.
+    """
+
+    backend_name: str = "rust"
+
+    def __init__(
+        self,
+        num_envs: int,
+        board_paths: Sequence[str],
+        mech_paths: Sequence[str],
+        team_size: int = 2,
+        team_sizes: Optional[Sequence[int]] = None,
+        mode: str = "vs_bot",
+        bot_profile: str = "princess_varied",
+        bot_temperature: float = 0.02,
+        bv_weight: float = 0.0,
+        kill_weight: float = 0.0,
+        psi_prob: float = 0.0,
+        psi_max_pool: int = 64,
+        seed: int = 42,
+        max_rounds: int = 30,
+    ) -> None:
+        import rust_sim  # type: ignore
+
+        if mode not in ("vs_bot", "two_player"):
+            raise ValueError(f"Unsupported RustSimBackend mode: {mode}")
+        self.num_envs = int(num_envs)
+        self.mode = mode
+        self.bot_profile = bot_profile
+        self.bot_temperature = float(bot_temperature)
+        self.policy_sides = [i % 2 for i in range(self.num_envs)]
+
+        self.vec = rust_sim.VecBattleTechEnv(
+            self.num_envs,
+            list(board_paths),
+            list(mech_paths),
+            team_size=int(team_size),
+            seed=int(seed),
+            max_rounds=int(max_rounds),
+            team_sizes=list(team_sizes) if team_sizes else None,
+        )
+        self.vec.set_bot_profile(bot_profile)
+        self.vec.set_shaping_weights(float(bv_weight), float(kill_weight))
+        if psi_prob > 0.0:
+            self.vec.set_psi(float(psi_prob), int(psi_max_pool))
+
+    def collate_obs(
+        self,
+        obs_list: Sequence[Any],
+        y_sequences: Optional[Sequence[Sequence[int]]] = None,
+        device: Optional[torch.device | str] = None,
+    ) -> HeteroData:
+        return collate_rust_obs_batch(obs_list, y_sequences=y_sequences, device=device)
+
+    def set_shaping_weights(self, bv_weight: float, kill_weight: float = 0.0) -> None:
+        self.vec.set_shaping_weights(float(bv_weight), float(kill_weight))
+
+    def set_psi(self, psi_prob: float, max_pool: int = 64) -> None:
+        self.vec.set_psi(float(psi_prob), int(max_pool))
+
+    def set_bot_profile(self, profile: str) -> None:
+        self.bot_profile = profile
+        self.vec.set_bot_profile(profile)
+
+    def active_players(self) -> List[int]:
+        return [int(p) for p in self.vec.active_players()]
+
+    def bot_action_paths(
+        self,
+        temperature: Optional[float] = None,
+        profile: Optional[str] = None,
+    ) -> List[List[int]]:
+        temp = self.bot_temperature if temperature is None else float(temperature)
+        return self.vec.bot_action_paths(temp, profile or self.bot_profile)
+
+    def reset(self) -> List[Any]:
+        if self.mode == "vs_bot":
+            return list(self.vec.reset_vs_bot(self.policy_sides, self.bot_temperature))
+        return list(self.vec.reset_all())
+
+    def step(self, paths: List[List[int]]) -> BatchStepResult:
+        if self.mode != "vs_bot":
+            return self.step_two_player(paths)
+        next_obs, rews_np, dones_np, winners = self.vec.step_batch_vs_bot(
+            paths, self.policy_sides, self.bot_temperature
+        )
+        outcomes: List[EpisodeOutcome] = []
+        opp_name = f"rust_{self.bot_profile}_bot"
+        for i in range(self.num_envs):
+            if bool(dones_np[i]):
+                w = winners[i]
+                won = None if w is None else (int(w) == self.policy_sides[i])
+                outcomes.append(
+                    EpisodeOutcome(
+                        env_idx=i,
+                        won=won,
+                        policy_side=self.policy_sides[i],
+                        opponent_name=opp_name,
+                    )
+                )
+        return BatchStepResult(
+            obs_list=list(next_obs),
+            rewards=np.asarray(rews_np, dtype=np.float32),
+            dones=np.asarray(dones_np, dtype=np.bool_),
+            winners=[None if w is None else int(w) for w in winners],
+            outcomes=outcomes,
+        )
+
+    def step_two_player(self, paths: List[List[int]]) -> BatchStepResult:
+        next_obs, rews_np, dones_np, winners = self.vec.step_batch(paths)
+        return BatchStepResult(
+            obs_list=list(next_obs),
+            rewards=np.asarray(rews_np, dtype=np.float32),
+            dones=np.asarray(dones_np, dtype=np.bool_),
+            winners=[None if w is None else int(w) for w in winners],
+        )
+
+    def close(self) -> None:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# MegaMekSocketBackend (Concurrent Headless MegaMek JVM Pool)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _MegaMekSlot:
+    slot_idx: int
+    proc: Optional[subprocess.Popen] = None
+    env: Optional[MegaMekEnvironment] = None
+    server_port: int = 0
+    rl_port: int = 0
+    spec: Optional[MatchSpec] = None
+    cur_graph: Optional[HeteroData] = None
+    cur_mask: Any = None
+    cur_payload: Optional[Dict[str, Any]] = None
+    done: bool = False
+    rounds_played: int = 0
+    last_rewards: Dict[str, Any] = field(default_factory=dict)
+
+
+class MegaMekSocketBackend:
+    """
+    Concurrent headless MegaMek JVM pool conforming to `BatchedEnvBackend`.
+    Runs `num_envs` live MegaMek instances over TCP MessagePack (`MegaMekEnvironment`),
+    decoding ActionTree path indices via `MegaMekAgent._decode_trajectory` so the exact same
+    `ImpalaEngine` actor/evaluator code can train or evaluate directly against MegaMek.
+    """
+
+    backend_name: str = "megamek"
+
+    def __init__(
+        self,
+        schedule: Sequence[MatchSpec],
+        num_envs: int = 2,
+        base_port: int = 26000,
+        max_rounds: int = 30,
+        timeout_s: float = 220.0,
+        auto_reset: bool = True,
+        bv_weight: float = 0.0,
+        kill_weight: float = 0.0,
+        vp_weight: float = 1.0,
+        verify_parity: bool = False,
+    ) -> None:
+        if not MEGAMEK_BIN.is_file():
+            raise FileNotFoundError(
+                f"MegaMek dist binary missing at {MEGAMEK_BIN}; run ./gradlew :megamek:installDist"
+            )
+        if not schedule:
+            raise ValueError("MegaMekSocketBackend requires a non-empty MatchSpec schedule")
+
+        self.schedule = list(schedule)
+        self.num_envs = int(num_envs)
+        self.base_port = int(base_port)
+        self.max_rounds = int(max_rounds)
+        self.timeout_s = float(timeout_s)
+        self.auto_reset = bool(auto_reset)
+        self.bv_weight = float(bv_weight)
+        self.kill_weight = float(kill_weight)
+        self.vp_weight = float(vp_weight)
+        self.verify_parity = bool(verify_parity)
+
+        self._spec_cursor = 0
+        self._cursor_lock = threading.Lock()
+        self._closed = False
+        self._slots: List[_MegaMekSlot] = [_MegaMekSlot(slot_idx=i) for i in range(self.num_envs)]
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.num_envs, thread_name_prefix="megamek_slot"
+        )
+        atexit.register(self.close)
+
+    def _next_spec(self) -> MatchSpec:
+        with self._cursor_lock:
+            spec = self.schedule[self._spec_cursor % len(self.schedule)]
+            self._spec_cursor += 1
+            return spec
+
+    def _teardown_slot(self, slot: _MegaMekSlot) -> None:
+        if slot.env is not None:
+            try:
+                slot.env.close()
+            except Exception:
+                pass
+            slot.env = None
+        terminate_proc_group(slot.proc)
+        slot.proc = None
+        if slot.server_port > 0 or slot.rl_port > 0:
+            with _GLOBAL_PORT_LOCK:
+                _GLOBAL_USED_PORTS.discard(slot.server_port)
+                _GLOBAL_USED_PORTS.discard(slot.rl_port)
+            slot.server_port = 0
+            slot.rl_port = 0
+
+    def _launch_slot(self, slot: _MegaMekSlot) -> HeteroData:
+        self._teardown_slot(slot)
+        spec = self._next_spec()
+        slot.spec = spec
+        slot.done = False
+        slot.rounds_played = 0
+        slot.last_rewards = {}
+
+        server_port, rl_port = allocate_port_pair(self.base_port + slot.slot_idx * 37)
+        slot.server_port = server_port
+        slot.rl_port = rl_port
+
+        env_vars = os.environ.copy()
+        env_vars["RL_SERVER_PORT"] = str(server_port)
+        env_vars["MEGAMEK_OPTS"] = "-Djava.awt.headless=true -Xmx2G"
+        env_vars["RL_DEBUG_SYNC"] = "false"
+        env_vars["RL_SILENT"] = "true"
+        if self.verify_parity:
+            env_vars["RL_INCLUDE_PARITY_STATE"] = "true"
+
+        cmd = [
+            str(MEGAMEK_BIN),
+            "-rlexport",
+            "-autogen",
+            "-p1meks",
+            ",".join(spec.p1_mechs),
+            "-p2meks",
+            ",".join(spec.p2_mechs),
+            "-princessProfile",
+            spec.princess_profile,
+            "-maxRounds",
+            str(self.max_rounds),
+        ]
+        if spec.princess_skill:
+            cmd.extend(["-p2Skill", spec.princess_skill])
+        if spec.board_path:
+            cmd.extend(["-board", spec.board_path])
+        else:
+            cmd.append("-randomMap")
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(MEGAMEK_DIR),
+            env=env_vars,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        slot.proc = proc
+
+        # Direct single connect (never probe-and-close!)
+        connect_deadline = time.time() + min(45.0, self.timeout_s)
+        last_err: Optional[Exception] = None
+        connected_sock: Optional[socket.socket] = None
+        while time.time() < connect_deadline:
+            if proc.poll() is not None:
+                _, err_b = proc.communicate(timeout=5.0)
+                raise RuntimeError(
+                    f"MegaMek slot {slot.slot_idx} JVM exited early (rc={proc.returncode}): "
+                    f"{err_b.decode(errors='replace')[-400:]}"
+                )
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.settimeout(1.0)
+                s.connect(("127.0.0.1", rl_port))
+                s.settimeout(max(120.0, self.timeout_s))
+                connected_sock = s
+                break
+            except OSError as exc:
+                s.close()
+                last_err = exc
+                time.sleep(0.3)
+        if connected_sock is None:
+            self._teardown_slot(slot)
+            raise TimeoutError(
+                f"MegaMek slot {slot.slot_idx} could not connect to RL port {rl_port}: {last_err}"
+            )
+
+        mm_env = MegaMekEnvironment(
+            host="127.0.0.1",
+            port=rl_port,
+            device=None,
+            connect_on_init=False,
+            beta_bv=self.bv_weight,
+            beta_kill=self.kill_weight,
+            beta_vp=self.vp_weight,
+        )
+        mm_env.network.sock = connected_sock
+        mm_env.network.connected = True
+        slot.env = mm_env
+
+        graph, mask, payload = mm_env.reset()
+        slot.cur_graph = graph.cpu()
+        slot.cur_mask = mask
+        slot.cur_payload = payload
+        if isinstance(payload, dict) and isinstance(payload.get("rewards"), dict):
+            slot.last_rewards = dict(payload["rewards"])
+        return slot.cur_graph
+
+    @staticmethod
+    def _clone_graph_with_seq(g: HeteroData, seq: Optional[Sequence[int]]) -> HeteroData:
+        g_copy = g.clone()
+        if seq is not None:
+            g_copy.y_sequence = torch.tensor(list(seq), dtype=torch.long)
+            g_copy.y_len = torch.tensor([len(seq)], dtype=torch.long)
+        return g_copy
+
+    def collate_obs(
+        self,
+        obs_list: Sequence[Any],
+        y_sequences: Optional[Sequence[Sequence[int]]] = None,
+        device: Optional[torch.device | str] = None,
+    ) -> HeteroData:
+        if y_sequences is not None:
+            graphs = [self._clone_graph_with_seq(g, seq) for g, seq in zip(obs_list, y_sequences)]
+        else:
+            graphs = [g for g in obs_list]
+        batch = Batch.from_data_list(graphs)
+        if device is not None:
+            dev = torch.device(device)
+            batch = batch.to(dev, non_blocking=(dev.type == "cuda"))
+        return batch
+
+    def set_shaping_weights(self, bv_weight: float, kill_weight: float = 0.0) -> None:
+        self.bv_weight = float(bv_weight)
+        self.kill_weight = float(kill_weight)
+        for slot in self._slots:
+            if slot.env is not None:
+                slot.env.reward_calculator.beta_bv = self.bv_weight
+                slot.env.reward_calculator.beta_kill = self.kill_weight
+
+    def reset(self) -> List[HeteroData]:
+        futs = [self._pool.submit(self._launch_slot, slot) for slot in self._slots]
+        return [f.result() for f in futs]
+
+    def _step_slot(
+        self, slot: _MegaMekSlot, path: List[int]
+    ) -> Tuple[HeteroData, float, bool, Optional[int], Optional[EpisodeOutcome], Dict[str, Any]]:
+        if slot.done and not self.auto_reset:
+            assert slot.cur_graph is not None
+            return slot.cur_graph, 0.0, False, None, None, {}
+        if slot.env is None or slot.cur_graph is None:
+            g = self._launch_slot(slot)
+            return g, 0.0, False, None, None, {"payload": slot.cur_payload}
+
+        action_dict = MegaMekAgent._decode_trajectory(slot.cur_graph, path)
+        next_g, next_mask, done, next_payload = slot.env.step(action_dict)
+
+        reward = 0.0
+        if isinstance(next_payload, dict):
+            reward = float(next_payload.get("reward", 0.0))
+            st = next_payload.get("state") or {}
+            slot.rounds_played = max(slot.rounds_played, int(st.get("round_number", 0)))
+            if isinstance(next_payload.get("rewards"), dict):
+                slot.last_rewards = dict(next_payload["rewards"])
+
+        if not done and next_g is not None:
+            slot.cur_graph = next_g.cpu()
+            slot.cur_mask = next_mask
+            slot.cur_payload = next_payload
+            return (
+                slot.cur_graph,
+                reward,
+                False,
+                None,
+                None,
+                {"payload": next_payload, "action_dict": action_dict},
+            )
+
+        # Episode terminated
+        slot.done = True
+        raw_win = bool(next_payload.get("win", False)) if isinstance(next_payload, dict) else False
+        bv1 = float(slot.last_rewards.get("bv1", 0.0))
+        bv2 = float(slot.last_rewards.get("bv2", 0.0))
+        init_bv1 = max(1.0, float(slot.last_rewards.get("initial_bv1", 1.0)))
+        init_bv2 = max(1.0, float(slot.last_rewards.get("initial_bv2", 1.0)))
+        r_p1, r_p2 = bv1 / init_bv1, bv2 / init_bv2
+        if raw_win or (bv2 <= 0.0 and bv1 > 0.0):
+            won: Optional[bool] = True
+            winner: Optional[int] = 0
+        elif bv1 <= 0.0 and bv2 > 0.0:
+            won = False
+            winner = 1
+        elif abs(r_p1 - r_p2) < 1e-4:
+            won = None
+            winner = None
+        else:
+            won = r_p1 > r_p2
+            winner = 0 if won else 1
+
+        profile = slot.spec.princess_profile if slot.spec is not None else "DEFAULT"
+        outcome = EpisodeOutcome(
+            env_idx=slot.slot_idx,
+            won=won,
+            policy_side=0,
+            opponent_name=f"megamek_princess_{profile}",
+            rounds=slot.rounds_played,
+            final_bv_ratio_p1=r_p1,
+            final_bv_ratio_p2=r_p2,
+        )
+        info = {"payload": next_payload, "action_dict": action_dict, "spec": slot.spec}
+        if self.auto_reset:
+            new_graph = self._launch_slot(slot)
+            return new_graph, reward, True, winner, outcome, info
+        self._teardown_slot(slot)
+        return slot.cur_graph, reward, True, winner, outcome, info
+
+    def step(self, paths: List[List[int]]) -> BatchStepResult:
+        if len(paths) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} paths, got {len(paths)}")
+        futs = [
+            self._pool.submit(self._step_slot, slot, paths[i])
+            for i, slot in enumerate(self._slots)
+        ]
+        obs_list: List[HeteroData] = []
+        rewards = np.zeros(self.num_envs, dtype=np.float32)
+        dones = np.zeros(self.num_envs, dtype=np.bool_)
+        winners: List[Optional[int]] = []
+        outcomes: List[EpisodeOutcome] = []
+        infos: List[Dict[str, Any]] = []
+        for i, f in enumerate(futs):
+            g, r, d, w, oc, inf = f.result()
+            obs_list.append(g)
+            rewards[i] = r
+            dones[i] = d
+            winners.append(w)
+            if oc is not None:
+                outcomes.append(oc)
+            infos.append(inf)
+        return BatchStepResult(
+            obs_list=obs_list,
+            rewards=rewards,
+            dones=dones,
+            winners=winners,
+            outcomes=outcomes,
+            infos=infos,
+        )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for slot in self._slots:
+            self._teardown_slot(slot)
+        self._pool.shutdown(wait=False, cancel_futures=True)

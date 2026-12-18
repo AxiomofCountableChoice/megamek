@@ -32,29 +32,36 @@ This workspace skill encodes the empirically verified engineering practices and 
   ```
 
 ### Stage 1 — Long-Horizon Pure 1-Pass Macro-Level IMPALA V-Trace (`python-rl/train_rl.py --stage stage1`)
-- **Zero PPO Surrogates, Zero TP:** All PPO code (`ppo_clip`, `target_kl`, multi-epoch V-Trace) has been removed. Every unroll is consumed **exactly once** under exact Espeholt V-Trace (`rho_bar=1.0, c_bar=1.0`), with strictly zero-sum Lanchester unit-destruction BV shaping (`--kill-weight 0.50 -> 0.0`, `--bv-weight 0.15 -> 0.0`) smoothly annealed to pure sparse win/loss over the long-horizon run (`~1.1M` env steps).
+- **Unified Sync/Async Engine (`training/impala_engine.py` + `training/backends.py`):** Supports `--backend rust|megamek`, `--max-lag 0` (exact sync on-policy, `rho == 1.0`) and `--max-lag 1` (permit-paced pinned-RAM async prefetch, zero disk I/O, zero dropped stale chunks, `p10(rho) = 0.977–0.983`), and exact **Prefix Radon–Nikodym Macro-Action Entropy** (`mu_step_log_probs`). Legacy disk-queue scripts (`impala_master.py`, `impala_worker.py`, `self_play_orchestrator.py`) have been retired.
+- **Zero PPO Surrogates, Zero TP:** All PPO code (`ppo_clip`, `target_kl`, multi-epoch V-Trace) has been removed. Every unroll is consumed **exactly once** under exact Espeholt V-Trace (`rho_bar=1.0, c_bar=1.0`), with strictly zero-sum Lanchester unit-destruction BV shaping (`--kill-weight 0.50 -> 0.0`, `--bv-weight 0.15 -> 0.0`) smoothly annealed to pure sparse win/loss over the full `~1.0M–1.1M` env-step horizon (do NOT cut Stage 1 short at `~600k` steps; the full dense→anneal→sparse schedule is essential for `4v4`/`5v5` credit assignment).
 - **Critical Pure-IMPALA Guardrail — Always Use `--accum-chunks` + Full-Unroll Global Advantage Normalization:**
-  - Never step sequentially across disjoint chunks of the same unroll without `--accum-chunks`: taking multiple unclipped AdamW steps on stale rollouts both multiplies effective LR per rollout and triggers **Jensen's inequality attenuation** on concave `rho_bar = min(1, exp(sum Δ_m))` against deeper multi-weapon alpha strikes (`hold` doubled `3.6% → 7.6%`, `wpn/fire` fell `3.11 → 2.54`).
-  - Always use **`--num-envs 48 --unroll-len 32 --envs-per-step 8 --batch-size 128 --accum-chunks`** (`1,536` fresh turns = `1` exact on-policy AdamW step with `rho=1.000 / p10=0.980`, global `T*N` `(adv_mean, adv_std)`, and RTX 5090 at a cool `45–50°C` / `~55 W`).
-  - Keep every shell invocation `< 240s` (`48` updates fast chunks / `40` updates 64-match milestone chunks), always passing **`--resume-optimizer`** across chunks so AdamW moments carry smoothly.
+  - Never step sequentially across disjoint chunks of the same unroll without `--accum-chunks`: taking multiple unclipped AdamW steps on stale rollouts multiplies effective LR per rollout and triggers Jensen attenuation against deeper multi-weapon alpha strikes.
+  - Always use **`--num-envs 48 --unroll-len 32 --envs-per-step 8 --batch-size 128 --accum-chunks --max-lag 1`** (`1,536` fresh turns = `1` exact AdamW step with `rho=1.000 / p10=0.978–0.982`, `~303 sps`, global `T*N` `(adv_mean, adv_std)`, and RTX 5090 at a cool `43–49°C` / `~50 W`).
+  - Keep every shell invocation `< 240s` (`36–40` Stage 1 updates/chunk), always passing **`--resume-optimizer`** across chunks so AdamW moments carry smoothly.
   - Monitor `||w||` (`weight_norm`), save both `_best` and `_latest` checkpoints, and let cosine cycles finish cleanly without premature early stopping.
-- **Exact `d=256` LR & Shaping Schedule (`~1.11M` Stage 1 env steps):** Start with `--critic-warmup-updates 5`, `--lr 5e-5 -> 1e-4` (hold `bv=0.15, kill=0.50` through `~435k` steps), smoothly anneal `bv: 0.15 -> 0.0` & `kill: 0.50 -> 0.0` with `lr: 8e-5 -> 4.5e-5` (`435k -> 840k`), then polish at pure sparse `bv=0.0, kill=0.0` with `lr: 3.5e-5 -> 1.2e-5` (`840k -> 1.11M`), `--entropy-coef 0.0001 --critic-coef 1.0 --gamma 0.996 --trace-lambda 0.95 --normalize-adv --psi-prob 0.25`.
+- **Exact `d=256` LR & Shaping Schedule (`~1.05M–1.11M` Stage 1 env steps):** Start with `--critic-warmup-updates 5`, `--lr 5e-5 -> 8e-5` (hold `bv=0.15, kill=0.50` through `~435k–750k` steps), smoothly anneal `bv: 0.15 -> 0.0` & `kill: 0.50 -> 0.0` with `lr: 6e-5 -> 3.5e-5`, then polish at pure sparse `bv=0.0, kill=0.0` with `lr: 2.8e-5 -> 6e-6` (`--entropy-coef 0.0001 -> 0.00008 --critic-coef 1.0 --gamma 0.996 --trace-lambda 0.95 --normalize-adv --psi-prob 0.25`), freezing the final checkpoint as `rl_d256_stage1_prior.pt`.
 - Example command:
   ```bash
   python-rl/venv/bin/python3 python-rl/train_rl.py \
-    --stage stage1 --preset extended --team-size 4 --team-sizes 1,2,2,3,3,4,4,5,5 \
-    --bot-profile princess_varied --num-envs 48 --unroll-len 32 \
-    --stage1-updates 40 --batch-size 128 --envs-per-step 8 --accum-chunks \
-    --trace-lambda 0.95 --gamma 0.996 --normalize-adv --lr 8.0e-5 --const-lr \
-    --resume-optimizer --entropy-coef 0.0001 --critic-coef 1.0 \
+    --stage stage1 --backend rust --max-lag 1 --preset extended \
+    --team-size 4 --team-sizes 1,2,2,3,3,4,4,5,5 --bot-profile princess_varied \
+    --num-envs 48 --unroll-len 32 --stage1-updates 36 --batch-size 128 \
+    --envs-per-step 8 --accum-chunks --trace-lambda 0.95 --gamma 0.996 \
+    --normalize-adv --lr 7.0e-5 --const-lr --resume-optimizer \
+    --entropy-coef 0.0001 --critic-coef 1.0 \
     --bv-weight 0.15 --bv-weight-final 0.15 --kill-weight 0.50 --kill-weight-final 0.50 \
-    --psi-prob 0.25 --eval-every 40 --eval-matches 64 --eval-zero-shot-4v4 --eval-5v5 \
+    --psi-prob 0.25 --eval-every 36 --eval-matches 64 --eval-zero-shot-4v4 --eval-5v5 \
     --load python-rl/model_objects/bc_d256_latest.pt \
     --checkpoint python-rl/model_objects/rl_d256.pt
   ```
 
-### Stage 2 — Pure Sparse Self-Play Elo League (`python-rl/train_rl.py --stage league`)
-- Optimize pure sparse win/loss (`--bv-init 0.0 --bv-final 0.0 --kill-init 0.0 --kill-final 0.0`) under Pure 1-Pass Macro-Level IMPALA (`--num-envs 48 --unroll-len 32 --envs-per-step 8 --batch-size 128 --accum-chunks`, `18` updates/chunk `< 240s`, `lr: 3.0e-5 -> 1.2e-5`) against PFSP historical snapshots + `princess_varied` anchors (`--anchor-prob 0.40 --snapshot-every 6`). Empirically adds `+12.6 pp` on `4v4-DEF` Rust Bot (`56.2% → 68.8–70.3%`, `MainElo=1283–1303`) and `+10.0 pp` on live MegaMek 4v4+5v5 `hard4` Princess (`75.0% → 85.0%`, `5v5 87.5%`, Veteran `3/4` `62.5%`).
+### Stage 2 — AlphaStar-Style 3-Role Nash Self-Play League (`python-rl/train_rl.py --stage league --league-mode nash`)
+- Optimize pure sparse win/loss (`--bv-init 0.0 --bv-final 0.0 --kill-init 0.0 --kill-final 0.0`) via `NashLeagueCoordinator` (`training/league.py`) across `main`, `main_exploiter`, and `league_exploiter` (`--role-weights main=2,main_exploiter=1,league_exploiter=1`), resetting graduated Exploiters cleanly back to `--exploiter-prior rl_d256_stage1_prior.pt` and logging full longitudinal time-series telemetry to `<league-dir>/league_history.jsonl`.
+- **Empirical Pure-Sparse League Guardrails:**
+  - Keep `Main` LR disciplined (`--lr 2.0e-5 – 2.5e-5` during 3-role ascent, cosine-polished `1.4e-5 -> 3.5e-6` at the end) and `Exploiter` LR at **`--exploiter-lr 3.0e-5`** (higher `4.5e-5 – 5.0e-5` causes pure-sparse Elo oscillation on long 4v4/5v5 horizons).
+  - Size resumable 3-role chunks at `6–8` Main updates (`+3–4` MainExploiter + `3–4` LeagueExploiter, `~190–255s`, GPU `42–45°C / 38–50 W`), always passing `--resume-optimizer --league-dir python-rl/model_objects/nash_league`.
+  - **Empirical Exploiter Threshold Calibration (`league_history.jsonl`):** Under `temp=1.0` stochastic sampling over a 48-game rolling window (`min=20, max=60`), Gen-1 `MainExploiter` peaked at `56.25%` (vs `60%` default) and `LeagueExploiter` peaked at `64.58%` (vs `65%` default — 1 game shy of early threshold graduation!) before graduating cleanly at `max_updates=60`. For faster multi-generation cycling in future runs, tuning `--main-exploiter-threshold 0.55 --league-exploiter-threshold 0.60` triggers early threshold graduations right at Exploiter peak.
+  - Follow 3-role Gen-1 Exploiter graduations with a `3,4,4,5,5`-focused final `Main` cosine polish (`--league-mode elo --anchor-prob 0.40 --mirror-prob 0.15 --lr 1.4e-5`) against the full frozen pool (including graduated Exploiters) to sharpen large-lance `4v4`/`5v5` play and eliminate profile blind spots (achieved `82.5%` / `33–7` live 40-match `hard4` [`DEFAULT_HARD` `+20 pp` to `80%`, `HARD_UTILITY 90%`, `AGGRESSIVE_SWARM 90%`, `5v5 87.5%`] and slashed live Hold-Fire 3.6× to `0.58%`).
 
 ## 3. Live Headless MegaMek Validation Hygiene (`eval_princess_gauntlet.py`)
 1. **Always rebuild MegaMek dist after Java changes:** `./gradlew :megamek:compileJava :megamek:installDist`.

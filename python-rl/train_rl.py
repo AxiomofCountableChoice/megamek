@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Stage 1 (Stationary MDP vs. Rust Bot) & Stage 2 (Self-Play Elo League) RL CLI.
+Unified BattleTech RL CLI: Stage 1 (Stationary MDP vs. Rust Bot or Live MegaMek) &
+Stage 2 (AlphaStar-Style 3-Role Nash Self-Play League).
 
-Uses purely model-free Pure 1-Pass Exact Macro-Level IMPALA V-Trace (zero PPO clipping),
-zero-sum Lanchester `kill_weight` + `bv_weight` annealing -> `0.0`, and lean `AttentionPooledCritic`.
-Supports arbitrary `1v1..5v5+` team sizes directly in native `rust-sim`.
+Runs Pure 1-Pass Macro-Level IMPALA V-Trace + Exact Prefix Radon–Nikodym Macro-Action
+Entropy over pinned host-RAM `RolloutChunk` queues (`--max-lag 0` strict sync on-policy,
+`--max-lag 1` 1-step prefetch async CPU/GPU overlap) and swappable `BatchedEnvBackend`
+(`--backend rust` or `--backend megamek`).
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import torch
 
@@ -32,60 +34,103 @@ from training.common import (
 from training.rl_loops import train_stage1_vs_bot, train_stage2_league
 
 
+def _parse_role_weights(spec: Optional[str]) -> Optional[Dict[str, int]]:
+    if not spec:
+        return None
+    out: Dict[str, int] = {}
+    for item in spec.split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k.strip()] = max(1, int(v.strip()))
+    return out or None
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Purely Model-Free BattleTech RL Trainer (Stage 1 / Stage 2 League)")
+    parser = argparse.ArgumentParser(
+        description="Unified Sync/Async Pure-IMPALA & 3-Role Nash League RL Trainer"
+    )
     parser.add_argument("--stage", choices=["stage1", "league", "full"], default="stage1")
+    parser.add_argument("--backend", choices=["rust", "megamek"], default="rust")
+    parser.add_argument("--max-lag", type=int, default=1, help="0=strict sync on-policy, 1=1-step prefetch async")
+    parser.add_argument("--num-actors", type=int, default=1, help="Number of concurrent Stage 1 actor threads")
     parser.add_argument("--preset", choices=["fast", "standard", "extended"], default="extended")
-    parser.add_argument("--team-size", type=int, default=2)
+    parser.add_argument("--team-size", type=int, default=4)
     parser.add_argument(
         "--team-sizes",
         type=str,
         default=None,
-        help="Optional weighted comma-separated multi-scale team sizes (e.g. '1,2,2,3,3,4,4')",
+        help="Weighted comma-separated multi-scale team sizes (e.g. '1,2,2,3,3,4,4,5,5')",
     )
     parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument("--num-latent-queries", type=int, default=48)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--num-val-queries", type=int, default=4)
     parser.add_argument("--hgt-stages", type=str, default="4,2")
-    parser.add_argument("--num-envs", type=int, default=64)
-    parser.add_argument("--unroll-len", type=int, default=12)
+    parser.add_argument("--num-envs", type=int, default=48)
+    parser.add_argument("--unroll-len", type=int, default=32)
     parser.add_argument("--stage1-updates", type=int, default=200)
-    parser.add_argument("--league-updates", type=int, default=150)
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--envs-per-step", type=int, default=0)
-    parser.add_argument("--accum-chunks", action="store_true", help="Accumulate grads across env chunks before 1 step")
-    parser.add_argument("--lr", type=float, default=1.5e-4)
-    parser.add_argument("--const-lr", action="store_true", help="Keep constant LR across chunk instead of cosine decay")
-    parser.add_argument("--resume-optimizer", action="store_true", help="Resume AdamW state from --load checkpoint")
-    parser.add_argument("--gamma", type=float, default=0.99)
-    parser.add_argument("--entropy-coef", type=float, default=0.001)
-    parser.add_argument("--critic-coef", type=float, default=0.5)
+    parser.add_argument("--league-updates", type=int, default=120)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--envs-per-step", type=int, default=8)
+    parser.add_argument("--accum-chunks", action="store_true", default=True)
+    parser.add_argument("--no-accum-chunks", dest="accum_chunks", action="store_false")
+    parser.add_argument("--lr", type=float, default=8.0e-5)
+    parser.add_argument("--exploiter-lr", type=float, default=None)
+    parser.add_argument("--const-lr", action="store_true")
+    parser.add_argument("--resume-optimizer", action="store_true")
+    parser.add_argument("--gamma", type=float, default=0.996)
+    parser.add_argument("--entropy-coef", type=float, default=0.0003)
+    parser.add_argument("--entropy-coef-final", type=float, default=None)
+    parser.add_argument("--critic-coef", type=float, default=1.0)
     parser.add_argument("--critic-warmup-updates", type=int, default=0)
     parser.add_argument("--trace-lambda", type=float, default=0.95)
     parser.add_argument("--rollout-temp", type=float, default=1.0)
-    parser.add_argument("--normalize-adv", action="store_true")
+    parser.add_argument("--normalize-adv", action="store_true", default=True)
+    parser.add_argument("--no-normalize-adv", dest="normalize_adv", action="store_false")
     parser.add_argument(
         "--bot-profile",
         choices=["princess", "hard_tactical", "princess_varied", "legacy"],
         default="princess_varied",
     )
-    parser.add_argument("--bv-weight", type=float, default=0.15, help="Stage 1 initial surviving-BV shaping weight")
-    parser.add_argument("--bv-weight-final", type=float, default=None, help="Stage 1 final surviving-BV shaping weight (defaults to --bv-weight)")
-    parser.add_argument("--kill-weight", type=float, default=0.50, help="Stage 1 initial Lanchester unit-destruction BV shaping weight")
-    parser.add_argument("--kill-weight-final", type=float, default=None, help="Stage 1 final Lanchester kill weight (defaults to --kill-weight)")
-    parser.add_argument("--bv-init", type=float, default=0.10, help="Stage 2 initial BV shaping weight (anneals to --bv-final)")
-    parser.add_argument("--bv-final", type=float, default=0.0, help="Stage 2 final BV shaping weight")
-    parser.add_argument("--kill-init", type=float, default=0.40, help="Stage 2 initial Lanchester kill weight (anneals to --kill-final)")
-    parser.add_argument("--kill-final", type=float, default=0.0, help="Stage 2 final Lanchester kill weight (0.0 = pure sparse win/loss)")
-    parser.add_argument("--lam-bc-init", type=float, default=0.0, help="Optional annealed Stage 1 BC co-training weight")
+    parser.add_argument("--bv-weight", type=float, default=0.15)
+    parser.add_argument("--bv-weight-final", type=float, default=None)
+    parser.add_argument("--kill-weight", type=float, default=0.50)
+    parser.add_argument("--kill-weight-final", type=float, default=None)
+    parser.add_argument("--bv-init", type=float, default=0.0)
+    parser.add_argument("--bv-final", type=float, default=0.0)
+    parser.add_argument("--kill-init", type=float, default=0.0)
+    parser.add_argument("--kill-final", type=float, default=0.0)
+    parser.add_argument("--lam-bc-init", type=float, default=0.0)
     parser.add_argument("--bc-samples", type=int, default=0)
     parser.add_argument("--bc-warmup-updates", type=int, default=0)
     parser.add_argument("--bc-decay-updates", type=int, default=60)
     parser.add_argument("--psi-prob", type=float, default=0.25)
-    parser.add_argument("--anchor-prob", type=float, default=0.50)
+
+    # Track C: 3-Role AlphaStar Nash Self-Play League controls
+    parser.add_argument("--league-mode", choices=["nash", "elo"], default="nash")
+    parser.add_argument(
+        "--league-roles",
+        type=str,
+        default=None,
+        help="Comma-separated roles (default for nash: 'main,main_exploiter,league_exploiter')",
+    )
+    parser.add_argument(
+        "--role-weights",
+        type=str,
+        default="main=2,main_exploiter=1,league_exploiter=1",
+        help="Weighted round-robin GPU step schedule (e.g. 'main=2,main_exploiter=1,league_exploiter=1')",
+    )
+    parser.add_argument("--exploiter-prior", type=Path, default=None, help="Clean Stage-1 prior ckpt for Exploiter resets")
+    parser.add_argument("--league-dir", type=Path, default=None, help="Directory for persistent snapshots, league_state.json, and league_history.jsonl")
+    parser.add_argument("--anchor-prob", type=float, default=0.25)
+    parser.add_argument("--mirror-prob", type=float, default=0.35)
     parser.add_argument("--include-legacy-anchor", action="store_true")
-    parser.add_argument("--snapshot-every", type=int, default=25)
+    parser.add_argument("--snapshot-every", type=int, default=12)
+    parser.add_argument("--min-exploiter-updates", type=int, default=20)
+    parser.add_argument("--max-exploiter-updates", type=int, default=60)
+    parser.add_argument("--main-exploiter-threshold", type=float, default=0.60)
+    parser.add_argument("--league-exploiter-threshold", type=float, default=0.65)
+
     parser.add_argument("--eval-every", type=int, default=40)
     parser.add_argument("--eval-matches", type=int, default=64)
     parser.add_argument("--eval-zero-shot-4v4", action="store_true")
@@ -121,16 +166,23 @@ def main() -> None:
             num_val_queries=args.num_val_queries,
         ).to(device)
 
+    exploiter_prior_sd = None
+    if args.exploiter_prior is not None and args.exploiter_prior.is_file():
+        prior_ckpt = torch.load(args.exploiter_prior, map_location="cpu", weights_only=False)
+        exploiter_prior_sd = prior_ckpt["model_state_dict"]
+        print(f"Loaded Exploiter reset prior from {args.exploiter_prior}", flush=True)
+
     n_params = sum(p.numel() for p in agent.parameters())
     print(
-        f"train_rl | device={device} | stage={args.stage} | {ts_desc} | preset={args.preset} | "
-        f"bot={args.bot_profile} | params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
-        f"pure-1pass-IMPALA unroll={args.unroll_len}",
+        f"train_rl | device={device} | backend={args.backend} | max_lag={args.max_lag} | "
+        f"stage={args.stage} | {ts_desc} | preset={args.preset} | bot={args.bot_profile} | "
+        f"params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
+        f"pure-1pass-IMPALA+PrefixRN unroll={args.unroll_len}",
         flush=True,
     )
 
     if args.stage in ("stage1", "full"):
-        print("\n=== Stage 1: Exact Macro-Level IMPALA V-Trace vs. Rust Bot ===", flush=True)
+        print("\n=== Stage 1: Unified Sync/Async Pure-IMPALA + Prefix-RN Entropy ===", flush=True)
         bc_buf: Optional[List[BCSample]] = None
         if args.bc_samples > 0 and args.lam_bc_init > 1e-5:
             bc_buf = generate_rust_bot_bc_dataset(
@@ -159,6 +211,7 @@ def main() -> None:
             lr=args.lr,
             gamma=args.gamma,
             entropy_coef=args.entropy_coef,
+            entropy_coef_final=args.entropy_coef_final,
             critic_coef=args.critic_coef,
             lam_bc_init=args.lam_bc_init,
             bc_warmup_updates=args.bc_warmup_updates,
@@ -179,6 +232,10 @@ def main() -> None:
             normalize_adv=args.normalize_adv,
             envs_per_step=args.envs_per_step,
             accum_chunks=args.accum_chunks,
+            max_lag=args.max_lag,
+            num_actors=args.num_actors,
+            backend_kind=args.backend,
+            megamek_preset=args.preset,
             checkpoint_path=args.checkpoint,
             resume_opt_state=loaded_opt_state,
             const_lr=args.const_lr,
@@ -188,7 +245,16 @@ def main() -> None:
         )
 
     if args.stage in ("league", "full"):
-        print(f"\n=== Stage 2: Model-Free Self-Play Elo League (anchor={args.bot_profile}) ===", flush=True)
+        roles_list = (
+            [r.strip() for r in args.league_roles.split(",") if r.strip()]
+            if args.league_roles
+            else None
+        )
+        print(
+            f"\n=== Stage 2: {args.league_mode.upper()} Self-Play League "
+            f"(roles={roles_list or args.league_mode}, max_lag={args.max_lag}, anchor={args.bot_profile}) ===",
+            flush=True,
+        )
         res_l = train_stage2_league(
             agent=agent,
             board_paths=board_paths,
@@ -202,9 +268,12 @@ def main() -> None:
             microbatch_size=args.batch_size,
             envs_per_step=args.envs_per_step,
             accum_chunks=args.accum_chunks,
+            max_lag=args.max_lag,
             lr=args.lr,
+            exploiter_lr=args.exploiter_lr,
             gamma=args.gamma,
             entropy_coef=args.entropy_coef,
+            entropy_coef_final=args.entropy_coef_final,
             critic_coef=args.critic_coef,
             bv_weight_init=args.bv_init,
             bv_weight_final=args.bv_final,
@@ -214,10 +283,20 @@ def main() -> None:
             bot_profile=args.bot_profile,
             include_legacy_anchor=args.include_legacy_anchor,
             anchor_prob=args.anchor_prob,
+            mirror_prob=args.mirror_prob,
             snapshot_every=args.snapshot_every,
             critic_warmup_updates=args.critic_warmup_updates,
             trace_lambda=args.trace_lambda,
             normalize_adv=args.normalize_adv,
+            league_mode=args.league_mode,
+            roles=roles_list,
+            role_weights=_parse_role_weights(args.role_weights),
+            exploiter_prior_state_dict=exploiter_prior_sd,
+            min_exploiter_updates=args.min_exploiter_updates,
+            max_exploiter_updates=args.max_exploiter_updates,
+            main_exploiter_win_threshold=args.main_exploiter_threshold,
+            league_exploiter_win_threshold=args.league_exploiter_threshold,
+            league_dir=args.league_dir,
             eval_every=args.eval_every,
             eval_matches=args.eval_matches,
             eval_zero_shot_4v4=args.eval_zero_shot_4v4,
@@ -225,12 +304,15 @@ def main() -> None:
             checkpoint_path=args.checkpoint,
             resume_opt_state=loaded_opt_state if args.stage == "league" else None,
             const_lr=args.const_lr,
+            log_dir=args.log_dir,
             seed=args.seed + 100,
             max_rounds=args.max_rounds,
         )
         print(
             f"Stage 2 League complete: MainElo={res_l['main_elo']:.1f}, "
-            f"bestWR={res_l['best_win_rate']:.1%}, pool={res_l['members']}",
+            f"NashExpl={res_l['nash_exploitability']:+.3f} ({res_l['hardest_opponent']}), "
+            f"bestWR={res_l['best_win_rate']:.1%}, graduations={len(res_l['graduations'])}, "
+            f"pool={res_l['members']}",
             flush=True,
         )
 

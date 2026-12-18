@@ -5,7 +5,7 @@
 The system decouples **high-throughput simulation and training** (`rust-sim/` + `python-rl/training/`) from **MegaMek live deployment** (`RLTensorBuilder.java` + `RLBotClient.java`) behind a single canonical tensor contract ([`schema/state_schema.json`](schema/state_schema.json), `"schema_version": "1.0"`), engineered for a 16-thread desktop CPU + NVIDIA RTX 5090 (32 GB VRAM):
 
 * **Training Engine (`rust-sim/`):** A formally verified 3025 IntroTech Classic BattleTech engine written in Rust with PyO3 + Rayon bindings. It loads authentic MegaMek `.mtf` Mechs and `.board` maps from `../mm-data`, augments every board with its exact **$R_{180}$ odd-q automorphism**, runs parallel `1v1..5v5` games in RAM ($\ge 10{,}000$ bot steps/sec), clones mid-game snapshots in microseconds for in-memory PSI, and passes zero-copy contiguous NumPy/PyTorch tensors directly to the RTX 5090 learner—used for **all** trajectory generation while keeping RL training **100% model-free** (no rollback/oracle lookahead).
-* **Modular Training Library (`python-rl/training/` + CLIs):** Decomposes Stage 0 BC (`train_bc.py`), Stage 1/2 Pure 1-Pass Macro-Level IMPALA V-Trace RL (`train_rl.py`, zero PPO surrogates), and async multi-worker IMPALA (`impala_master.py`) over shared canonical primitives (`common.py`, `vtrace.py`, `bc.py`, `rl_loops.py`).
+* **Unified Sync/Async Training Library (`python-rl/training/` + CLIs):** Decomposes Stage 0 BC (`train_bc.py`) and unified Sync/Async Pure 1-Pass Macro-Level IMPALA V-Trace + Prefix Radon–Nikodym Entropy RL & 3-Role AlphaStar Nash Self-Play League (`train_rl.py`) over shared primitives (`backends.py`, `impala_engine.py`, `league.py`, `vtrace.py`, `common.py`, `bc.py`, `rl_loops.py`).
 * **Verification Harness (`RLParityOracle.java` + `GoldenTraceRecorder.java` + `parity_diagnostics.py`):** 4-Layer verification pipeline combining AWS Kani SMT proofs inside Rust with zero-tolerance differential oracle queries, `TapeMMRandom` golden trace replay, and `atol=1e-6` Layer 4 neural tensor & geometric `edge_attr` parity.
 * **Live MegaMek Deployment & Validation Bridge (`RLTensorBuilder.java` + `RLBotClient.java` + `RLDataPipeline.java` + `eval_princess_gauntlet.py`):** Implements the identical `1.0` schema (`hex:16, unit:89, weapon:21, global_context:12, action:18`, plus $SE(2)$-invariant `LOSTarget:7` & `LOSThreat:4` `edge_attr`) directly in Java with **zero runtime dependency on `rust-sim`**, reserved strictly for Layer 2–4 parity verification, held-out harder-Princess validation gauntlets (`hard4` + Veteran `3/4` stress tests), and live play.
 
@@ -21,8 +21,8 @@ flowchart TD
 
     subgraph TrainingPkg["python-rl/training/ + CLIs (RTX 5090 GPU)"]
         NET["MegaMekAgent (14.84M @ d=256, K=48)<br/>(Geometric C_6+SE(2) HGT + Perceiver + AttentionPooledCritic + 3-Slot Pointer)"]
-        CLIS["train_bc.py | train_rl.py | impala_master.py"]
-        VT["training/vtrace.py<br/>Pure 1-Pass Macro IMPALA V-Trace (Zero PPO)"]
+        CLIS["train_bc.py | train_rl.py | distill_policy.py"]
+        VT["training/impala_engine.py + vtrace.py + league.py<br/>Unified Sync/Async Pure 1-Pass Macro IMPALA + Prefix-RN Entropy + 3-Role Nash League"]
     end
 
     subgraph Verify["4-Layer Verification Pyramid"]
@@ -149,12 +149,14 @@ flowchart TD
 | `models/encoder.py`, `actor.py`, `agent.py` | Multi-stage HGT + Interstitial Perceiver Encoder (`M_t`), `AttentionPooledCritic` (`4` value queries), and `ActionConditionedPointer` (`MegaMekAgent`) |
 | `state_parser.py`, `rust_env_adapter.py`, `rewards.py`, `env.py` | Bit-exact `1.0` PyG `HeteroData` builders for MegaMek TCP and `rust_sim`, plus zero-sum `RewardCalculator` (`beta_bv`, `beta_kill`, `beta_vp`) |
 | `training/common.py` | Asset presets, cosine/linear annealing, `compute_weight_norm`, atomic `1.0` checkpoint save/load, Rust-bot evaluator, HTML replay export |
-| `training/vtrace.py` | Canonical Pure 1-Pass Macro-Level IMPALA V-Trace (exact Espeholt contraction, zero PPO surrogates, Schulman $k_3$ KL diagnostic) shared by `rl_loops.py` & `impala_master.py` |
+| `training/backends.py` | Unified `BatchedEnvBackend` protocol (`RustSimBackend` + concurrent `MegaMekSocketBackend` JVM pool + shared match scheduling & process-group hygiene) |
+| `training/impala_engine.py` | Unified Sync (`max_lag=0`) / Async (`max_lag>=1`) In-Memory IMPALA Engine (`RolloutChunk` pinned host-RAM queues, dual-stream `<0.1ms` GPU replica sync, Prefix-RN `mu_step_log_probs`, staleness guard) |
+| `training/league.py` | AlphaStar-style 3-Role Nash Self-Play League (`Main`, `MainExploiter`, `LeagueExploiter`), pairwise `PayoffMatrix`, Regret Matching+ Empirical Nash Equilibrium & `NashExploitability`, persistent snapshots + `league_history.jsonl` |
+| `training/vtrace.py` | Canonical Pure 1-Pass Macro-Level IMPALA V-Trace (exact Espeholt contraction, zero PPO surrogates, Schulman $k_3$ KL diagnostic) |
 | `training/ensemble.py` | Shared `EnsembleMegaMekAgent`, batched `act_batch_poe`, and `segmented_log_softmax` |
-| `training/bc.py`, `rl_loops.py`, `distill.py` | Stage 0 BC (Rust & MegaMek `.pt`), Stage 1 vs Bot, Stage 2 PFSP Elo League (annealing `bv_weight` & `kill_weight` $\to 0$), and PoE Online DAgger Soft-Target KL distillation |
-| `train_bc.py`, `train_rl.py`, `distill_policy.py` | Thin CLI entrypoints for Stage 0 BC, Stage 1/2 RL, and PoE Distillation across `1v1..4v4+` |
-| `impala_master.py`, `impala_worker.py` | Asynchronous multi-worker IMPALA learner/worker using Pure 1-Pass Macro V-Trace |
-| `eval_princess_gauntlet.py` | Parallel headless MegaMek Princess validation gauntlet (`-board`, mirrored pairs, `1v1..5v5`, `varied6` & `hard4` suites including `HARD_UTILITY` `experimental=true`, `--princess-skill 3/4` stress test, Wilson CI, interactive HTML replay, `--verify-parity`) |
+| `training/bc.py`, `rl_loops.py`, `distill.py` | Stage 0 BC (Rust & MegaMek `.pt`), Stage 1 & Stage 2 entrypoints over `ImpalaEngine`/`NashLeagueCoordinator`, and optional PoE distillation |
+| `train_bc.py`, `train_rl.py`, `distill_policy.py` | Thin CLI entrypoints for Stage 0 BC, Stage 1/2 Unified IMPALA & 3-Role Nash League, and PoE Distillation (`1v1..5v5`, `--backend rust\|megamek`, `--max-lag`) |
+| `eval_princess_gauntlet.py` | Parallel headless MegaMek Princess validation gauntlet sharing `training/backends.py` (`-board`, mirrored pairs, `1v1..5v5`, `varied6` & `hard4` suites, `--princess-skill 3/4`, Wilson CI, interactive HTML replay, `--verify-parity`) |
 
 ---
 

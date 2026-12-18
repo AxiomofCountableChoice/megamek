@@ -741,16 +741,19 @@ impl VecBattleTechEnv {
         Ok(out)
     }
 
-    fn sample_random_paths(&mut self) -> Vec<Vec<usize>> {
-        self.workers
-            .par_iter_mut()
-            .map(|w| sample_valid_path_rust(&w.cur_tree, &mut w.rng))
-            .collect()
+    fn sample_random_paths(&mut self, py: Python<'_>) -> Vec<Vec<usize>> {
+        py.allow_threads(|| {
+            self.workers
+                .par_iter_mut()
+                .map(|w| sample_valid_path_rust(&w.cur_tree, &mut w.rng))
+                .collect()
+        })
     }
 
     #[pyo3(signature = (temperature=0.0, profile=None))]
     fn bot_action_paths(
         &mut self,
+        py: Python<'_>,
         temperature: f32,
         profile: Option<&str>,
     ) -> PyResult<Vec<Vec<usize>>> {
@@ -758,25 +761,26 @@ impl VecBattleTechEnv {
             Some(p) => BotProfile::parse_str(p).map_err(PyValueError::new_err)?,
             None => self.bot_profile,
         };
-        Ok(self
-            .workers
-            .par_iter_mut()
-            .map(|w| {
-                let pers = match prof {
-                    BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
-                    BotProfile::PrincessVaried => w.bot_personality,
-                    _ => PrincessPersonality::default_balanced(),
-                };
-                choose_bot_action_path_with_personality(
-                    &w.state,
-                    &w.cur_tree,
-                    &mut w.rng,
-                    temperature,
-                    prof,
-                    pers,
-                )
-            })
-            .collect())
+        Ok(py.allow_threads(|| {
+            self.workers
+                .par_iter_mut()
+                .map(|w| {
+                    let pers = match prof {
+                        BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
+                        BotProfile::PrincessVaried => w.bot_personality,
+                        _ => PrincessPersonality::default_balanced(),
+                    };
+                    choose_bot_action_path_with_personality(
+                        &w.state,
+                        &w.cur_tree,
+                        &mut w.rng,
+                        temperature,
+                        prof,
+                        pers,
+                    )
+                })
+                .collect()
+        }))
     }
 
     /// Reset all `N` envs and immediately advance any leading bot turns so every returned

@@ -9,7 +9,10 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from state_parser import StateParser
 from models.agent import MegaMekAgent
 from rewards import RewardCalculator
-from impala_master import compute_annealed_weight, ImpalaLearner
+from training.bc import BCSample
+from training.common import compute_annealed_weight
+from training.impala_engine import ImpalaEngine, RolloutChunk
+from training.vtrace import compute_macro_vtrace
 
 
 def build_mock_topology():
@@ -404,84 +407,99 @@ def test_bidirectional_gradients_and_attention_critic_vtrace(g_move, g_weap, g_p
     assert weapon_grad_norm > 0.0, "Weapon node projection received zero gradient!"
     assert critic_q_grad > 0.0, "AttentionPooledCritic val_queries received zero gradient!"
 
-    # Verify scalar V-Trace recursion in ImpalaLearner
-    learner = ImpalaLearner(device="cpu", batch_size=1, expert_batch_size=2)
-    rewards = torch.tensor([0.2, -0.1, 1.0])
-    v_preds_seq = torch.randn(4)
-    mu_probs = torch.tensor([0.5, 0.4, 0.6])
-    pi_probs = torch.tensor([0.5, 0.5, 0.6])
-    vs, rhos = learner.compute_vtrace_targets(rewards, v_preds_seq, mu_probs, pi_probs)
-    assert vs.shape == (3,), f"Expected scalar V-Trace shape (3,), got {vs.shape}"
-    learner.close()
+    # Verify exact scalar V-Trace recursion in `compute_macro_vtrace`
+    rewards = torch.tensor([[0.2], [-0.1], [1.0]], dtype=torch.float32)
+    dones = torch.zeros((3, 1), dtype=torch.float32)
+    v_preds_seq = torch.randn(3, 1)
+    v_boot = torch.randn(1)
+    mu_lps = torch.tensor([[-0.7], [-0.9], [-0.5]], dtype=torch.float32)
+    pi_lps = torch.tensor([[-0.7], [-0.7], [-0.5]], dtype=torch.float32)
+    vt = compute_macro_vtrace(pi_lps, mu_lps, rewards, dones, v_preds_seq, v_boot)
+    assert vt["v_targets"].shape == (3, 1), f"Expected scalar V-Trace shape (3, 1), got {vt['v_targets'].shape}"
     print("  [PASS] Bidirectional HGT gradients and AttentionPooledCritic V-Trace targets verified.")
 
 
 def test_full_impala_learn_step(move_payload, weapon_payload, phys_payload, g_move, g_weap):
-    print("=== Test 5: End-to-End ImpalaLearner.learn_step (Multi-Phase Trajectory + Annealed BC) ===")
-    learner = ImpalaLearner(
-        device="cpu",
-        batch_size=1,
-        expert_batch_size=2,
-        lambda_bc_initial=1.0,
-        lambda_bc_final=0.0,
-        bc_warmup_steps=10,
-        bc_decay_steps=100,
-        bc_schedule="cosine",
+    print("=== Test 5: End-to-End Unified ImpalaEngine.learn_from_chunk (Multi-Phase + Prefix-RN + BC) ===")
+    parser = StateParser()
+    parser.handle_topology(build_mock_topology())
+    g_m, _ = parser.parse_to_heterodata(
+        dict(move_payload, context="MOVEMENT_BC", target_action={"selected_entity_id": 0, "selected_path_index": 1})
     )
-    topo = build_mock_topology()
-    steps = [
-        {
-            "raw_payload": dict(move_payload, context="MOVEMENT_INFERENCE"),
-            "action_dict": {"selected_entity_id": 0, "selected_path_index": 1},
-            "mu_log_prob": -1.2,
-            "reward": 0.05,
-            "env_reward": 0.05,
-            "reward_bv": 0.05,
-            "reward_vp": 0.0,
-        },
-        {
-            "raw_payload": dict(weapon_payload, context="WEAPON_INFERENCE"),
-            "action_dict": {
+    g_w, _ = parser.parse_to_heterodata(
+        dict(
+            weapon_payload,
+            context="WEAPON_BC",
+            target_action={
                 "selected_entity_id": 0,
                 "twist": 1,
                 "attacks": [{"target_id": 2, "weapon_id": 0}, {"target_id": 2, "weapon_id": 1}],
             },
-            "mu_log_prob": -2.5,
-            "reward": 0.25,
-            "env_reward": 0.25,
-            "reward_bv": 0.25,
-            "reward_vp": 0.0,
-        },
-        {
-            "raw_payload": dict(phys_payload, context="PHYSICAL_INFERENCE"),
-            "action_dict": {
-                "selected_entity_id": 0,
-                "attack": {"target_id": 2, "action_type": 4},
-            },
-            "mu_log_prob": -1.1,
-            "reward": 2.0,
-            "env_reward": 2.0,
-            "reward_bv": 0.0,
-            "reward_vp": 2.0,
-        },
-        {
-            "raw_payload": dict(phys_payload, context="PHYSICAL_INFERENCE", game_over=True, win=True),
-            "action_dict": {},
-            "mu_log_prob": 0.0,
-            "reward": 0.0,
-            "is_terminal": True,
-        },
-    ]
-    with learner.buffer.lock:
-        learner.buffer.trajectories.append(("mock_traj.pt", {"topology_payload": topo, "steps": steps, "win": True}))
-    with learner.expert_buffer.lock:
-        learner.expert_buffer.graphs.extend([g_move, g_weap])
+        )
+    )
+    g_p, _ = parser.parse_to_heterodata(
+        dict(
+            phys_payload,
+            context="PHYSICAL_BC",
+            target_action={"selected_entity_id": 0, "attack": {"target_id": 2, "action_type": 4}},
+        )
+    )
 
-    stepped = learner.learn_step(batch_size=1, sequence_length=4)
-    assert stepped, "Expected learn_step to return True"
-    assert learner.global_step == 1
-    learner.close()
-    print("  [PASS] ImpalaLearner.learn_step executed cleanly across multi-phase trajectory and expert BC batch.")
+    def _collate_graphs(obs_list, y_sequences=None, device=None):
+        gs = []
+        for idx, g in enumerate(obs_list):
+            gc = g.clone()
+            if y_sequences is not None:
+                seq = list(y_sequences[idx])
+                gc.y_sequence = torch.tensor(seq, dtype=torch.long)
+                gc.y_len = torch.tensor([len(seq)], dtype=torch.long)
+            gs.append(gc)
+        b = Batch.from_data_list(gs)
+        return b.to(device) if device is not None else b
+
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2))
+    engine = ImpalaEngine(
+        agent=agent,
+        device=torch.device("cpu"),
+        lr=1e-3,
+        max_lag=1,
+        envs_per_step=1,
+        microbatch_size=4,
+        accum_chunks=True,
+        normalize_adv=False,
+    )
+    seqs = [g_m.y_sequence.tolist(), g_w.y_sequence.tolist(), g_p.y_sequence.tolist()]
+    with torch.no_grad():
+        mb_init = _collate_graphs([g_m, g_w, g_p], y_sequences=seqs)
+        mu_lps_t, _, v_roll_t, _, _, per_step = agent.evaluate_actions(
+            mb_init, return_per_step_log_probs=True
+        )
+    mu_step_lps = [[[float(x.item()) for x in per_step[t]]] for t in range(3)]
+    chunk = RolloutChunk(
+        worker_id=0,
+        role_name="test",
+        policy_version=0,
+        num_envs=1,
+        unroll_length=3,
+        obs_per_step=[[g_m], [g_w], [g_p]],
+        boot_obs=[g_p],
+        paths=[[seqs[0]], [seqs[1]], [seqs[2]]],
+        mu_log_probs=mu_lps_t.view(3, 1).detach().cpu(),
+        mu_step_log_probs=mu_step_lps,
+        v_roll_preds=v_roll_t.view(3, 1).detach().cpu(),
+        v_boot_preds=torch.zeros((1,), dtype=torch.float32),
+        rewards=torch.tensor([[0.05], [0.25], [2.0]], dtype=torch.float32),
+        dones=torch.tensor([[0.0], [0.0], [1.0]], dtype=torch.float32),
+        collate_fn=_collate_graphs,
+    )
+    bc_buf = [
+        BCSample(obs=g_move, path=g_move.y_sequence.tolist(), mc_return=1.0),
+        BCSample(obs=g_weap, path=g_weap.y_sequence.tolist(), mc_return=1.0),
+    ]
+    res = engine.learn_from_chunk(chunk, bc_buffer=bc_buf, lam_bc=0.5)
+    assert not res["dropped"] and engine.policy_version == 1
+    assert res["bc_loss"] > 0.0 and math.isfinite(res["actor_loss"]) and math.isfinite(res["entropy"])
+    print("  [PASS] Unified ImpalaEngine.learn_from_chunk executed cleanly across multi-phase trajectory + Prefix-RN + BC.")
 
 
 def test_annealing_and_psi_rewards():
@@ -567,9 +585,8 @@ def test_inspection_ui_and_lifecycle(parser, move_payload, weapon_payload, phys_
 
 
 def test_rewards_and_state_schema(g_move):
-    print("=== Test 7: Zero-Sum Lanchester Kill Shaping, ExpertFilter & state_schema.json Integrity ===")
+    print("=== Test 7: Zero-Sum Lanchester Kill Shaping & state_schema.json Integrity ===")
     import json
-    from impala_master import ExpertReplayBuffer
     from models.encoder import DEFAULT_METADATA
 
     # 1. Verify RewardCalculator strictly zero-sum Lanchester unit-destruction BV shaping (no TP!)
@@ -586,16 +603,8 @@ def test_rewards_and_state_schema(g_move):
     )
     assert abs(r_friendly_loss - (-0.25)) < 1e-6, f"Expected friendly loss reward -0.25, got {r_friendly_loss}"
 
-    # 2. Verify ExpertReplayBuffer._is_valid_expert_graph accepts schema 1.0 (12-dim global_context, 18-dim action.x)
-    assert ExpertReplayBuffer._is_valid_expert_graph(g_move), "Expected valid schema 1.0 graph to be accepted!"
-    g_bad_ctx = g_move.clone()
-    g_bad_ctx.global_context = torch.zeros((1, 14), dtype=torch.float32)
-    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_ctx), "Expected stale 14-dim global_context graph to be rejected!"
-    g_bad_act = g_move.clone()
-    g_bad_act["action"].x = torch.zeros((g_move["action"].x.size(0), 17), dtype=torch.float32)
-    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_act), "Expected stale 17-dim action graph to be rejected!"
-
-    # 3. Verify schema/state_schema.json structural integrity ("1.0")
+    # 2. Verify schema/state_schema.json structural integrity ("1.0")
+    assert g_move.global_context.size(-1) == 12 and g_move["action"].x.size(-1) == 18
     schema_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "schema", "state_schema.json"))
     assert os.path.exists(schema_path), f"Missing schema file: {schema_path}"
     with open(schema_path, "r", encoding="utf-8") as f:

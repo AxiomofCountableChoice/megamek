@@ -41,8 +41,6 @@ import torch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-MEGAMEK_DIR = REPO_ROOT / "megamek"
-MEGAMEK_BIN = MEGAMEK_DIR / "build" / "install" / "MegaMek" / "bin" / "megamek"
 VALIDATIONS_DIR = SCRIPT_DIR / "validations"
 
 if str(SCRIPT_DIR) not in sys.path:
@@ -50,12 +48,22 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from env import MegaMekEnvironment
 from models.agent import MegaMekAgent
+from training.backends import (
+    HARD_PRINCESS_PROFILES,
+    MEGAMEK_BIN,
+    MEGAMEK_DIR,
+    PRINCESS_PROFILES,
+    MatchSpec,
+    allocate_port_pair,
+    build_match_schedule,
+    terminate_proc_group,
+)
 from training.common import default_training_assets, load_checkpoint
 from training.ensemble import EnsembleMegaMekAgent
 
 
 # ---------------------------------------------------------------------------
-# Statistics & Port Helpers
+# Statistics Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -70,84 +78,9 @@ def wilson_ci(wins: float, total: int, z: float = 1.959963984540054) -> Tuple[fl
     return max(0.0, center - half), min(1.0, center + half)
 
 
-def allocate_port_pair(preferred_base: int, used_ports: set[int], lock: threading.Lock) -> Tuple[int, int]:
-    """Allocate a verified-free `(server_port, rl_port = server_port + 1000)` pair."""
-    with lock:
-        cand = preferred_base
-        for _ in range(400):
-            rl_cand = cand + 1000
-            if cand in used_ports or rl_cand in used_ports:
-                cand += 7
-                continue
-            s1 = s2 = None
-            try:
-                s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s1.bind(("127.0.0.1", cand))
-                s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s2.bind(("127.0.0.1", rl_cand))
-                used_ports.add(cand)
-                used_ports.add(rl_cand)
-                return cand, rl_cand
-            except OSError:
-                cand += 7
-            finally:
-                if s1 is not None:
-                    s1.close()
-                if s2 is not None:
-                    s2.close()
-    raise RuntimeError(f"Could not allocate free (server_port, rl_port) pair near {preferred_base}")
-
-
-def terminate_proc_group(proc: Optional[subprocess.Popen]) -> None:
-    if proc is None:
-        return
-    try:
-        if proc.poll() is None:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            try:
-                proc.wait(timeout=8.0)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                proc.wait(timeout=5.0)
-    except ProcessLookupError:
-        pass
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-
-
 # ---------------------------------------------------------------------------
-# Matchup Scheduling & Result Schema
+# Match Result Schema
 # ---------------------------------------------------------------------------
-
-
-PRINCESS_PROFILES: Tuple[str, ...] = (
-    "DEFAULT",
-    "RUTHLESS",
-    "BERSERK",
-    "CAUTIOUS_SNIPER",
-    "COHESIVE_LANCE",
-    "PIRATE",
-)
-
-HARD_PRINCESS_PROFILES: Tuple[str, ...] = (
-    "DEFAULT",
-    "DEFAULT_HARD",
-    "HARD_UTILITY",
-    "AGGRESSIVE_SWARM",
-)
-
-
-@dataclass
-class MatchSpec:
-    match_idx: int
-    board_path: Optional[str]
-    p1_mechs: List[str]
-    p2_mechs: List[str]
-    princess_profile: str = "DEFAULT"
-    princess_skill: Optional[str] = None
 
 
 @dataclass
@@ -177,130 +110,6 @@ class MatchResult:
     shutdown_turns: int = 0
     parity_checks_passed: int = 0
     error: Optional[str] = None
-
-
-def build_match_schedule(
-    num_matches: int,
-    team_size: int,
-    preset: str,
-    random_map: bool,
-    princess_profile: str = "DEFAULT",
-    vary_princess: bool = False,
-    princess_suite: Optional[str] = None,
-    princess_skill: Optional[str] = None,
-    start_match: int = 0,
-) -> List[MatchSpec]:
-    boards, mechs = default_training_assets(preset)
-    assert len(mechs) >= 2 * team_size, f"Preset '{preset}' needs >= {2 * team_size} mechs, has {len(mechs)}"
-
-    # Create BV-balanced paired rosters (match 2k = A vs B, match 2k+1 = B vs A on identical board & Princess profile!)
-    pairs: List[Tuple[List[str], List[str]]] = []
-    if team_size == 1:
-        # Classic balanced 1v1 duels (each pair closely matched in BV)
-        pairs = [
-            ([mechs[0]], [mechs[1]]),  # HBK-4G (1041) vs CN9-A (945)
-            ([mechs[2]], [mechs[3]]),  # WVR-6R (1101) vs SHD-2H (1064)
-        ]
-        if len(mechs) >= 8:
-            pairs.append(([mechs[4]], [mechs[7]]))  # AWS-8Q vs WHM-6R
-            pairs.append(([mechs[5]], [mechs[2]]))  # CPLT-C1 vs WVR-6R
-    elif team_size == 2:
-        # Balanced 2v2 lances
-        pairs = [
-            ([mechs[0], mechs[2]], [mechs[1], mechs[3]]),  # HBK+WVR (2142) vs CN9+SHD (2009)
-            ([mechs[0], mechs[3]], [mechs[1], mechs[2]]),  # HBK+SHD (2105) vs CN9+WVR (2046)
-        ]
-        if len(mechs) >= 8:
-            pairs.append(([mechs[4], mechs[6]], [mechs[7], mechs[5]]))
-    elif team_size == 3:
-        # Balanced 3v3 lances
-        if len(mechs) >= 12:
-            pairs = [
-                ([mechs[7], mechs[2], mechs[1]], [mechs[5], mechs[3], mechs[6]]),
-                ([mechs[4], mechs[0], mechs[11]], [mechs[9], mechs[10], mechs[6]]),
-                ([mechs[8], mechs[1], mechs[11]], [mechs[5], mechs[10], mechs[0]]),
-            ]
-        else:
-            pairs = [
-                ([mechs[4], mechs[0], mechs[6]], [mechs[5], mechs[7], mechs[1]]),
-                ([mechs[7], mechs[2], mechs[1]], [mechs[5], mechs[3], mechs[6]]),
-            ]
-    elif team_size == 4:
-        # 4v4 lance-on-lance pairings (all pairs within ~0.1% - 1.6% BV before mirroring!)
-        if len(mechs) >= 12:
-            pairs = [
-                # Pair 0: WHM+CPLT+WVR+JR7 (4674) vs AWS+HBK+SHD+CN9 (4655)
-                ([mechs[7], mechs[5], mechs[2], mechs[6]], [mechs[4], mechs[0], mechs[3], mechs[1]]),
-                # Pair 1: AS7+GRF+HBK+PNT (4979) vs AWS+TDR+WVR+CN9 (4986)
-                ([mechs[8], mechs[10], mechs[0], mechs[11]], [mechs[4], mechs[9], mechs[2], mechs[1]]),
-                # Pair 2: CPLT+TDR+SHD+JR7 (4673) vs WHM+GRF+WVR+CN9 (4617)
-                ([mechs[5], mechs[9], mechs[3], mechs[6]], [mechs[7], mechs[10], mechs[2], mechs[1]]),
-                # Pair 3: AS7+TDR+CN9+JR7 (5052) vs AWS+CPLT+WHM+PNT (5072)
-                ([mechs[8], mechs[9], mechs[1], mechs[6]], [mechs[4], mechs[5], mechs[7], mechs[11]]),
-                # Pair 4: GRF+WVR+HBK+PNT (4183) vs TDR+SHD+CN9+JR7 (4219)
-                ([mechs[10], mechs[2], mechs[0], mechs[11]], [mechs[9], mechs[3], mechs[1], mechs[6]]),
-                # Pair 5: AWS+WHM+SHD+PNT (4737) vs CPLT+GRF+HBK+WVR (4813)
-                ([mechs[4], mechs[7], mechs[3], mechs[11]], [mechs[5], mechs[10], mechs[0], mechs[2]]),
-            ]
-        else:
-            pairs = [
-                # Pair 0: WHM+CPLT+WVR+JR7 (4674) vs AWS+HBK+SHD+CN9 (4655)
-                ([mechs[7], mechs[5], mechs[2], mechs[6]], [mechs[4], mechs[0], mechs[3], mechs[1]]),
-                # Pair 1: AWS+WVR+SHD+JR7 (4645) vs CPLT+WHM+HBK+CN9 (4684)
-                ([mechs[4], mechs[2], mechs[3], mechs[6]], [mechs[5], mechs[7], mechs[0], mechs[1]]),
-            ]
-    else:
-        # 5v5 reinforced lance / Star pairings (all 6 pairs within 0.16% - 0.85% BV before mirroring!)
-        pairs = [
-            # Pair 0: AS7+WHM+WVR+HBK+PNT (6107) vs AWS+CPLT+TDR+CN9+JR7 (6159)
-            ([mechs[8], mechs[7], mechs[2], mechs[0], mechs[11]], [mechs[4], mechs[5], mechs[9], mechs[1], mechs[6]]),
-            # Pair 1: AS7+CPLT+GRF+CN9+JR7 (6388) vs AWS+TDR+WHM+WVR+SHD (6404)
-            ([mechs[8], mechs[5], mechs[10], mechs[1], mechs[6]], [mechs[4], mechs[9], mechs[7], mechs[2], mechs[3]]),
-            # Pair 2: AS7+TDR+SHD+HBK+PNT (6106) vs AWS+CPLT+GRF+CN9+JR7 (6096)
-            ([mechs[8], mechs[9], mechs[3], mechs[0], mechs[11]], [mechs[4], mechs[5], mechs[10], mechs[1], mechs[6]]),
-            # Pair 3: AWS+WHM+GRF+CN9+PNT (5890) vs CPLT+TDR+WVR+SHD+HBK (5940)
-            ([mechs[4], mechs[7], mechs[10], mechs[1], mechs[11]], [mechs[5], mechs[9], mechs[2], mechs[3], mechs[0]]),
-            # Pair 4: AS7+GRF+WVR+CN9+PNT (5984) vs CPLT+TDR+WHM+SHD+JR7 (5972)
-            ([mechs[8], mechs[10], mechs[2], mechs[1], mechs[11]], [mechs[5], mechs[9], mechs[7], mechs[3], mechs[6]]),
-            # Pair 5: AWS+TDR+WVR+HBK+JR7 (5957) vs AS7+WHM+SHD+CN9+PNT (5974)
-            ([mechs[4], mechs[9], mechs[2], mechs[0], mechs[6]], [mechs[8], mechs[7], mechs[3], mechs[1], mechs[11]]),
-        ]
-
-    active_suite: Optional[Tuple[str, ...]] = None
-    if princess_suite == "hard4":
-        active_suite = HARD_PRINCESS_PROFILES
-    elif princess_suite == "varied6" or vary_princess:
-        active_suite = PRINCESS_PROFILES
-
-    schedule: List[MatchSpec] = []
-    for offset in range(num_matches):
-        i = start_match + offset
-        pair_num = i // 2
-        if active_suite is not None:
-            profile = active_suite[pair_num % len(active_suite)]
-            suite_len = len(active_suite)
-        else:
-            profile = princess_profile.upper()
-            suite_len = len(PRINCESS_PROFILES)
-        # Decorrelate lance pairs from Princess profiles across cycles
-        pair_idx = (pair_num + pair_num // suite_len) % len(pairs)
-        board_idx = pair_num % len(boards)
-        a_team, b_team = pairs[pair_idx]
-        if i % 2 == 0:
-            p1, p2 = list(a_team), list(b_team)
-        else:
-            p1, p2 = list(b_team), list(a_team)
-        schedule.append(
-            MatchSpec(
-                match_idx=i,
-                board_path=None if random_map else boards[board_idx],
-                p1_mechs=p1,
-                p2_mechs=p2,
-                princess_profile=profile,
-                princess_skill=princess_skill,
-            )
-        )
-    return schedule
 
 
 # ---------------------------------------------------------------------------

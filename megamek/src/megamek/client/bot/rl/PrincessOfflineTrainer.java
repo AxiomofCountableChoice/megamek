@@ -48,6 +48,8 @@ public class PrincessOfflineTrainer {
         boolean selfPlay = false;
         boolean bcDataGen = false;
         boolean randomMap = false;
+        boolean waitForSpectator = false;
+        boolean autoStartSpectator = false;
         String boardFile = "";
         int maxRounds = 30;
         String p1Meks = "";
@@ -81,6 +83,10 @@ public class PrincessOfflineTrainer {
                 autoGen = true; // selfPlay implies we auto-generate the match
             } else if (args[i].equalsIgnoreCase("-randomMap")) {
                 randomMap = true;
+            } else if (args[i].equalsIgnoreCase("-waitForSpectator")) {
+                waitForSpectator = true;
+            } else if (args[i].equalsIgnoreCase("-autoStart")) {
+                autoStartSpectator = true;
             } else if (args[i].equalsIgnoreCase("-board")) {
                 boardFile = args[++i];
             } else if (args[i].equalsIgnoreCase("-maxRounds")) {
@@ -567,15 +573,57 @@ public class PrincessOfflineTrainer {
                         twm.send(new megamek.common.net.packets.Packet(megamek.common.net.enums.PacketCommand.SENDING_BOARD, new java.util.HashMap<>(game.getBoards())));
                     } catch (Exception ex) {
                     }
+
+                    if (waitForSpectator) {
+                        System.out.println("WAITING FOR GUI SPECTATOR on 127.0.0.1:" + resolver.port + " ...");
+                        int specWait = 0;
+                        boolean specFound = false;
+                        while (specWait < 180) {
+                            for (megamek.common.Player p : server.getGame().getPlayersList()) {
+                                if (p != null && !"RL_Host".equals(p.getName())
+                                        && !targetP1Name.equals(p.getName())
+                                        && !targetP2Name.equals(p.getName())
+                                        && !p.isGhost()) {
+                                    specFound = true;
+                                    break;
+                                }
+                            }
+                            if (specFound) {
+                                break;
+                            }
+                            Thread.sleep(500);
+                            specWait++;
+                        }
+                        if (specFound) {
+                            System.out.println("GUI Spectator connected! Syncing lobby board & 5v5 rosters...");
+                            Thread.sleep(1500);
+                            try {
+                                megamek.server.totalWarfare.TWGameManager twm = (megamek.server.totalWarfare.TWGameManager) server.getGameManager();
+                                twm.send(twm.createFullEntitiesPacket());
+                                twm.send(new megamek.common.net.packets.Packet(megamek.common.net.enums.PacketCommand.SENDING_BOARD, new java.util.HashMap<>(game.getBoards())));
+                            } catch (Exception ex) {
+                            }
+                        } else {
+                            System.out.println("WARNING: Timed out waiting for GUI Spectator after 90s; proceeding anyway.");
+                        }
+                    }
                     
                     System.out.println("Sending done packets to push through phases...");
                     
                     int lobbyWaitSeconds = 0;
+                    int maxLobbyWait = waitForSpectator ? 600 : 60;
                     while (!server.getGame().getPhase().isInitiative() && !server.getGame().getPhase().isMovement()) {
                         System.out.println("CURRENT PHASE: " + server.getGame().getPhase().name());
                         System.out.println("isEmptyLobby? (Phase isLounge: " + server.getGame().getPhase().isLounge() + ", Objects: " + server.getGame().getInGameObjects().size() + ")");
                         for (megamek.common.Player p : server.getGame().getPlayersList()) {
                             System.out.println("Player " + p.getName() + " (Ghost: " + p.isGhost() + ", Observer: " + p.isObserver() + ") isDone: " + p.isDone());
+                            if (waitForSpectator && autoStartSpectator && lobbyWaitSeconds >= 2
+                                    && !"RL_Host".equals(p.getName())
+                                    && !targetP1Name.equals(p.getName())
+                                    && !targetP2Name.equals(p.getName())
+                                    && !p.isDone()) {
+                                p.setDone(true);
+                            }
                         }
 
                         if (p1 != null) p1.sendDone(true);
@@ -584,9 +632,9 @@ public class PrincessOfflineTrainer {
                         
                         Thread.sleep(1000);
                         lobbyWaitSeconds++;
-                        if (lobbyWaitSeconds >= 60) {
-                            System.err.println("FATAL: Lobby phase transition timed out after 60s without reaching INITIATIVE/MOVEMENT. Exiting.");
-                            logger.error("Lobby phase transition timed out after 60s. Exiting.");
+                        if (lobbyWaitSeconds >= maxLobbyWait) {
+                            System.err.println("FATAL: Lobby phase transition timed out after " + maxLobbyWait + "s without reaching INITIATIVE/MOVEMENT. Exiting.");
+                            logger.error("Lobby phase transition timed out after " + maxLobbyWait + "s. Exiting.");
                             System.exit(1);
                         }
                     }
@@ -665,6 +713,27 @@ public class PrincessOfflineTrainer {
 
                     // Sleep briefly to ensure socket flush before hard close
                     Thread.sleep(500);
+
+                    if (waitForSpectator) {
+                        System.out.println("Match finished! Keeping MegaMek server alive while GUI Spectator is connected...");
+                        for (int wSec = 0; wSec < 900; wSec++) {
+                            boolean specConnected = false;
+                            for (megamek.common.Player p : server.getGame().getPlayersList()) {
+                                if (p != null && !"RL_Host".equals(p.getName())
+                                        && !targetP1Name.equals(p.getName())
+                                        && !targetP2Name.equals(p.getName())
+                                        && !p.isGhost()) {
+                                    specConnected = true;
+                                    break;
+                                }
+                            }
+                            if (!specConnected) {
+                                System.out.println("GUI Spectator disconnected. Closing server cleanly.");
+                                break;
+                            }
+                            Thread.sleep(1000);
+                        }
+                    }
 
                     server.die();
                 } else {

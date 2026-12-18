@@ -1,8 +1,8 @@
 """
-Canonical Exact 1-Pass Macro-Level IMPALA V-Trace Objective (ARCHITECTURE.md §3.1–3.3).
+Canonical Exact 1-Pass Macro-Level IMPALA V-Trace Objective (ARCHITECTURE.md §3.1–3.4).
 
-Shared across both synchronous `rust-sim` learners (`training/rl_loops.py`) and
-asynchronous multi-worker learners (`impala_master.py`).
+Used by the unified Sync/Async `ImpalaEngine` (`training/impala_engine.py`) across both
+`RustSimBackend` and `MegaMekSocketBackend` and the 3-Role `NashLeagueCoordinator`.
 
 Design invariants:
   - Importance ratios are computed strictly at the MACRO turn boundary:
