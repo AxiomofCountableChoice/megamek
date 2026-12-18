@@ -17,8 +17,10 @@ def build_mock_topology():
     for y in range(4):
         for x in range(4):
             row = [0.0] * 16
-            row[14] = float(min(x, 3 - x)) / 3.0
-            row[15] = float(min(y, 3 - y)) / 3.0
+            row[0] = 2.0 * (float(x) / 3.0) - 1.0
+            row[1] = 2.0 * (float(y) / 3.0) - 1.0
+            row[2] = float(min(x, 3 - x)) / 16.0
+            row[3] = float(min(y, 3 - y)) / 17.0
             hex_nodes.append(row)
     hex_edges = []
     for i in range(15):
@@ -34,10 +36,10 @@ def build_mock_topology():
 
 
 def _make_unit(is_friendly, x, y, facing_idx=0):
-    u = [0.0] * 66
+    u = [0.0] * 89
     u[0] = 1.0 if is_friendly else 0.0
-    u[1] = float(x) / 3.0
-    u[2] = float(y) / 3.0
+    u[1] = 2.0 * (float(x) / 3.0) - 1.0
+    u[2] = 2.0 * (float(y) / 3.0) - 1.0
     ang = facing_idx * math.pi / 3.0
     u[3] = math.sin(ang)
     u[4] = math.cos(ang)
@@ -48,36 +50,56 @@ def _make_unit(is_friendly, x, y, facing_idx=0):
     u[9] = 1.0      # armor_ratio
     u[10] = 1.0     # internal_ratio
     u[11] = 0.2     # tmm / 5
-    u[12] = 4.0 / 8.0
-    u[13] = 5.0 / 8.0
-    u[14] = 4.0 / 10.0
-    u[15] = 6.0 / 15.0
-    u[16] = 4.0 / 10.0
-    u[17] = 0.55    # tonnage / 100
-    u[32] = 1.0     # medium class
+    u[12] = 1.0 / 3.0
+    u[13] = 4.0 / 8.0
+    u[14] = 5.0 / 8.0
+    u[15] = 4.0 / 10.0
+    u[16] = 6.0 / 15.0
+    u[17] = 4.0 / 10.0
+    u[18] = 0.55    # tonnage / 100
+    u[31] = 1.0     # BipedMek class
+    u[35] = 1.0 / 3.0
     for loc in range(8):
         u[36 + loc] = 1.0
         u[47 + loc] = 1.0
+        u[66 + loc] = 16.0 / 50.0  # abs front armor
+        u[77 + loc] = 12.0 / 35.0  # abs internal
     for rloc in range(3):
         u[44 + rloc] = 1.0
+        u[74 + rloc] = 6.0 / 20.0  # abs rear armor
     u[55] = 1200.0 / 3000.0
+    u[85] = 1.0 / 30.0  # committed_round_heat
+    u[86] = 3.0 / 15.0  # hexes_moved_norm
     return u
 
 
-def _make_weapon(min_r, short_r, med_r, long_r, dmg, heat, ammo_ratio=1.0, rack=1.0, is_rear=0.0, tracks_sec=1.0):
+def _make_weapon(
+    min_r,
+    short_r,
+    med_r,
+    long_r,
+    dmg,
+    heat,
+    ammo_ratio=1.0,
+    rack=1.0,
+    loc=2,
+    is_rear=0.0,
+    tracks_sec=1.0,
+):
+    loc_oh = [1.0 if i == loc else 0.0 for i in range(8)]
     return [
         min_r / 24.0,
         short_r / 24.0,
         med_r / 24.0,
         long_r / 24.0,
         dmg / 20.0,
-        heat / 15.0,
-        0.0,            # is_destroyed
-        0.0,            # is_jammed
-        ammo_ratio,
+        1.0,            # is_operable
         1.0 if rack > 1.0 else 0.0,
         rack / 20.0,
-        1.0,            # is_usable
+        ammo_ratio,
+        heat / 15.0,
+        0.0,            # is_heat_weapon
+        *loc_oh,
         is_rear,
         tracks_sec,
     ]
@@ -109,7 +131,15 @@ def build_mock_base_state():
         "equips_edges": [[0, 0], [1, 0], [2, 1]],
         "declared_attack_edges": [],
         "los_target_edges": [[0, 2], [1, 2]],
+        "los_target_edge_attr": [
+            [2.0 / 24.0, 0.0, 0.0, 0.5, 0.8660254, 0.0, 1.0],
+            [1.0 / 24.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0],
+        ],
         "los_threat_edges": [[2, 5], [2, 6]],
+        "los_threat_edge_attr": [
+            [2.0 / 24.0, 0.0, 0.0, 0.5],
+            [1.0 / 24.0, 0.0, 0.0, 1.0],
+        ],
         "partial_cover_edges": [[2, 5]],
         "movement_threat_edges": [[2, 9]],
         "move_type_tmm_0_edges": [[0, 5]],
@@ -146,10 +176,13 @@ def test_bc_and_inference_parsing():
     }
     g_move, _ = parser.parse_to_heterodata(move_payload)
     assert g_move["hex"].x.shape == (16, 16)
-    assert g_move["unit"].x.shape == (3, 66)
-    assert g_move["weapon"].x.shape == (3, 14)
+    assert g_move["unit"].x.shape == (3, 89)
+    assert g_move["weapon"].x.shape == (3, 21)
     assert g_move.global_context.shape == (1, 12)
-    assert g_move["action"].x.shape[1] == 17
+    assert g_move["action"].x.shape[1] == 18
+    assert g_move["unit", "LOSTarget", "unit"].edge_attr.shape == (2, 7)
+    assert g_move["unit", "LOSThreat", "hex"].edge_attr.shape == (2, 4)
+    assert g_move["hex", "threatenedByLOS", "unit"].edge_attr.shape == (2, 4)
     assert g_move.y_sequence.tolist() and len(g_move.y_sequence) == 3, f"Expected 3-step MOVEMENT_BC y_sequence, got {g_move.y_sequence}"
     assert g_move["hex", "occupied_by", "unit"].edge_index.size(1) == 3, "Expected 3 occupied_by reverse edges"
     assert g_move["unit", "equipped_with", "weapon"].edge_index.size(1) == 3, "Expected 3 equipped_with reverse edges"
@@ -553,14 +586,14 @@ def test_rewards_and_state_schema(g_move):
     )
     assert abs(r_friendly_loss - (-0.25)) < 1e-6, f"Expected friendly loss reward -0.25, got {r_friendly_loss}"
 
-    # 2. Verify ExpertReplayBuffer._is_valid_expert_graph accepts schema 1.0 (12-dim global_context, 17-dim action.x)
+    # 2. Verify ExpertReplayBuffer._is_valid_expert_graph accepts schema 1.0 (12-dim global_context, 18-dim action.x)
     assert ExpertReplayBuffer._is_valid_expert_graph(g_move), "Expected valid schema 1.0 graph to be accepted!"
     g_bad_ctx = g_move.clone()
     g_bad_ctx.global_context = torch.zeros((1, 14), dtype=torch.float32)
     assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_ctx), "Expected stale 14-dim global_context graph to be rejected!"
     g_bad_act = g_move.clone()
-    g_bad_act["action"].x = torch.zeros((g_move["action"].x.size(0), 16), dtype=torch.float32)
-    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_act), "Expected stale 16-dim action graph to be rejected!"
+    g_bad_act["action"].x = torch.zeros((g_move["action"].x.size(0), 17), dtype=torch.float32)
+    assert not ExpertReplayBuffer._is_valid_expert_graph(g_bad_act), "Expected stale 17-dim action graph to be rejected!"
 
     # 3. Verify schema/state_schema.json structural integrity ("1.0")
     schema_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "schema", "state_schema.json"))
@@ -569,7 +602,7 @@ def test_rewards_and_state_schema(g_move):
         schema = json.load(f)
 
     assert schema["schema_version"] == "1.0"
-    for node_name, expected_dim in [("hex", 16), ("unit", 66), ("weapon", 14)]:
+    for node_name, expected_dim in [("hex", 16), ("unit", 89), ("weapon", 21)]:
         node_spec = schema["nodes"][node_name]
         assert node_spec["dim"] == expected_dim
         feats = node_spec["features"]
@@ -583,14 +616,19 @@ def test_rewards_and_state_schema(g_move):
     edge_tuples = [tuple(e) for e in schema["edge_types"]]
     assert len(edge_tuples) == 28 and set(edge_tuples) == set(DEFAULT_METADATA[1]), "state_schema edge types diverge from DEFAULT_METADATA!"
 
+    ea_spec = schema["edge_attributes"]
+    assert ea_spec["unit__LOSTarget__unit"]["dim"] == 7
+    assert ea_spec["unit__LOSThreat__hex"]["dim"] == 4
+    assert ea_spec["hex__threatenedByLOS__unit"]["dim"] == 4
+
     act_spec = schema["action_tree"]
-    assert act_spec["feature_dim"] == 17 and act_spec["one_hot_dim"] == 11 and act_spec["continuous_dim"] == 6
+    assert act_spec["feature_dim"] == 18 and act_spec["one_hot_dim"] == 11 and act_spec["continuous_dim"] == 7
     assert act_spec["dynamic_step_heat_dim"] == 2 and len(act_spec["node_binding_slots"]) == 3
     assert [sa["id"] for sa in act_spec["sub_action_types"]] == list(range(11))
 
     weapons = schema["introtech_scope"]["weapons"]
     assert len(weapons) == 17 and [w["id"] for w in weapons] == list(range(17))
-    print("  [PASS] Zero-sum kill shaping, 12/17-dim ExpertReplayBuffer filter, and schema/state_schema.json integrity verified.")
+    print("  [PASS] Zero-sum kill shaping, 12/18-dim ExpertReplayBuffer filter, and schema/state_schema.json integrity verified.")
 
 
 if __name__ == "__main__":

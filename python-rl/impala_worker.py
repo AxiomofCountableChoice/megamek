@@ -97,8 +97,8 @@ class ImpalaWorker:
                         action_dict = {"selected_path_index": -1}
 
                     with torch.no_grad():
-                        action_dict, v_mean, probs, mu_log_prob = self.agent.get_action(
-                            state_graph, mask, deterministic=False
+                        action_dict, v_mean, probs, mu_log_prob, mu_step_log_probs = self.agent.get_action(
+                            state_graph, mask, deterministic=False, return_step_log_probs=True
                         )
 
                     # Check if it was a valid action by looking at whether options were available
@@ -122,6 +122,7 @@ class ImpalaWorker:
                             "action_mask": mask,
                             "action_dict": action_dict,
                             "mu_log_prob": mu_log_prob,
+                            "mu_step_log_probs": mu_step_log_probs,
                             "value_pred": float(v_mean.item()) if torch.is_tensor(v_mean) else float(v_mean),
                             "reward": reward,
                             "env_reward": env_reward,

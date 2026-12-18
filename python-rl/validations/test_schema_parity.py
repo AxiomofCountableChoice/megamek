@@ -52,7 +52,7 @@ for p in (str(PYTHON_RL_DIR), str(VALIDATIONS_DIR)):
 import rust_sim  # type: ignore
 from env import MegaMekEnvironment
 from models.agent import MegaMekAgent
-from models.encoder import DEFAULT_METADATA
+from models.encoder import DEFAULT_EDGE_ATTR_DIMS, DEFAULT_METADATA
 from rust_env_adapter import obs_to_heterodata
 from state_parser import StateParser
 from test_rust_megamek_parity import OracleClient
@@ -187,13 +187,19 @@ def assert_graphs_parity(g_java, g_rust, label: str, atol: float = 1e-6) -> None
     if msg:
         failures.append(msg)
 
-    # All 28 edge types sorted canonically
+    # All 28 edge types sorted canonically (+ SE(2)-invariant edge_attr parity where present)
     for et in DEFAULT_METADATA[1]:
         e_j = g_java[et].edge_index
         e_r = g_rust[et].edge_index
         msg = _describe_int_diff(f"edge[{et}]", e_j, e_r)
         if msg:
             failures.append(msg)
+        if et in DEFAULT_EDGE_ATTR_DIMS:
+            ea_j = g_java[et].edge_attr
+            ea_r = g_rust[et].edge_attr
+            msg_a = _describe_float_diff(f"edge_attr[{et}]", ea_j, ea_r, atol=atol)
+            if msg_a:
+                failures.append(msg_a)
 
     # All ActionTree structural integer/bool tensors
     for attr in (
@@ -622,8 +628,14 @@ def test_oracle_tensor_parity_scenarios(oracle: OracleClient, parity_assets: Dic
     for name, scen in scenarios:
         g_java, g_rust, _, _ = _extract_java_and_rust_graphs(oracle, scen)
         assert_graphs_parity(g_java, g_rust, label=name, atol=1e-6)
+        assert g_java["hex"].x.shape[1] == 16
+        assert g_java["unit"].x.shape[1] == 89
+        assert g_java["weapon"].x.shape[1] == 21
         assert g_java.global_context.shape == (1, 12)
-        assert g_java["action"].x.shape[1] == 17
+        assert g_java["action"].x.shape[1] == 18
+        assert g_java["unit", "LOSTarget", "unit"].edge_attr.shape[1] == 7
+        assert g_java["unit", "LOSThreat", "hex"].edge_attr.shape[1] == 4
+        assert g_java["hex", "threatenedByLOS", "unit"].edge_attr.shape[1] == 4
 
         if scen["phase"] == "FIRING":
             act = g_java["action"]
@@ -638,10 +650,17 @@ def test_oracle_tensor_parity_scenarios(oracle: OracleClient, parity_assets: Dic
 
         # Spot-check key sigma-algebra semantics directly
         if name == "02_1v1_firing_rear_weapon_and_explosive_ammo":
-            # CN9-A has a rear-mounted Medium Laser -> weapon.x[:, 12] must have at least one 1.0
-            assert (g_java["weapon"].x[:, 12] > 0.5).any(), "Expected rear-mounted weapon flag on CN9-A"
+            # CN9-A has a rear-mounted Medium Laser -> weapon.x[:, 19] must have at least one 1.0
+            assert (g_java["weapon"].x[:, 19] > 0.5).any(), "Expected rear-mounted weapon flag on CN9-A"
+            # Weapon location one-hot (weapon.x[:, 11..19]) must sum to 1.0 for every Mek weapon
+            assert torch.allclose(g_java["weapon"].x[:, 11:19].sum(dim=1), torch.ones(g_java["weapon"].x.size(0)))
             # HBK-4G has explosive AC/20 ammo in LT (loc 3 -> unit.x[0, 58+3=61])
             assert float(g_java["unit"].x[0, 61].item()) > 0.0, "Expected explosive ammo in HBK-4G LT"
+            # Check committed_round_heat (unit.x[:, 85]) and hexes_moved_norm (unit.x[:, 86])
+            assert abs(float(g_java["unit"].x[0, 85].item()) - 1.0 / 30.0) < 1e-6  # WALK -> +1 heat
+            assert abs(float(g_java["unit"].x[0, 86].item()) - 3.0 / 15.0) < 1e-6  # delta_distance = 3
+            assert abs(float(g_java["unit"].x[1, 85].item()) - 2.0 / 30.0) < 1e-6  # RUN -> +2 heat
+            assert abs(float(g_java["unit"].x[1, 86].item()) - 5.0 / 15.0) < 1e-6  # delta_distance = 5
         elif name == "07_status_flags_pilot_hits_and_immobile_tmm":
             # Unit 0: prone (19) & secondary facing locked (57) & pilot_hits=3/6=0.5 (56)
             assert abs(float(g_java["unit"].x[0, 19].item()) - 1.0) < 1e-6
@@ -722,8 +741,8 @@ def test_combined_arms_tank_and_infantry_encoding(oracle: OracleClient, parity_a
 
         ux = g["unit"].x
         wx = g["weapon"].x
-        assert ux.shape == (4, 66)
-        assert wx.shape[1] == 14
+        assert ux.shape == (4, 89)
+        assert wx.shape[1] == 21
         assert torch.isfinite(ux).all() and torch.isfinite(wx).all()
         assert torch.isfinite(g["hex"].x).all() and torch.isfinite(g["action"].x).all()
 
@@ -742,17 +761,17 @@ def test_combined_arms_tank_and_infantry_encoding(oracle: OracleClient, parity_a
         assert float(ux[2, 58].item()) > 0.0, "Hetzer should report explosive AC/20 ammo in LOC_BODY (slot 58)"
         assert float(ux[3, 58:66].sum().item()) == 0.0, "Infantry should report 0 explosive ammo"
 
-        # Weapon tracks_secondary_facing (weapon.x[:, 13]):
+        # Weapon tracks_secondary_facing (weapon.x[:, 20]):
         # Manticore has both turret weapons (1.0) and hull-front MG (0.0); Hetzer has hull-front AC/20 (0.0)
         eq_edges = g["weapon", "equips", "unit"].edge_index
         manticore_ws = eq_edges[0, eq_edges[1] == 1]
         hetzer_ws = eq_edges[0, eq_edges[1] == 2]
         inf_ws = eq_edges[0, eq_edges[1] == 3]
-        assert (wx[manticore_ws, 13] == 1.0).any() and (wx[manticore_ws, 13] == 0.0).any(), (
-            f"Expected Manticore to have both turret (1.0) and hull (0.0) weapons, got {wx[manticore_ws, 13].tolist()}"
+        assert (wx[manticore_ws, 20] == 1.0).any() and (wx[manticore_ws, 20] == 0.0).any(), (
+            f"Expected Manticore to have both turret (1.0) and hull (0.0) weapons, got {wx[manticore_ws, 20].tolist()}"
         )
-        assert torch.all(wx[hetzer_ws, 13] == 0.0), "Hetzer hull weapon must have tracks_secondary_facing == 0.0"
-        assert torch.all(wx[inf_ws, 13] == 1.0), "Infantry 360-arc weapon must have tracks_secondary_facing == 1.0"
+        assert torch.all(wx[hetzer_ws, 20] == 0.0), "Hetzer hull weapon must have tracks_secondary_facing == 0.0"
+        assert torch.all(wx[inf_ws, 20] == 1.0), "Infantry 360-arc weapon must have tracks_secondary_facing == 1.0"
 
         # Verify MegaMekAgent forward + action decoding works cleanly on combined-arms graph
         torch.manual_seed(7)
@@ -840,7 +859,7 @@ def test_decode_trajectory_primary_first_and_phase_rounding():
     g_fire = HeteroData()
     g_fire.global_context = torch.zeros((1, 12), dtype=torch.float32)
     g_fire.global_context[0, 2] = 0.5  # Python round(0.5) == 0, MUST use int(round(val * 2.0)) == 1!
-    g_fire["action"].x = torch.zeros((6, 17), dtype=torch.float32)
+    g_fire["action"].x = torch.zeros((6, 18), dtype=torch.float32)
     g_fire["action"].action_type_id = torch.tensor(
         [
             StateParser.ACTION_SELECT_UNIT,
@@ -878,7 +897,7 @@ def test_decode_trajectory_primary_first_and_phase_rounding():
     g_phys = HeteroData()
     g_phys.global_context = torch.zeros((1, 12), dtype=torch.float32)
     g_phys.global_context[0, 2] = 1.0
-    g_phys["action"].x = torch.zeros((3, 17), dtype=torch.float32)
+    g_phys["action"].x = torch.zeros((3, 18), dtype=torch.float32)
     g_phys["action"].action_type_id = torch.tensor(
         [
             StateParser.ACTION_SELECT_UNIT,
@@ -1013,6 +1032,7 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
                     "destroyed": bool(em.get("destroyed", False)),
                     "done": bool(em.get("done", False)),
                     "heat": int(em.get("heat", 0)),
+                    "heat_buildup": int(em.get("heat_buildup", 0)),
                     "moved": str(em.get("moved", "MOVE_NONE")),
                     "delta_distance": int(em.get("delta_distance", 0)),
                     "gunnery": int(em.get("gunnery", 4)),

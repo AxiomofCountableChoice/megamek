@@ -248,6 +248,33 @@ impl Board {
     pub fn get_mut(&mut self, c: Coords) -> Option<&mut Hex> {
         self.index_of(c).map(|idx| &mut self.hexes[idx.0 as usize])
     }
+
+    /// Exact 180-degree rotation `R_180` (`(x, y) -> (W - 1 - x, H - 1 - y)`).
+    /// For any even-width board (`width % 2 == 0`), `x -> W - 1 - x` flips column parity
+    /// simultaneously with North/South inversion, forming an exact odd-q hex-lattice automorphism.
+    pub fn rotated_180(&self) -> Self {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut hexes = vec![Hex::default(); w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut hx = self.hexes[y * w + x];
+                if hx.road_exits != 0 {
+                    hx.road_exits = ((hx.road_exits & 0x07) << 3) | ((hx.road_exits & 0x38) >> 3);
+                }
+                let nx = w - 1 - x;
+                let ny = h - 1 - y;
+                hexes[ny * w + nx] = hx;
+            }
+        }
+        Self {
+            width: self.width,
+            height: self.height,
+            hexes,
+            is_clean_v1: self.is_clean_v1,
+            mean_elev: self.mean_elev,
+        }
+    }
 }
 
 fn extract_first_quoted(s: &str) -> Option<&str> {

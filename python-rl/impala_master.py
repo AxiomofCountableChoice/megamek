@@ -176,7 +176,7 @@ class ExpertReplayBuffer:
     def _is_valid_expert_graph(g) -> bool:
         if getattr(g, "y_sequence", None) is None or g.y_sequence.numel() == 0:
             return False
-        if "action" not in g.node_types or g["action"].x is None or g["action"].x.dim() != 2 or g["action"].x.size(1) != 17:
+        if "action" not in g.node_types or g["action"].x is None or g["action"].x.dim() != 2 or g["action"].x.size(1) != 18:
             return False
         if ("hex", "occupied_by", "unit") not in g.edge_types:
             return False
@@ -498,8 +498,11 @@ class ImpalaLearner:
                 graphs.append(graph)
 
             batched_graphs = Batch.from_data_list(graphs).to(self.device)
+            mu_step_lps_all = [s.get("mu_step_log_probs") for s in steps]
             pi_log_probs, entropies_all, v_preds_all, _, _ = self.agent.evaluate_actions(
-                batched_graphs
+                batched_graphs,
+                mu_step_log_probs=mu_step_lps_all if any(x is not None for x in mu_step_lps_all) else None,
+                entropy_clip_rho=rho_bar,
             )
 
             is_last_terminal = bool(steps[-1].get("is_terminal", False))
@@ -510,7 +513,7 @@ class ImpalaLearner:
             else:
                 v_boot = v_preds_all[-1:].detach()
 
-            # Pure 1-Pass Macro-Level IMPALA V-Trace (`ppo_clip = 0.0`)
+            # Pure 1-Pass Macro-Level IMPALA V-Trace
             vt = compute_macro_vtrace(
                 pi_log_probs=pi_log_probs[:actual_seq_len].unsqueeze(1),
                 mu_log_probs=mu_lps.unsqueeze(1),
@@ -521,7 +524,6 @@ class ImpalaLearner:
                 gamma=gamma,
                 clip_rho_threshold=rho_bar,
                 clip_c_threshold=c_bar,
-                ppo_clip=0.0,
                 entropy=entropies_all[:actual_seq_len].unsqueeze(1),
                 entropy_coef=entropy_coef,
                 critic_coef=0.5,

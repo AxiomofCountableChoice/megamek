@@ -47,7 +47,7 @@ class MegaMekAgent(nn.Module):
         Encoder producing shared `(K+1)`-token latent memory `M_t` and enriched node embeddings `x_dict`.
       - Single lean `AttentionPooledCritic` (4 learned value queries cross-attending `M_t` -> scalar `V(s)`).
       - 3-Slot ActionMLP + 2-Layer Causal `nn.TransformerDecoder` Pointer Actor over `M_t`,
-        operating over the Canonical Weapon-Ordered Action Tree (`action.x: 17`, binary
+        operating over the Canonical Weapon-Ordered Action Tree (`action.x: 18`, binary
         `HOLD_FIRE` vs `DECLARE_FIRE`, `last_primary_capable_slot` 1-to-1 bijection guard,
         and dynamic committed heat injection).
     """
@@ -71,7 +71,7 @@ class MegaMekAgent(nn.Module):
         self.num_val_queries = num_val_queries
         self.schema_version = schema_version
 
-        self.action_feature_dim = int(action_feature_dim) if action_feature_dim is not None else 17
+        self.action_feature_dim = int(action_feature_dim) if action_feature_dim is not None else 18
 
         self.encoder = MegaMekHGTEncoder(
             hidden_dim=hidden_dim,
@@ -321,6 +321,8 @@ class MegaMekAgent(nn.Module):
         return_per_step_log_probs: bool = False,
         return_top3: bool = False,
         return_cand_log_probs: bool = False,
+        mu_step_log_probs=None,
+        entropy_clip_rho: float | None = 1.0,
     ):
         """
         Fully vectorized Parallel Teacher-Forcing evaluation over a batched `HeteroData`:
@@ -330,6 +332,12 @@ class MegaMekAgent(nn.Module):
           4. Scores ALL valid masked candidates across ALL `(b, k)` steps in ONE fused bilinear
              dot-product + ONE segmented `log_softmax` (zero per-step Python autograd loops or
              CUDA syncs).
+          5. Computes Exact Macro-Action Entropy via Prefix Radon-Nikodym Change of Measure
+             (ARCHITECTURE.md §3.3):
+               `h_{b,m} = rho_bar_{<m} * (H_m + (log pi(a_{<m}) - sg[log pi(a_{<m})]) * sg[H_m])`
+             preserving exact non-negative forward nats while propagating both the pathwise
+             `grad H_m` and the score-function downstream subtree-entropy gradient `H_{>k}`
+             under behavior policy `mu` (`mu_step_log_probs`, or on-policy `rho_bar=1` if `None`).
         Returns:
           `(pi_log_prob_total, entropy_total, v_pred, correct_total, steps_total, *[optional])`.
         """
@@ -479,8 +487,9 @@ class MegaMekAgent(nn.Module):
         target_cand_pos_list: list[int] = []
         cand_global_parts: list[np.ndarray] = []
         cand_step_parts: list[np.ndarray] = []
-        cand_graph_parts: list[np.ndarray] = []
         step_cand_bounds: list[tuple[int, int, int, int]] = []  # (b, start, end, rel_target)
+        mu_prefix_list: list[float] = []
+        has_mu_pref_list: list[bool] = []
         rand_corr_np = np.zeros(batch_size, dtype=np.float32)
         steps_np = np.zeros(batch_size, dtype=np.float32)
 
@@ -493,6 +502,13 @@ class MegaMekAgent(nn.Module):
             np_b = np_all[a_start:a_end]
             lps_b = lps_all[a_start:a_end] if lps_all is not None else None
             hpt_b = hpt_all[a_start:a_end] if hpt_all is not None else None
+            mu_b = (
+                mu_step_log_probs[b]
+                if (mu_step_log_probs is not None and b < len(mu_step_log_probs))
+                else None
+            )
+            valid_mu_b = mu_b is not None and len(mu_b) >= len(seq_b)
+            mu_pref_acc = 0.0
 
             chosen_prefix: list[int] = []
             for k, target_idx in enumerate(seq_b):
@@ -511,8 +527,14 @@ class MegaMekAgent(nn.Module):
                 target_cand_pos_list.append(cand_cursor + rel_idx)
                 cand_global_parts.append(cands + a_start)
                 cand_step_parts.append(np.full(n_c, step_id, dtype=np.int64))
-                cand_graph_parts.append(np.full(n_c, b, dtype=np.int64))
                 step_cand_bounds.append((b, cand_cursor, cand_cursor + n_c, rel_idx))
+                if valid_mu_b:
+                    mu_prefix_list.append(mu_pref_acc)
+                    has_mu_pref_list.append(True)
+                    mu_pref_acc += float(mu_b[k])
+                else:
+                    mu_prefix_list.append(0.0)
+                    has_mu_pref_list.append(False)
 
                 rand_corr_np[b] += 1.0 / n_c
                 steps_np[b] += 1.0
@@ -531,9 +553,6 @@ class MegaMekAgent(nn.Module):
             device=device, non_blocking=True
         )
         cand_step_t = torch.from_numpy(np.concatenate(cand_step_parts)).to(
-            device=device, non_blocking=True
-        )
-        cand_graph_t = torch.from_numpy(np.concatenate(cand_graph_parts)).to(
             device=device, non_blocking=True
         )
 
@@ -556,7 +575,50 @@ class MegaMekAgent(nn.Module):
 
         step_target_lp = log_probs[target_pos_t]
         pi_log_prob_total = pi_log_prob_total.scatter_add(0, step_b_t, step_target_lp)
-        entropy_total = entropy_total.scatter_add(0, cand_graph_t, -(probs * log_probs))
+
+        # Per-step conditional entropy H_m(theta; g_b, a_{b,<m})
+        step_entropy = torch.zeros((num_steps_tot,), device=device, dtype=torch.float32)
+        step_entropy = step_entropy.scatter_add(0, cand_step_t, -(probs * log_probs))
+
+        # Exact exclusive prefix log pi(a_{b,<m} | g_b) via out-of-place 2D cumsum (zero cross-graph cancellation)
+        step_lp_2d = torch.zeros((batch_size, max_len), device=device, dtype=torch.float32).index_put(
+            (step_b_t, step_k_t), step_target_lp
+        )
+        if max_len > 1:
+            pi_prefix_2d = torch.cat(
+                [
+                    torch.zeros((batch_size, 1), device=device, dtype=torch.float32),
+                    torch.cumsum(step_lp_2d[:, :-1], dim=1),
+                ],
+                dim=1,
+            )
+        else:
+            pi_prefix_2d = torch.zeros((batch_size, 1), device=device, dtype=torch.float32)
+        pi_prefix_lp = pi_prefix_2d[step_b_t, step_k_t]
+
+        # Prefix Radon-Nikodym change of measure rho_bar_{<m} = min(rho_bar, pi(a_{<m}) / mu(a_{<m}))
+        if mu_step_log_probs is not None:
+            with torch.no_grad():
+                mu_prefix_t = torch.tensor(mu_prefix_list, dtype=torch.float32, device=device)
+                has_mu_pref_t = torch.tensor(has_mu_pref_list, dtype=torch.bool, device=device)
+                log_rho_prefix = torch.where(
+                    has_mu_pref_t,
+                    torch.clamp(pi_prefix_lp.detach() - mu_prefix_t, -20.0, 20.0),
+                    torch.zeros_like(pi_prefix_lp),
+                )
+                rho_prefix = torch.exp(log_rho_prefix)
+                if entropy_clip_rho is not None and math.isfinite(entropy_clip_rho):
+                    rho_bar_prefix = torch.clamp(rho_prefix, max=float(entropy_clip_rho))
+                else:
+                    rho_bar_prefix = rho_prefix
+        else:
+            rho_bar_prefix = torch.ones_like(step_entropy)
+
+        # Forward value: rho_bar_{<m} * H_m >= 0; Backward grad: rho_bar_{<m} * (grad H_m + grad log pi(a_{<m}) * H_m)
+        step_entropy_rn = rho_bar_prefix * (
+            step_entropy + (pi_prefix_lp - pi_prefix_lp.detach()) * step_entropy.detach()
+        )
+        entropy_total = entropy_total.scatter_add(0, step_b_t, step_entropy_rn)
 
         if return_per_step_log_probs:
             for s_id, b_idx in enumerate(step_b_list):
@@ -592,6 +654,7 @@ class MegaMekAgent(nn.Module):
         deterministic: bool = False,
         temperature: float = 1.0,
         max_steps: int = 32,
+        return_step_log_probs: bool = False,
     ):
         """
         High-throughput batched GPU rollout sampling for `VecBattleTechEnv`:
@@ -599,7 +662,8 @@ class MegaMekAgent(nn.Module):
           - At each tree depth `k`, runs ONE batched `nn.TransformerDecoder` call and ONE fused
             segmented bilinear scoring call across all active envs (zero per-env CUDA syncs).
         Returns:
-          `paths: list[list[int]]`, `log_probs: Tensor[B]`, `v_pred: Tensor[B]`.
+          `paths: list[list[int]]`, `log_probs: Tensor[B]`, `v_pred: Tensor[B]`
+          (plus `step_log_probs: list[list[float]]` when `return_step_log_probs=True`).
         """
         memory, x_dict = self.encoder(batch)
         v_pred = self.compute_values(memory).squeeze(-1)
@@ -636,6 +700,7 @@ class MegaMekAgent(nn.Module):
         committed_heat = [0.0 for _ in range(batch_size)]
 
         paths: list[list[int]] = [[] for _ in range(batch_size)]
+        step_lps: list[list[float]] = [[] for _ in range(batch_size)]
         total_lps_np = np.zeros(batch_size, dtype=np.float32)
         active_envs = [b for b in range(batch_size) if int(act_ptr[b + 1]) > int(act_ptr[b])]
 
@@ -733,8 +798,10 @@ class MegaMekAgent(nn.Module):
 
                 node_idx = int(cands[rel_idx])
                 a_start = int(act_ptr[b])
+                step_lp_val = float(lps[rel_idx])
                 paths[b].append(node_idx)
-                total_lps_np[b] += float(lps[rel_idx])
+                step_lps[b].append(step_lp_val)
+                total_lps_np[b] += step_lp_val
                 hist_global_ids[b].append(a_start + node_idx)
 
                 if has_heat:
@@ -757,6 +824,8 @@ class MegaMekAgent(nn.Module):
             active_envs = next_active
 
         total_lps = torch.from_numpy(total_lps_np).to(device=device)
+        if return_step_log_probs:
+            return paths, total_lps, v_pred, step_lps
         return paths, total_lps, v_pred
 
     def _sample_agnostic_trajectory(
@@ -767,42 +836,47 @@ class MegaMekAgent(nn.Module):
         deterministic: bool = False,
         beam_width: int = 3,
         max_steps: int = 32,
+        return_step_log_probs: bool = False,
     ):
         """
         Single-graph autoregressive sampling (`deterministic=False`) or top-K Beam Search
         (`deterministic=True`) over the Canonical Action Tree.
         """
         if not deterministic:
-            seq, total_log_prob = [], 0.0
+            seq, step_lps, total_log_prob = [], [], 0.0
             for _ in range(max_steps):
                 cands, logits, log_probs = self._score_step(memory, e_actions, hetero_data, seq)
                 if cands.numel() == 0:
                     break
                 rel_idx = int(torch.distributions.Categorical(logits=logits).sample().item())
+                lp_val = float(log_probs[rel_idx].item())
                 seq.append(int(cands[rel_idx].item()))
-                total_log_prob += float(log_probs[rel_idx].item())
+                step_lps.append(lp_val)
+                total_log_prob += lp_val
+            if return_step_log_probs:
+                return seq, total_log_prob, step_lps
             return seq, total_log_prob
 
         next_parent_idx = hetero_data["action"].next_parent_idx
-        beams = [(0.0, [], False)]
+        beams = [(0.0, [], [], False)]
         for _ in range(max_steps):
-            if all(done for _, _, done in beams):
+            if all(done for _, _, _, done in beams):
                 break
             next_beams = []
-            for lp_sum, seq, done in beams:
+            for lp_sum, seq, slps, done in beams:
                 if done:
-                    next_beams.append((lp_sum, seq, True))
+                    next_beams.append((lp_sum, seq, slps, True))
                     continue
                 cands, _, log_probs = self._score_step(memory, e_actions, hetero_data, seq)
                 if cands.numel() == 0:
-                    next_beams.append((lp_sum, seq, True))
+                    next_beams.append((lp_sum, seq, slps, True))
                     continue
                 top_k = min(beam_width, cands.numel())
                 top_lps, top_rel = torch.topk(log_probs, k=top_k)
                 for lp_val, rel_idx in zip(top_lps.tolist(), top_rel.tolist()):
                     node_idx = int(cands[rel_idx].item())
                     is_terminal = int(next_parent_idx[node_idx].item()) == -2
-                    next_beams.append((lp_sum + lp_val, seq + [node_idx], is_terminal))
+                    next_beams.append((lp_sum + lp_val, seq + [node_idx], slps + [lp_val], is_terminal))
             # Length-normalized beam ranking prevents short terminal branches (e.g., depth-2
             # Hold-Fire) from beating deeper multi-weapon firing trajectories (depth 6-12),
             # while remaining strictly equivalent to unnormalized sum on equal-depth Movement/Physical trees.
@@ -812,7 +886,9 @@ class MegaMekAgent(nn.Module):
                 reverse=True,
             )[:beam_width]
 
-        best_lp, best_seq, _ = beams[0]
+        best_lp, best_seq, best_slps, _ = beams[0]
+        if return_step_log_probs:
+            return best_seq, best_lp, best_slps
         return best_seq, best_lp
 
     @staticmethod
@@ -1065,10 +1141,17 @@ class MegaMekAgent(nn.Module):
         cond_probs, _ = self._score_tree_recursive(target_graph, chosen_seq=chosen_seq)
         return {str(k): v for k, v in cond_probs.items()}
 
-    def get_action(self, hetero_data, mask_tree=None, deterministic: bool = False, beam_width: int = 3):
+    def get_action(
+        self,
+        hetero_data,
+        mask_tree=None,
+        deterministic: bool = False,
+        beam_width: int = 3,
+        return_step_log_probs: bool = False,
+    ):
         """
         Single-graph inference / sampling entrypoint.
-        Returns: `(response_dict, v_pred, probs, mu_log_prob)`.
+        Returns: `(response_dict, v_pred, probs, mu_log_prob)` (plus `mu_step_log_probs` if requested).
         """
         memory, x_dict = self.encoder(hetero_data)
         v_pred = self.compute_values(memory)
@@ -1078,16 +1161,27 @@ class MegaMekAgent(nn.Module):
             or hetero_data["action"].x is None
             or hetero_data["action"].x.size(0) == 0
         ):
-            return {"selected_entity_id": -1, "selected_path_index": -1}, v_pred, torch.empty((0,)), 0.0
+            empty_resp = {"selected_entity_id": -1, "selected_path_index": -1}
+            if return_step_log_probs:
+                return empty_resp, v_pred, torch.empty((0,)), 0.0, []
+            return empty_resp, v_pred, torch.empty((0,)), 0.0
 
         e_actions = self.actor_pointer.compute_action_embeddings(x_dict, hetero_data)
-        chosen_seq_indices, mu_log_prob = self._sample_agnostic_trajectory(
+        sample_out = self._sample_agnostic_trajectory(
             memory,
             e_actions,
             hetero_data,
             deterministic=deterministic,
             beam_width=beam_width,
+            return_step_log_probs=return_step_log_probs,
         )
+        if return_step_log_probs:
+            chosen_seq_indices, mu_log_prob, mu_step_log_probs = sample_out
+        else:
+            chosen_seq_indices, mu_log_prob = sample_out
+            mu_step_log_probs = []
         response_dict = self._decode_trajectory(hetero_data, chosen_seq_indices)
         probs = torch.empty((0,), device=memory.device)
+        if return_step_log_probs:
+            return response_dict, v_pred, probs, mu_log_prob, mu_step_log_probs
         return response_dict, v_pred, probs, mu_log_prob

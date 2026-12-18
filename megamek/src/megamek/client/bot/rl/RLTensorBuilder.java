@@ -38,6 +38,7 @@ import megamek.common.enums.GamePhase;
 import megamek.common.enums.MoveStepType;
 import megamek.common.equipment.AmmoMounted;
 import megamek.common.equipment.AmmoType;
+import megamek.common.equipment.MiscType;
 import megamek.common.equipment.Mounted;
 import megamek.common.equipment.WeaponMounted;
 import megamek.common.equipment.WeaponType;
@@ -77,10 +78,12 @@ public final class RLTensorBuilder {
 
     public static final String SCHEMA_VERSION = "1.0";
     public static final int HEX_FEAT_DIM = 16;
-    public static final int UNIT_FEAT_DIM = 66;
-    public static final int WEAPON_FEAT_DIM = 14;
+    public static final int UNIT_FEAT_DIM = 89;
+    public static final int WEAPON_FEAT_DIM = 21;
     public static final int GLOBAL_CTX_DIM = 12;
-    public static final int ACTION_FEAT_DIM = 17;
+    public static final int ACTION_FEAT_DIM = 18;
+    public static final int LOS_TARGET_ATTR_DIM = 7;
+    public static final int LOS_THREAT_ATTR_DIM = 4;
 
     private RLTensorBuilder() {}
 
@@ -326,8 +329,8 @@ public final class RLTensorBuilder {
                 int bldgCf = hex != null ? Math.max(0, hex.terrainLevel(Terrains.BLDG_CF)) : 0;
 
                 hexNodes.add(new float[] {
-                        x / wDenom,                       // 0: x_norm
-                        y / hDenom,                       // 1: y_norm
+                        2.0f * (x / wDenom) - 1.0f,       // 0: x_norm (centered [-1, 1])
+                        2.0f * (y / hDenom) - 1.0f,       // 1: y_norm (centered [-1, 1])
                         minEx,                            // 2: min_edge_x_phys
                         minEy,                            // 3: min_edge_y_phys
                         elev / 10.0f,                     // 4: elevation
@@ -373,7 +376,7 @@ public final class RLTensorBuilder {
         return payload;
     }
 
-    /** Exact {@code v2.1} 66-dim normalized unit feature vector (Mek + Tank + Infantry). */
+    /** Exact canonical 89-dim normalized unit feature vector (Mek + Tank + Infantry). */
     public static float[] extractUnitFeatures(
             Game game,
             Entity e,
@@ -381,19 +384,50 @@ public final class RLTensorBuilder {
             int boardWidth,
             int boardHeight,
             Coords fallbackPos) {
+        return extractUnitFeatures(game, e, localPlayer, boardWidth, boardHeight, fallbackPos, 0, false, false);
+    }
+
+    public static float[] extractUnitFeatures(
+            Game game,
+            Entity e,
+            Player localPlayer,
+            int boardWidth,
+            int boardHeight,
+            Coords fallbackPos,
+            int pendingWeaponHeat,
+            boolean pendingArmLa,
+            boolean pendingArmRa) {
         float wDenom = (float) Math.max(boardWidth - 1, 1);
         float hDenom = (float) Math.max(boardHeight - 1, 1);
         Coords pos = e.getPosition() != null ? e.getPosition() : fallbackPos;
-        float xNorm = pos != null ? (pos.getX() / wDenom) : 0.0f;
-        float yNorm = pos != null ? (pos.getY() / hDenom) : 0.0f;
+        float xNorm = pos != null ? (2.0f * (pos.getX() / wDenom) - 1.0f) : 0.0f;
+        float yNorm = pos != null ? (2.0f * (pos.getY() / hDenom) - 1.0f) : 0.0f;
 
         int facing = ((e.getFacing() % 6) + 6) % 6;
         int secFacing = ((e.getSecondaryFacing() % 6) + 6) % 6;
         double fRad = facing * Math.PI / 3.0;
         double sfRad = secFacing * Math.PI / 3.0;
 
+        int gyroHits = 0;
+        int engineHits = 0;
+        int sensorHits = 0;
+        int laPen = 0;
+        int raPen = 0;
+        int legHits = 0;
+        if (e instanceof Mek) {
+            gyroHits = e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_GYRO, Mek.LOC_CENTER_TORSO);
+            engineHits = e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_CENTER_TORSO)
+                    + e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_LEFT_TORSO)
+                    + e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_RIGHT_TORSO);
+            sensorHits = e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_SENSORS, Mek.LOC_HEAD)
+                    + e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_SENSORS, Mek.LOC_CENTER_TORSO);
+            laPen = armActuatorPenalty(e, Mek.LOC_LEFT_ARM);
+            raPen = armActuatorPenalty(e, Mek.LOC_RIGHT_ARM);
+            legHits = legActuatorHits(e);
+        }
+
         boolean alive = isUnitAlive(e);
-        boolean immobile = e.isImmobile();
+        boolean immobile = e.isImmobile() || (e instanceof Mek && (gyroHits >= 2 || engineHits >= 3));
         int tmm = immobile ? 0 : targetMovementModifier(e.delta_distance, e.moved == EntityMovementType.MOVE_JUMP);
 
         int speedMode = 0;
@@ -424,24 +458,6 @@ public final class RLTensorBuilder {
             maxTotalInternal += Math.max(0, e.getOInternal(loc));
         }
 
-        int gyroHits = 0;
-        int engineHits = 0;
-        int sensorHits = 0;
-        int laPen = 0;
-        int raPen = 0;
-        int legHits = 0;
-        if (e instanceof Mek) {
-            gyroHits = e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_GYRO, Mek.LOC_CENTER_TORSO);
-            engineHits = e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_CENTER_TORSO)
-                    + e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_LEFT_TORSO)
-                    + e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_RIGHT_TORSO);
-            sensorHits = e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_SENSORS, Mek.LOC_HEAD)
-                    + e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_SENSORS, Mek.LOC_CENTER_TORSO);
-            laPen = armActuatorPenalty(e, Mek.LOC_LEFT_ARM);
-            raPen = armActuatorPenalty(e, Mek.LOC_RIGHT_ARM);
-            legHits = legActuatorHits(e);
-        }
-
         boolean pilotUnconscious = (e.getCrew() != null && e.getCrew().isUnconscious())
                 || (e instanceof Tank tk && tk.getStunnedTurns() > 0);
         int crewHits = (e instanceof Mek && e.getCrew() != null) ? Math.min(6, Math.max(0, e.getCrew().getHits())) : 0;
@@ -470,8 +486,19 @@ public final class RLTensorBuilder {
         f[4] = (float) Math.cos(fRad);
         f[5] = (float) Math.sin(sfRad);
         f[6] = (float) Math.cos(sfRad);
+        int heatCap = e.getHeatCapacity();
+        if (!alive && e instanceof Mek) {
+            int hitOnlySinks = 0;
+            for (Mounted<?> m : e.getMisc()) {
+                if (m != null && m.getType() instanceof MiscType mt && mt.hasFlag(MiscType.F_HEAT_SINK)
+                        && m.isHit() && !m.isDestroyed()) {
+                    hitOnlySinks += mt.hasFlag(MiscType.F_DOUBLE_HEAT_SINK) ? 2 : 1;
+                }
+            }
+            heatCap = Math.max(0, heatCap - hitOnlySinks);
+        }
         f[7] = e.getHeat() / 30.0f;
-        f[8] = e.getHeatCapacity() / 30.0f;
+        f[8] = heatCap / 30.0f;
         f[9] = totalArmor / (float) Math.max(maxTotalArmor, 1);
         f[10] = totalInternal / (float) Math.max(maxTotalInternal, 1);
         f[11] = tmm / 5.0f;
@@ -543,6 +570,47 @@ public final class RLTensorBuilder {
         for (int loc = 0; loc < 8; loc++) {
             f[58 + loc] = Math.min(explDmg[loc], 200.0f) / 200.0f;
         }
+        // 66..73: Absolute remaining front armor [0..7] `min(max(armor, 0), 75) / 50`
+        for (int loc = 0; loc < numLocs; loc++) {
+            f[66 + loc] = Math.min(Math.max(0, e.getArmor(loc, false)), 75.0f) / 50.0f;
+        }
+        // 74..76: Absolute remaining rear armor [CT, RT, LT] `min(max(rear, 0), 30) / 20`
+        for (int r = 0; r < 3; r++) {
+            int loc = rearLocs[r];
+            if (loc < e.locations() && e.hasRearArmor(loc)) {
+                f[74 + r] = Math.min(Math.max(0, e.getArmor(loc, true)), 30.0f) / 20.0f;
+            }
+        }
+        // 77..84: Absolute remaining internal structure [0..7] `min(max(internal, 0), 52.5) / 35`
+        for (int loc = 0; loc < numLocs; loc++) {
+            f[77 + loc] = Math.min(Math.max(0, e.getInternal(loc)), 52.5f) / 35.0f;
+        }
+        // 85: Committed intra-round heat (movement + heatBuildup + pending weapon declarations)
+        int moveHeat = 0;
+        if (e.moved == EntityMovementType.MOVE_WALK) {
+            moveHeat = 1;
+        } else if (e.moved == EntityMovementType.MOVE_RUN) {
+            moveHeat = 2;
+        } else if (e.moved == EntityMovementType.MOVE_JUMP) {
+            moveHeat = Math.max(3, e.delta_distance);
+        }
+        float committedHeat = Math.max(0, moveHeat + e.heatBuildup + pendingWeaponHeat);
+        f[85] = Math.min(committedHeat, 45.0f) / 30.0f;
+        // 86: Hexes moved this round (`min(delta_distance, 15) / 15`)
+        f[86] = Math.min(Math.max(0, e.delta_distance), 15.0f) / 15.0f;
+        // 87..88: Left / Right Arm weapon fired or declared this round (Physical Punch legality)
+        boolean laFired = pendingArmLa;
+        boolean raFired = pendingArmRa;
+        if (e instanceof Mek) {
+            for (WeaponMounted wm : e.getWeaponList()) {
+                if (wm != null && wm.isUsedThisRound()) {
+                    if (wm.getLocation() == Mek.LOC_LEFT_ARM) laFired = true;
+                    else if (wm.getLocation() == Mek.LOC_RIGHT_ARM) raFired = true;
+                }
+            }
+        }
+        f[87] = laFired ? 1.0f : 0.0f;
+        f[88] = raFired ? 1.0f : 0.0f;
         return f;
     }
 
@@ -550,14 +618,14 @@ public final class RLTensorBuilder {
         if (e.isLocationBad(armLoc)) {
             return 4;
         }
-        if (e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_SHOULDER, armLoc) > 0) {
+        if (e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_SHOULDER, armLoc) > 0) {
             return 4;
         }
         int pen = 0;
-        if (e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_UPPER_ARM, armLoc) > 0) {
+        if (e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_UPPER_ARM, armLoc) > 0) {
             pen += 1;
         }
-        if (e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_LOWER_ARM, armLoc) > 0) {
+        if (e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_LOWER_ARM, armLoc) > 0) {
             pen += 1;
         }
         return pen;
@@ -569,7 +637,7 @@ public final class RLTensorBuilder {
         int[] sys = new int[] { Mek.ACTUATOR_HIP, Mek.ACTUATOR_UPPER_LEG, Mek.ACTUATOR_LOWER_LEG, Mek.ACTUATOR_FOOT };
         for (int leg : legs) {
             for (int s : sys) {
-                hits += e.getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, s, leg);
+                hits += e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, s, leg);
             }
         }
         return Math.min(hits, 8);
@@ -688,14 +756,14 @@ public final class RLTensorBuilder {
         return shots < 0 || shots > 0;
     }
 
-    /** Exact {@code v2.1} 14-dim normalized weapon feature vector (Mek + Tank + Infantry). */
+    /** Exact canonical 21-dim normalized weapon feature vector (Mek + Tank + Infantry, 8-dim location one-hot). */
     public static float[] extractWeaponFeatures(Entity owner, WeaponMounted wm) {
         WeaponType wt = wm.getType();
         boolean isCluster = isClusterWeapon(wt);
         int rackSize = isCluster ? Math.max(1, wt.getRackSize()) : 1;
         int pooled = pooledAmmoShots(owner, wt);
         float ammoRatio = (pooled < 0) ? 1.0f : (Math.min(pooled, 20) / 20.0f);
-        int loc = Math.max(0, Math.min(7, wm.getLocation()));
+        int loc = wm.getLocation();
 
         boolean isRearMounted = wm.isRearMounted() || (owner instanceof Tank && wm.getLocation() == Tank.LOC_REAR);
         boolean tracksSecondary;
@@ -708,22 +776,24 @@ public final class RLTensorBuilder {
             tracksSecondary = true; // Infantry 360-degree arc
         }
 
-        return new float[] {
-                Math.max(0, wt.getMinimumRange()) / 24.0f, // 0: min_range
-                Math.max(0, wt.getShortRange()) / 24.0f,   // 1: short_range
-                Math.max(0, wt.getMediumRange()) / 24.0f,  // 2: medium_range
-                Math.max(0, wt.getLongRange()) / 24.0f,    // 3: long_range
-                weaponMaxDamage(owner, wt) / 20.0f,        // 4: max_damage
-                isWeaponReady(owner, wm) ? 1.0f : 0.0f,  // 5: is_operable
-                isCluster ? 1.0f : 0.0f,                   // 6: is_cluster
-                rackSize / 20.0f,                          // 7: rack_size
-                ammoRatio,                                 // 8: ammo_ratio
-                Math.max(0, wt.getHeat()) / 15.0f,         // 9: heat
-                wt.hasFlag(WeaponType.F_FLAMER) ? 1.0f : 0.0f, // 10: is_heat_weapon
-                loc / 7.0f,                                // 11: location_idx
-                isRearMounted ? 1.0f : 0.0f,               // 12: is_rear_mounted
-                tracksSecondary ? 1.0f : 0.0f              // 13: tracks_secondary_facing
-        };
+        float[] wf = new float[WEAPON_FEAT_DIM];
+        wf[0] = Math.max(0, wt.getMinimumRange()) / 24.0f; // 0: min_range
+        wf[1] = Math.max(0, wt.getShortRange()) / 24.0f;   // 1: short_range
+        wf[2] = Math.max(0, wt.getMediumRange()) / 24.0f;  // 2: medium_range
+        wf[3] = Math.max(0, wt.getLongRange()) / 24.0f;    // 3: long_range
+        wf[4] = weaponMaxDamage(owner, wt) / 20.0f;        // 4: max_damage
+        wf[5] = isWeaponReady(owner, wm) ? 1.0f : 0.0f;    // 5: is_operable
+        wf[6] = isCluster ? 1.0f : 0.0f;                   // 6: is_cluster
+        wf[7] = rackSize / 20.0f;                          // 7: rack_size
+        wf[8] = ammoRatio;                                 // 8: ammo_ratio
+        wf[9] = Math.max(0, wt.getHeat()) / 15.0f;         // 9: heat
+        wf[10] = wt.hasFlag(WeaponType.F_FLAMER) ? 1.0f : 0.0f; // 10: is_heat_weapon
+        if (loc >= 0 && loc < 8) {
+            wf[11 + loc] = 1.0f;                           // 11..18: categorical location one-hot
+        }
+        wf[19] = isRearMounted ? 1.0f : 0.0f;              // 19: is_rear_mounted
+        wf[20] = tracksSecondary ? 1.0f : 0.0f;            // 20: tracks_secondary_facing
+        return wf;
     }
 
     /** Compute legal MovePaths via MegaMek ShortestPathFinder and deduplicate canonically to match {@code movement.rs}. */
@@ -743,10 +813,12 @@ public final class RLTensorBuilder {
         int savedDelta = mover.delta_distance;
         int savedMpUsed = mover.mpUsed;
         boolean savedBackwards = mover.getMovedBackwards();
+        boolean savedInReverse = mover.inReverse;
         mover.moved = EntityMovementType.MOVE_NONE;
         mover.delta_distance = 0;
         mover.mpUsed = 0;
         mover.setMovedBackwards(false);
+        mover.inReverse = false;
         try {
             List<MovePath> rawGround = new ArrayList<>();
             int groundMove = Math.max(mover.getWalkMP(), mover.getRunMP());
@@ -865,6 +937,7 @@ public final class RLTensorBuilder {
             mover.delta_distance = savedDelta;
             mover.mpUsed = savedMpUsed;
             mover.setMovedBackwards(savedBackwards);
+            mover.inReverse = savedInReverse;
         }
 
         // Canonical sort matching action_tree.rs
@@ -990,6 +1063,31 @@ public final class RLTensorBuilder {
         });
     }
 
+    private static void sortEdgePairsWithAttr(List<int[]> edges, List<float[]> attrs) {
+        int n = edges.size();
+        if (n <= 1) {
+            return;
+        }
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) order[i] = i;
+        java.util.Arrays.sort(order, (i, j) -> {
+            int[] a = edges.get(i);
+            int[] b = edges.get(j);
+            int c = Integer.compare(a[0], b[0]);
+            return c != 0 ? c : Integer.compare(a[1], b[1]);
+        });
+        List<int[]> sortedE = new ArrayList<>(n);
+        List<float[]> sortedA = new ArrayList<>(n);
+        for (int idx : order) {
+            sortedE.add(edges.get(idx));
+            sortedA.add(attrs.get(idx));
+        }
+        edges.clear();
+        edges.addAll(sortedE);
+        attrs.clear();
+        attrs.addAll(sortedA);
+    }
+
     /** Surviving BV scaled strictly by remaining armor+structure ratio (matching {@code unit.rs::surviving_bv}). */
     public static double computeSurvivingBv(Entity e) {
         if (!isUnitAlive(e)) {
@@ -1043,12 +1141,43 @@ public final class RLTensorBuilder {
         List<int[]> equipsEdges = new ArrayList<>();
         List<int[]> declaredAttackEdges = new ArrayList<>();
         List<int[]> losTargetEdges = new ArrayList<>();
+        List<float[]> losTargetAttr = new ArrayList<>();
         List<int[]> losThreatEdges = new ArrayList<>();
+        List<float[]> losThreatAttr = new ArrayList<>();
         List<int[]> partialCoverEdges = new ArrayList<>();
         List<int[]> movementThreatEdges = new ArrayList<>();
         List<List<int[]>> tmmEdges = new ArrayList<>(5);
         for (int b = 0; b < 5; b++) {
             tmmEdges.add(new ArrayList<>());
+        }
+
+        // Pre-scan declared WeaponAttackActions for both `targeted` edges and exact intra-round heat/arm flags
+        int[] pendingHeat = new int[numUnits];
+        boolean[] pendingArmLa = new boolean[numUnits];
+        boolean[] pendingArmRa = new boolean[numUnits];
+        for (Enumeration<EntityAction> it = game.getActions(); it.hasMoreElements(); ) {
+            EntityAction ea = it.nextElement();
+            if (ea instanceof WeaponAttackAction waa) {
+                Entity shooter = game.getEntity(waa.getEntityId());
+                Integer si = shooter != null ? roster.indexByEntityId.get(shooter.getId()) : null;
+                Integer ti = roster.indexByEntityId.get(waa.getTargetId());
+                if (shooter != null) {
+                    Mounted<?> m = shooter.getEquipment(waa.getWeaponId());
+                    if (si != null && m instanceof WeaponMounted wm) {
+                        pendingHeat[si] += Math.max(0, wm.getType().getHeat());
+                        if (shooter instanceof Mek) {
+                            if (wm.getLocation() == Mek.LOC_LEFT_ARM) pendingArmLa[si] = true;
+                            else if (wm.getLocation() == Mek.LOC_RIGHT_ARM) pendingArmRa[si] = true;
+                        }
+                    }
+                    if (ti != null) {
+                        int gid = roster.globalWeaponId(shooter, m);
+                        if (gid >= 0) {
+                            declaredAttackEdges.add(new int[] { gid, ti });
+                        }
+                    }
+                }
+            }
         }
 
         // Track reachable hexes for every alive non-immobile unit (both teams, all phases!)
@@ -1063,7 +1192,9 @@ public final class RLTensorBuilder {
                 lastKnownPositions.put(u.getId(), pos);
             }
             Coords fallbackPos = lastKnownPositions != null ? lastKnownPositions.get(u.getId()) : null;
-            entityFeatures.add(extractUnitFeatures(game, u, localPlayer, width, height, fallbackPos));
+            entityFeatures.add(extractUnitFeatures(
+                    game, u, localPlayer, width, height, fallbackPos,
+                    pendingHeat[ui], pendingArmLa[ui], pendingArmRa[ui]));
             entitiesMeta.add(buildEntityMeta(u));
 
             boolean alive = isUnitAlive(u);
@@ -1121,31 +1252,22 @@ public final class RLTensorBuilder {
             unitReachableHexes.add(reachSet);
         }
 
-        // weapon -> targeted -> unit from ALL declared WeaponAttackActions in game (both teams!)
-        for (Enumeration<EntityAction> it = game.getActions(); it.hasMoreElements(); ) {
-            EntityAction ea = it.nextElement();
-            if (ea instanceof WeaponAttackAction waa) {
-                Entity shooter = game.getEntity(waa.getEntityId());
-                Integer ti = roster.indexByEntityId.get(waa.getTargetId());
-                if (shooter != null && ti != null) {
-                    Mounted<?> m = shooter.getEquipment(waa.getWeaponId());
-                    int gid = roster.globalWeaponId(shooter, m);
-                    if (gid >= 0) {
-                        declaredAttackEdges.add(new int[] { gid, ti });
-                    }
-                }
-            }
-        }
-
-        // LOSTarget (unit -> enemy unit) + LOSThreat / partialCover (enemy -> friendly candidate hexes)
+        // LOSTarget (unit -> enemy unit + 7-dim SE(2) edge_attr)
+        // + LOSThreat / partialCover (enemy -> friendly candidate hexes + 4-dim SE(2) edge_attr)
         List<Integer> sortedFriendlyCand = new ArrayList<>(friendlyCandidateHexes);
         sortedFriendlyCand.sort(Integer::compareTo);
+        final double piOver3 = Math.PI / 3.0;
 
         for (int ui = 0; ui < numUnits; ui++) {
             Entity u = units.get(ui);
             if (!isUnitAlive(u) || u.getPosition() == null) {
                 continue;
             }
+            Hex uHex = board.getHex(u.getPosition());
+            int uAbsElev = (uHex != null ? uHex.getLevel() : 0) + u.getElevation();
+            int uFacing = ((u.getFacing() % 6) + 6) % 6;
+            int uSecFacing = ((u.getSecondaryFacing() % 6) + 6) % 6;
+
             for (int ti = 0; ti < numUnits; ti++) {
                 if (ui == ti) continue;
                 Entity t = units.get(ti);
@@ -1155,6 +1277,29 @@ public final class RLTensorBuilder {
                 LosEffects los = LosEffects.calculateLOS(game, u, t);
                 if (los.canSee()) {
                     losTargetEdges.add(new int[] { ui, ti });
+                    float dist = u.getPosition().distance(t.getPosition()) / 24.0f;
+                    Hex tHex = board.getHex(t.getPosition());
+                    int tAbsElev = (tHex != null ? tHex.getLevel() : 0) + t.getElevation();
+                    float elevDiff = (uAbsElev - tAbsElev) / 10.0f;
+                    int rawMod = los.getLightWoods() + 2 * los.getHeavyWoods()
+                            + (los.getTargetCover() != LosEffects.COVER_NONE ? 1 : 0);
+                    float losMod = Math.min(4, Math.max(0, rawMod)) / 4.0f;
+                    float sinAtk, cosAtk, sinDef, cosDef;
+                    if (u.getPosition().equals(t.getPosition())) {
+                        sinAtk = 0.0f;
+                        cosAtk = 1.0f;
+                        sinDef = 0.0f;
+                        cosDef = 1.0f;
+                    } else {
+                        int tFacing = ((t.getFacing() % 6) + 6) % 6;
+                        double relAtk = u.getPosition().radian(t.getPosition()) - uSecFacing * piOver3;
+                        double relDef = t.getPosition().radian(u.getPosition()) - tFacing * piOver3;
+                        sinAtk = (float) Math.sin(relAtk);
+                        cosAtk = (float) Math.cos(relAtk);
+                        sinDef = (float) Math.sin(relDef);
+                        cosDef = (float) Math.cos(relDef);
+                    }
+                    losTargetAttr.add(new float[] { dist, elevDiff, losMod, sinAtk, cosAtk, sinDef, cosDef });
                 }
             }
 
@@ -1214,7 +1359,14 @@ public final class RLTensorBuilder {
 
                         LosEffects los = LosEffects.calculateLos(game, ai);
                         if (los.canSee()) {
+                            int hAbsElev = tgtHex.getLevel() + targetElev;
+                            float elevDiff = (uAbsElev - hAbsElev) / 10.0f;
+                            int rawMod = los.getLightWoods() + 2 * los.getHeavyWoods()
+                                    + (los.getTargetCover() != LosEffects.COVER_NONE ? 1 : 0);
+                            float losMod = Math.min(4, Math.max(0, rawMod)) / 4.0f;
+                            float relCos = (float) Math.cos(u.getPosition().radian(hc) - uFacing * piOver3);
                             losThreatEdges.add(new int[] { ui, hidx });
+                            losThreatAttr.add(new float[] { dist / 24.0f, elevDiff, losMod, relCos });
                             if (los.getTargetCover() != LosEffects.COVER_NONE) {
                                 partialCoverEdges.add(new int[] { ui, hidx });
                             }
@@ -1224,12 +1376,12 @@ public final class RLTensorBuilder {
             }
         }
 
-        // Canonical (src, dst) edge sort for bit-exact Layer 4 parity
+        // Canonical (src, dst) edge sort (with edge_attr rows) for bit-exact Layer 4 parity
         sortEdgePairs(occupiesEdges);
         sortEdgePairs(equipsEdges);
         sortEdgePairs(declaredAttackEdges);
-        sortEdgePairs(losTargetEdges);
-        sortEdgePairs(losThreatEdges);
+        sortEdgePairsWithAttr(losTargetEdges, losTargetAttr);
+        sortEdgePairsWithAttr(losThreatEdges, losThreatAttr);
         sortEdgePairs(partialCoverEdges);
         sortEdgePairs(movementThreatEdges);
         for (int b = 0; b < 5; b++) {
@@ -1274,7 +1426,7 @@ public final class RLTensorBuilder {
                 : didPlayerWinInitiative(game, localPlayer);
 
         float[] globalContext = new float[] {
-                turnCounter / 50.0f,                       // 0: turn_norm
+                Math.min(turnCounter, 300) / 300.0f,       // 0: turn_norm (compact [0, 1])
                 game.getRoundCount() / 30.0f,              // 1: round_norm
                 phaseId / 2.0f,                            // 2: phase_id_norm
                 initWin ? 1.0f : 0.0f,                     // 3: is_initiative_winner
@@ -1308,7 +1460,9 @@ public final class RLTensorBuilder {
         state.put("equips_edges", equipsEdges);
         state.put("declared_attack_edges", declaredAttackEdges);
         state.put("los_target_edges", losTargetEdges);
+        state.put("los_target_edge_attr", losTargetAttr);
         state.put("los_threat_edges", losThreatEdges);
+        state.put("los_threat_edge_attr", losThreatAttr);
         state.put("partial_cover_edges", partialCoverEdges);
         state.put("movement_threat_edges", movementThreatEdges);
         for (int b = 0; b < 5; b++) {

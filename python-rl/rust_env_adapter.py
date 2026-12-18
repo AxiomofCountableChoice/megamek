@@ -11,12 +11,13 @@ import numpy as np
 import torch
 from torch_geometric.data import HeteroData
 
-from models.encoder import DEFAULT_METADATA
+from models.encoder import DEFAULT_EDGE_ATTR_DIMS, DEFAULT_METADATA
 
 # Precomputed mapping from Rust's `src__rel__dst` edge keys to PyG 3-tuples
 EDGE_KEY_TO_TUPLE = {f"{s}__{r}__{d}": (s, r, d) for (s, r, d) in DEFAULT_METADATA[1]}
 EDGE_TUPLES = list(DEFAULT_METADATA[1])
 EDGE_KEYS = [f"{s}__{r}__{d}" for (s, r, d) in EDGE_TUPLES]
+EDGE_ATTR_KEYS = {f"{s}__{r}__{d}": ((s, r, d), dim) for (s, r, d), dim in DEFAULT_EDGE_ATTR_DIMS.items()}
 
 
 def obs_to_heterodata(
@@ -34,12 +35,20 @@ def obs_to_heterodata(
     ).unsqueeze(0)
 
     edges = obs["edges"]
+    edge_attrs = obs.get("edge_attr") or {}
     for key, etuple in zip(EDGE_KEYS, EDGE_TUPLES):
         arr = edges.get(key)
         if arr is not None and arr.size > 0:
             data[etuple].edge_index = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.int64))
         else:
             data[etuple].edge_index = torch.empty((2, 0), dtype=torch.long)
+        if key in EDGE_ATTR_KEYS:
+            _, d_e = EDGE_ATTR_KEYS[key]
+            ea = edge_attrs.get(key)
+            if ea is not None and ea.size > 0:
+                data[etuple].edge_attr = torch.from_numpy(np.ascontiguousarray(ea, dtype=np.float32))
+            else:
+                data[etuple].edge_attr = torch.empty((0, d_e), dtype=torch.float32)
 
     data["action"].x = torch.from_numpy(np.ascontiguousarray(obs["action_x"], dtype=np.float32))
     num_a = data["action"].x.size(0)
@@ -133,25 +142,42 @@ def collate_rust_obs_batch(
         np.stack([obs["global_context"] for obs in obs_list], axis=0).astype(np.float32, copy=False)
     )
 
-    # 2. Offset & concatenate all 28 bidirectional HGT edges
+    # 2. Offset & concatenate all 28 bidirectional HGT edges (+ SE(2) edge_attr where present)
     for key, (src_t, rel, dst_t) in zip(EDGE_KEYS, EDGE_TUPLES):
         src_ptr = ptrs[src_t]
         dst_ptr = ptrs[dst_t]
         src_parts = []
         dst_parts = []
+        has_attr = key in EDGE_ATTR_KEYS
+        attr_parts = [] if has_attr else None
         for i, obs in enumerate(obs_list):
             arr = obs["edges"].get(key)
             if arr is not None and arr.shape[1] > 0:
                 src_parts.append(arr[0] + src_ptr[i])
                 dst_parts.append(arr[1] + dst_ptr[i])
+                if has_attr:
+                    ea_map = obs.get("edge_attr") or {}
+                    ea = ea_map.get(key)
+                    if ea is not None and ea.shape[0] == arr.shape[1]:
+                        attr_parts.append(ea)
+                    else:
+                        attr_parts.append(np.zeros((arr.shape[1], EDGE_ATTR_KEYS[key][1]), dtype=np.float32))
         if src_parts:
             ei = np.stack(
                 [np.concatenate(src_parts, axis=0), np.concatenate(dst_parts, axis=0)],
                 axis=0,
             ).astype(np.int64, copy=False)
             batch[(src_t, rel, dst_t)].edge_index = torch.from_numpy(ei)
+            if has_attr:
+                batch[(src_t, rel, dst_t)].edge_attr = torch.from_numpy(
+                    np.concatenate(attr_parts, axis=0).astype(np.float32, copy=False)
+                )
         else:
             batch[(src_t, rel, dst_t)].edge_index = torch.empty((2, 0), dtype=torch.long)
+            if has_attr:
+                batch[(src_t, rel, dst_t)].edge_attr = torch.empty(
+                    (0, EDGE_ATTR_KEYS[key][1]), dtype=torch.float32
+                )
 
     # 3. Concatenate ActionTree tensors (indices remain graph-local; actor adds ptr[batch])
     total_a = int(ptrs["action"][-1])
@@ -212,7 +238,7 @@ def collate_rust_obs_batch(
             )
         )
     else:
-        batch["action"].x = torch.empty((0, 17), dtype=torch.float32)
+        batch["action"].x = torch.empty((0, 18), dtype=torch.float32)
         for attr in (
             "action_type_id",
             "parent_idx",

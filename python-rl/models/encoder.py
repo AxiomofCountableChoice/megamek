@@ -39,22 +39,30 @@ DEFAULT_METADATA = (
     ],
 )
 
-DEFAULT_FEATURE_DIMS = {"hex": 16, "unit": 66, "weapon": 14}
+DEFAULT_FEATURE_DIMS = {"hex": 16, "unit": 89, "weapon": 21}
 DEFAULT_CONTEXT_DIM = 12
+DEFAULT_EDGE_ATTR_DIMS = {
+    ("unit", "LOSTarget", "unit"): 7,
+    ("unit", "LOSThreat", "hex"): 4,
+    ("hex", "threatenedByLOS", "unit"): 4,
+}
 
 
 class ResidualHGTLayer(nn.Module):
     """
-    Fast Pre-Norm Residual Heterogeneous Graph Transformer layer implementing the exact
-    equations in ARCHITECTURE.md §2.1:
+    Symmetry-Preserving Pre-Norm Residual Heterogeneous Graph Transformer layer (ARCHITECTURE.md §2.1):
       - Per-node-type Pre-Norm + K/Q/V projection (computed once per node type).
-      - Edge-type-specific attention & message matrices `W^ATT_phi`, `W^MSG_phi`, prior `mu_phi`
-        applied strictly to active edges `E_phi` (eliminating PyG HGTConv's O(15 * |V_H|)
-        redundant source-node duplication across sparse hex-source relations -> ~4x faster!).
+      - C_6 Shared-Base Hex Adjacency: `hexAdj_0..5` share ONE isotropic hex-lattice kernel
+        (`hex_adj_att`, `hex_adj_msg`, `hex_adj_pri`) plus a smooth 2D directional embedding
+        `[sin(d*pi/3), cos(d*pi/3)]` projected into attention bias & message shift (~1.0M fewer
+        redundant edge weights at d=256 while preserving directional spatial awareness).
+      - SE(2)-Invariant Edge-Attribute Conditioning: `LOSTarget` (7-dim) and
+        `LOSThreat`/`threatenedByLOS` (4-dim) inject exact relative distance, elevation delta,
+        LOS modifier, firing-arc, and target-aspect geometry into attention & messages.
       - Exact per-destination segmented softmax across all incoming edge types + `W_{A-tau}` + residual.
     """
 
-    def __init__(self, hidden_dim: int, metadata, heads: int = 4):
+    def __init__(self, hidden_dim: int, metadata, heads: int = 4, edge_attr_dims=None):
         super().__init__()
         self.node_types = list(metadata[0])
         self.edge_types = list(metadata[1])
@@ -63,6 +71,7 @@ class ResidualHGTLayer(nn.Module):
         self.head_dim = hidden_dim // heads
         assert self.head_dim * heads == hidden_dim, "hidden_dim must be divisible by heads"
         self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.edge_attr_dims = dict(DEFAULT_EDGE_ATTR_DIMS if edge_attr_dims is None else edge_attr_dims)
 
         self.norms = nn.ModuleDict({nt: nn.LayerNorm(hidden_dim) for nt in self.node_types})
         self.kqv_lin = nn.ModuleDict(
@@ -70,11 +79,32 @@ class ResidualHGTLayer(nn.Module):
         )
         self.out_lin = nn.ModuleDict({nt: nn.Linear(hidden_dim, hidden_dim) for nt in self.node_types})
 
+        # C_6 shared-base hex adjacency kernel + smooth 2D compass direction projection
+        self.hex_adj_att = nn.Parameter(torch.empty(heads, self.head_dim, self.head_dim))
+        self.hex_adj_msg = nn.Parameter(torch.empty(heads, self.head_dim, self.head_dim))
+        self.hex_adj_pri = nn.Parameter(torch.ones(heads))
+        nn.init.xavier_uniform_(self.hex_adj_att)
+        nn.init.xavier_uniform_(self.hex_adj_msg)
+        self.hex_dir_att_proj = nn.Linear(2, heads, bias=False)
+        self.hex_dir_msg_proj = nn.Linear(2, hidden_dim, bias=False)
+        nn.init.zeros_(self.hex_dir_att_proj.weight)
+        nn.init.zeros_(self.hex_dir_msg_proj.weight)
+        hex_dirs = torch.tensor(
+            [[math.sin(d * math.pi / 3.0), math.cos(d * math.pi / 3.0)] for d in range(6)],
+            dtype=torch.float32,
+        )
+        self.register_buffer("hex_dir_vecs", hex_dirs)
+
         self.rel_att = nn.ParameterDict()
         self.rel_msg = nn.ParameterDict()
         self.rel_pri = nn.ParameterDict()
+        self.edge_att_proj = nn.ModuleDict()
+        self.edge_msg_proj = nn.ModuleDict()
+
         for et in self.edge_types:
             key = "__".join(et)
+            if et[0] == "hex" and et[2] == "hex" and et[1].startswith("hexAdj_"):
+                continue
             wa = nn.Parameter(torch.empty(heads, self.head_dim, self.head_dim))
             wm = nn.Parameter(torch.empty(heads, self.head_dim, self.head_dim))
             nn.init.xavier_uniform_(wa)
@@ -82,8 +112,16 @@ class ResidualHGTLayer(nn.Module):
             self.rel_att[key] = wa
             self.rel_msg[key] = wm
             self.rel_pri[key] = nn.Parameter(torch.ones(heads))
+            if et in self.edge_attr_dims:
+                d_e = int(self.edge_attr_dims[et])
+                ea_att = nn.Linear(d_e, heads)
+                ea_msg = nn.Linear(d_e, hidden_dim)
+                nn.init.zeros_(ea_att.bias)
+                nn.init.zeros_(ea_msg.bias)
+                self.edge_att_proj[key] = ea_att
+                self.edge_msg_proj[key] = ea_msg
 
-    def forward(self, x_dict, edge_index_dict):
+    def forward(self, x_dict, edge_index_dict, edge_attr_dict=None):
         H, D = self.heads, self.head_dim
         k_d, q_d, v_d = {}, {}, {}
         for nt in self.node_types:
@@ -101,18 +139,33 @@ class ResidualHGTLayer(nn.Module):
             ei = edge_index_dict.get(et)
             if ei is None or ei.numel() == 0:
                 continue
-            src_t, _, dst_t = et
+            src_t, rel_name, dst_t = et
             if k_d[src_t].size(0) == 0 or q_d[dst_t].size(0) == 0:
                 continue
-            key = "__".join(et)
             src_idx, dst_idx = ei[0], ei[1]
             k_e = k_d[src_t][src_idx]  # (E, H, D)
             q_e = q_d[dst_t][dst_idx]  # (E, H, D)
             v_e = v_d[src_t][src_idx]  # (E, H, D)
 
-            kw = torch.einsum("ehd,hdk->ehk", k_e, self.rel_att[key])
-            score = (kw * q_e).sum(dim=-1) * self.rel_pri[key] * self.scale  # (E, H)
-            msg = torch.einsum("ehd,hdk->ehk", v_e, self.rel_msg[key])  # (E, H, D)
+            if src_t == "hex" and dst_t == "hex" and rel_name.startswith("hexAdj_"):
+                dir_i = int(rel_name.split("_", 1)[1]) % 6
+                dir_v = self.hex_dir_vecs[dir_i].to(dtype=k_e.dtype)
+                kw = torch.einsum("ehd,hdk->ehk", k_e, self.hex_adj_att)
+                score = (kw * q_e).sum(dim=-1) * self.hex_adj_pri * self.scale
+                score = score + self.hex_dir_att_proj(dir_v).unsqueeze(0)
+                msg = torch.einsum("ehd,hdk->ehk", v_e, self.hex_adj_msg)
+                msg = msg + self.hex_dir_msg_proj(dir_v).view(1, H, D)
+            else:
+                key = "__".join(et)
+                kw = torch.einsum("ehd,hdk->ehk", k_e, self.rel_att[key])
+                score = (kw * q_e).sum(dim=-1) * self.rel_pri[key] * self.scale  # (E, H)
+                msg = torch.einsum("ehd,hdk->ehk", v_e, self.rel_msg[key])  # (E, H, D)
+                if edge_attr_dict is not None and key in self.edge_att_proj:
+                    ea = edge_attr_dict.get(et)
+                    if ea is not None and ea.size(0) == src_idx.size(0):
+                        ea_t = ea.to(dtype=k_e.dtype)
+                        score = score + self.edge_att_proj[key](ea_t)
+                        msg = msg + self.edge_msg_proj[key](ea_t).view(-1, H, D)
 
             dst_buckets[dst_t][0].append(dst_idx)
             dst_buckets[dst_t][1].append(score)
@@ -330,7 +383,7 @@ class MegaMekHGTEncoder(nn.Module):
     metadata : tuple
         PyG HeteroData `(node_types, edge_types)` (default 28 bidirectional v2 edges).
     feature_dims : dict | None
-        Input feature dims per node type. Defaults to v2.1 combined-arms schema (`hex:16, unit:66, weapon:14`).
+        Input feature dims per node type. Defaults to canonical `1.0` schema (`hex:16, unit:89, weapon:21`).
     context_dim : int | None
         Global context feature dim. Defaults to v2.1 schema (`14`).
     num_latent_queries : int
@@ -488,6 +541,12 @@ class MegaMekHGTEncoder(nn.Module):
             for et in self.metadata[1]
             if et in hetero_data.edge_index_dict and hetero_data.edge_index_dict[et].numel() > 0
         }
+        edge_attr_dict = {}
+        for et in DEFAULT_EDGE_ATTR_DIMS:
+            if et in edge_index_dict and et in hetero_data.edge_types:
+                ea = getattr(hetero_data[et], "edge_attr", None)
+                if ea is not None and ea.numel() > 0:
+                    edge_attr_dict[et] = ea
 
         ctx = hetero_data.global_context
         if ctx.dim() == 1:
@@ -498,7 +557,7 @@ class MegaMekHGTEncoder(nn.Module):
         # 2. Multi-stage Residual HGT interleaved with Full-Board Perceiver Read-Process-Write
         for stage_idx, stage_layers in enumerate(self.hgt_stage_modules):
             for layer in stage_layers:
-                x_dict = layer(x_dict, edge_index_dict)
+                x_dict = layer(x_dict, edge_index_dict, edge_attr_dict)
             if stage_idx < len(self.interstitial_perceivers):
                 _, x_dict = self.interstitial_perceivers[stage_idx](
                     x_dict, self.node_type_emb, batch_vecs, batch_size

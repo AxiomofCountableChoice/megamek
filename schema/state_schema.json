@@ -15,8 +15,8 @@
     "hex": {
       "dim": 16,
       "features": [
-        { "index": 0, "name": "x_norm", "formula": "x / max(W - 1, 1)" },
-        { "index": 1, "name": "y_norm", "formula": "y / max(H - 1, 1)" },
+        { "index": 0, "name": "x_norm", "formula": "2.0 * x / max(W - 1, 1) - 1.0" },
+        { "index": 1, "name": "y_norm", "formula": "2.0 * y / max(H - 1, 1) - 1.0" },
         { "index": 2, "name": "min_edge_x_phys", "formula": "min(x, W - 1 - x) / 16.0" },
         { "index": 3, "name": "min_edge_y_phys", "formula": "min(y, H - 1 - y) / 17.0" },
         { "index": 4, "name": "elevation", "formula": "elevation / 10.0" },
@@ -34,11 +34,11 @@
       ]
     },
     "unit": {
-      "dim": 66,
+      "dim": 89,
       "features": [
         { "index": 0, "name": "is_friendly", "formula": "1.0 if friendly else 0.0" },
-        { "index": 1, "name": "x_norm", "formula": "x / max(W - 1, 1)" },
-        { "index": 2, "name": "y_norm", "formula": "y / max(H - 1, 1)" },
+        { "index": 1, "name": "x_norm", "formula": "2.0 * x / max(W - 1, 1) - 1.0" },
+        { "index": 2, "name": "y_norm", "formula": "2.0 * y / max(H - 1, 1) - 1.0" },
         { "index": 3, "name": "sin_facing", "formula": "sin(facing * pi / 3.0)" },
         { "index": 4, "name": "cos_facing", "formula": "cos(facing * pi / 3.0)" },
         { "index": 5, "name": "sin_secondary_facing", "formula": "sin(secondary_facing * pi / 3.0)" },
@@ -101,11 +101,34 @@
         { "index": 62, "name": "explosive_ammo_loc_4", "formula": "min(potential_explosion_dmg[loc 4: RA / Tank REAR], 200.0) / 200.0" },
         { "index": 63, "name": "explosive_ammo_loc_5", "formula": "min(potential_explosion_dmg[loc 5: LA / Tank TURRET], 200.0) / 200.0" },
         { "index": 64, "name": "explosive_ammo_loc_6", "formula": "min(potential_explosion_dmg[loc 6: RL / Tank TURRET_2], 200.0) / 200.0" },
-        { "index": 65, "name": "explosive_ammo_loc_7", "formula": "min(potential_explosion_dmg[loc 7: LL], 200.0) / 200.0" }
+        { "index": 65, "name": "explosive_ammo_loc_7", "formula": "min(potential_explosion_dmg[loc 7: LL], 200.0) / 200.0" },
+        { "index": 66, "name": "armor_hd_abs", "formula": "min(max(armor[HD], 0), 75.0) / 50.0" },
+        { "index": 67, "name": "armor_ct_abs", "formula": "min(max(armor[CT], 0), 75.0) / 50.0" },
+        { "index": 68, "name": "armor_rt_abs", "formula": "min(max(armor[RT], 0), 75.0) / 50.0" },
+        { "index": 69, "name": "armor_lt_abs", "formula": "min(max(armor[LT], 0), 75.0) / 50.0" },
+        { "index": 70, "name": "armor_ra_abs", "formula": "min(max(armor[RA], 0), 75.0) / 50.0" },
+        { "index": 71, "name": "armor_la_abs", "formula": "min(max(armor[LA], 0), 75.0) / 50.0" },
+        { "index": 72, "name": "armor_rl_abs", "formula": "min(max(armor[RL], 0), 75.0) / 50.0" },
+        { "index": 73, "name": "armor_ll_abs", "formula": "min(max(armor[LL], 0), 75.0) / 50.0" },
+        { "index": 74, "name": "rear_armor_ct_abs", "formula": "min(max(rear_armor[CT], 0), 30.0) / 20.0" },
+        { "index": 75, "name": "rear_armor_rt_abs", "formula": "min(max(rear_armor[RT], 0), 30.0) / 20.0" },
+        { "index": 76, "name": "rear_armor_lt_abs", "formula": "min(max(rear_armor[LT], 0), 30.0) / 20.0" },
+        { "index": 77, "name": "internal_hd_abs", "formula": "min(max(internal[HD], 0), 52.5) / 35.0" },
+        { "index": 78, "name": "internal_ct_abs", "formula": "min(max(internal[CT], 0), 52.5) / 35.0" },
+        { "index": 79, "name": "internal_rt_abs", "formula": "min(max(internal[RT], 0), 52.5) / 35.0" },
+        { "index": 80, "name": "internal_lt_abs", "formula": "min(max(internal[LT], 0), 52.5) / 35.0" },
+        { "index": 81, "name": "internal_ra_abs", "formula": "min(max(internal[RA], 0), 52.5) / 35.0" },
+        { "index": 82, "name": "internal_la_abs", "formula": "min(max(internal[LA], 0), 52.5) / 35.0" },
+        { "index": 83, "name": "internal_rl_abs", "formula": "min(max(internal[RL], 0), 52.5) / 35.0" },
+        { "index": 84, "name": "internal_ll_abs", "formula": "min(max(internal[LL], 0), 52.5) / 35.0" },
+        { "index": 85, "name": "committed_round_heat", "formula": "min(movement_heat + heat_buildup + pending_weapon_heat, 45.0) / 30.0" },
+        { "index": 86, "name": "hexes_moved_norm", "formula": "min(hexes_moved, 15.0) / 15.0" },
+        { "index": 87, "name": "arm_fired_la", "formula": "1.0 if LA weapon fired/declared this round else 0.0" },
+        { "index": 88, "name": "arm_fired_ra", "formula": "1.0 if RA weapon fired/declared this round else 0.0" }
       ]
     },
     "weapon": {
-      "dim": 14,
+      "dim": 21,
       "features": [
         { "index": 0, "name": "min_range", "formula": "min_range / 24.0" },
         { "index": 1, "name": "short_range", "formula": "short_range / 24.0" },
@@ -118,16 +141,23 @@
         { "index": 8, "name": "ammo_ratio", "formula": "1.0 if no_ammo else min(shots_left, 20) / 20.0" },
         { "index": 9, "name": "heat", "formula": "heat / 15.0" },
         { "index": 10, "name": "is_heat_weapon", "formula": "1.0 if flamer else 0.0" },
-        { "index": 11, "name": "location_idx", "formula": "location_idx / 7.0" },
-        { "index": 12, "name": "is_rear_mounted", "formula": "1.0 if rear_mounted (Mek rear mount or Tank LOC_REAR hull mount) else 0.0" },
-        { "index": 13, "name": "tracks_secondary_facing", "formula": "1.0 if weapon arc rotates with secondary_facing (Mek torso/arm/head, Tank turret, Infantry 360) else 0.0 (Tank hull FRONT/LEFT/RIGHT/REAR or Mek leg mount)" }
+        { "index": 11, "name": "loc_0_hd", "formula": "1.0 if location == 0 else 0.0" },
+        { "index": 12, "name": "loc_1_ct", "formula": "1.0 if location == 1 else 0.0" },
+        { "index": 13, "name": "loc_2_rt", "formula": "1.0 if location == 2 else 0.0" },
+        { "index": 14, "name": "loc_3_lt", "formula": "1.0 if location == 3 else 0.0" },
+        { "index": 15, "name": "loc_4_ra", "formula": "1.0 if location == 4 else 0.0" },
+        { "index": 16, "name": "loc_5_la", "formula": "1.0 if location == 5 else 0.0" },
+        { "index": 17, "name": "loc_6_rl", "formula": "1.0 if location == 6 else 0.0" },
+        { "index": 18, "name": "loc_7_ll", "formula": "1.0 if location == 7 else 0.0" },
+        { "index": 19, "name": "is_rear_mounted", "formula": "1.0 if rear_mounted (Mek rear mount or Tank LOC_REAR hull mount) else 0.0" },
+        { "index": 20, "name": "tracks_secondary_facing", "formula": "1.0 if weapon arc rotates with secondary_facing (Mek torso/arm/head, Tank turret, Infantry 360) else 0.0 (Tank hull FRONT/LEFT/RIGHT/REAR or Mek leg mount)" }
       ]
     }
   },
   "global_context": {
     "dim": 12,
     "features": [
-      { "index": 0, "name": "turn_norm", "formula": "turn_number / 50.0" },
+      { "index": 0, "name": "turn_norm", "formula": "min(turn_number, 300) / 300.0" },
       { "index": 1, "name": "round_norm", "formula": "round_number / 30.0" },
       { "index": 2, "name": "phase_id_norm", "formula": "phase_id / 2.0 (0=Movement, 1=Weapon, 2=Physical)" },
       { "index": 3, "name": "is_initiative_winner", "formula": "1.0 if active_player_won_initiative else 0.0" },
@@ -171,10 +201,42 @@
     ["unit", "partialCover", "hex"],
     ["hex", "providesCoverAgainst", "unit"]
   ],
+  "edge_attributes": {
+    "unit__LOSTarget__unit": {
+      "dim": 7,
+      "features": [
+        "dist(u, t) / 24.0",
+        "(abs_elev_u - abs_elev_t) / 10.0",
+        "los_mod / 4.0",
+        "sin(coords_radian(u, t) - u.secondary_facing * pi/3)",
+        "cos(coords_radian(u, t) - u.secondary_facing * pi/3)",
+        "sin(coords_radian(t, u) - t.facing * pi/3)",
+        "cos(coords_radian(t, u) - t.facing * pi/3)"
+      ]
+    },
+    "unit__LOSThreat__hex": {
+      "dim": 4,
+      "features": [
+        "dist(e, h) / 24.0",
+        "(abs_elev_e - abs_elev_h) / 10.0",
+        "los_mod / 4.0",
+        "cos(coords_radian(e, h) - e.facing * pi/3)"
+      ]
+    },
+    "hex__threatenedByLOS__unit": {
+      "dim": 4,
+      "features": [
+        "dist(e, h) / 24.0",
+        "(abs_elev_e - abs_elev_h) / 10.0",
+        "los_mod / 4.0",
+        "cos(coords_radian(e, h) - e.facing * pi/3)"
+      ]
+    }
+  },
   "action_tree": {
-    "feature_dim": 17,
+    "feature_dim": 18,
     "one_hot_dim": 11,
-    "continuous_dim": 6,
+    "continuous_dim": 7,
     "dynamic_step_heat_dim": 2,
     "dynamic_step_heat_features": [
       "committed_heat / 30.0",
@@ -191,77 +253,77 @@
         "name": "SELECT_UNIT",
         "parent": "root (-1)",
         "next_parent": "self",
-        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0"]
+        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0", "0"]
       },
       {
         "id": 1,
         "name": "MOVE_HEX",
         "parent": "SELECT_UNIT",
         "next_parent": "self",
-        "continuous_features": ["dist / 15.0", "dest_elev / 10.0", "has_woods", "has_water", "cover_flag", "best_tmm / 5.0"]
+        "continuous_features": ["dist / 15.0", "dest_elev / 10.0", "has_woods", "has_water", "cover_flag", "best_tmm / 5.0", "0"]
       },
       {
         "id": 2,
         "name": "MOVE_PATH",
         "parent": "MOVE_HEX",
         "next_parent": "terminal (-2)",
-        "continuous_features": ["mp / 15.0", "sin_facing", "cos_facing", "mode / 3.0", "tmm / 5.0", "psr_risk"]
+        "continuous_features": ["mp / 15.0", "sin_facing", "cos_facing", "mode / 3.0", "tmm / 5.0", "psr_risk", "ends_prone"]
       },
       {
         "id": 3,
         "name": "TORSO_TWIST",
         "parent": "DECLARE_FIRE",
         "next_parent": "self",
-        "continuous_features": ["twist (-1.0, 0.0, 1.0)", "0", "0", "0", "0", "0"]
+        "continuous_features": ["twist (-1.0, 0.0, 1.0)", "0", "0", "0", "0", "0", "0"]
       },
       {
         "id": 4,
         "name": "SELECT_PRIMARY_TARGET",
         "parent": "TORSO_TWIST",
         "next_parent": "weapon_slot_0_group",
-        "continuous_features": ["num_eligible_weapons / 10.0", "max_exp_dmg / 40.0", "target_dist / 24.0", "target_armor_ratio", "0", "0"]
+        "continuous_features": ["num_eligible_weapons / 10.0", "max_exp_dmg / 40.0", "target_dist / 24.0", "target_armor_ratio", "0", "0", "0"]
       },
       {
         "id": 5,
         "name": "WEAPON_ASSIGN_TARGET",
         "parent": "weapon_slot_i_group",
         "next_parent": "weapon_slot_{i+1}_group or terminal (-2)",
-        "continuous_features": ["P(2d6 >= to_hit)", "is_primary", "exp_dmg / 20.0", "weapon_heat / 15.0", "ammo_ratio", "is_rear_arc"]
+        "continuous_features": ["P(2d6 >= to_hit)", "is_primary", "exp_dmg / 20.0", "weapon_heat / 15.0", "ammo_ratio", "is_rear_arc", "0"]
       },
       {
         "id": 6,
         "name": "WEAPON_SKIP",
         "parent": "weapon_slot_i_group",
         "next_parent": "weapon_slot_{i+1}_group or terminal (-2)",
-        "continuous_features": ["0", "0", "0", "0", "0", "0"]
+        "continuous_features": ["0", "0", "0", "0", "0", "0", "0"]
       },
       {
         "id": 7,
         "name": "SELECT_PHYSICAL_TARGET",
         "parent": "SELECT_UNIT",
         "next_parent": "self",
-        "continuous_features": ["target_armor_ratio", "target_is_prone", "0", "0", "0", "0"]
+        "continuous_features": ["target_armor_ratio", "target_is_prone", "0", "0", "0", "0", "0"]
       },
       {
         "id": 8,
         "name": "PHYSICAL_ATTACK",
         "parent": "SELECT_PHYSICAL_TARGET",
         "next_parent": "terminal (-2)",
-        "continuous_features": ["P(2d6 >= to_hit)", "atk_type / 3.0", "exp_dmg / 20.0", "self_psr_risk", "0", "0"]
+        "continuous_features": ["P(2d6 >= to_hit)", "atk_type / 3.0", "exp_dmg / 20.0", "self_psr_risk", "0", "0", "0"]
       },
       {
         "id": 9,
         "name": "END_OR_HOLD_FIRE",
         "parent": "SELECT_UNIT",
         "next_parent": "terminal (-2)",
-        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0"]
+        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0", "0"]
       },
       {
         "id": 10,
         "name": "DECLARE_FIRE",
         "parent": "SELECT_UNIT",
         "next_parent": "self",
-        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0"]
+        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0", "0"]
       }
     ]
   },

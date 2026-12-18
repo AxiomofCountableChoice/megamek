@@ -132,6 +132,13 @@ PRINCESS_PROFILES: Tuple[str, ...] = (
     "PIRATE",
 )
 
+HARD_PRINCESS_PROFILES: Tuple[str, ...] = (
+    "DEFAULT",
+    "DEFAULT_HARD",
+    "HARD_UTILITY",
+    "AGGRESSIVE_SWARM",
+)
+
 
 @dataclass
 class MatchSpec:
@@ -140,6 +147,7 @@ class MatchSpec:
     p1_mechs: List[str]
     p2_mechs: List[str]
     princess_profile: str = "DEFAULT"
+    princess_skill: Optional[str] = None
 
 
 @dataclass
@@ -178,6 +186,8 @@ def build_match_schedule(
     random_map: bool,
     princess_profile: str = "DEFAULT",
     vary_princess: bool = False,
+    princess_suite: Optional[str] = None,
+    princess_skill: Optional[str] = None,
     start_match: int = 0,
 ) -> List[MatchSpec]:
     boards, mechs = default_training_assets(preset)
@@ -215,7 +225,7 @@ def build_match_schedule(
                 ([mechs[4], mechs[0], mechs[6]], [mechs[5], mechs[7], mechs[1]]),
                 ([mechs[7], mechs[2], mechs[1]], [mechs[5], mechs[3], mechs[6]]),
             ]
-    else:
+    elif team_size == 4:
         # 4v4 lance-on-lance pairings (all pairs within ~0.1% - 1.6% BV before mirroring!)
         if len(mechs) >= 12:
             pairs = [
@@ -239,18 +249,41 @@ def build_match_schedule(
                 # Pair 1: AWS+WVR+SHD+JR7 (4645) vs CPLT+WHM+HBK+CN9 (4684)
                 ([mechs[4], mechs[2], mechs[3], mechs[6]], [mechs[5], mechs[7], mechs[0], mechs[1]]),
             ]
+    else:
+        # 5v5 reinforced lance / Star pairings (all 6 pairs within 0.16% - 0.85% BV before mirroring!)
+        pairs = [
+            # Pair 0: AS7+WHM+WVR+HBK+PNT (6107) vs AWS+CPLT+TDR+CN9+JR7 (6159)
+            ([mechs[8], mechs[7], mechs[2], mechs[0], mechs[11]], [mechs[4], mechs[5], mechs[9], mechs[1], mechs[6]]),
+            # Pair 1: AS7+CPLT+GRF+CN9+JR7 (6388) vs AWS+TDR+WHM+WVR+SHD (6404)
+            ([mechs[8], mechs[5], mechs[10], mechs[1], mechs[6]], [mechs[4], mechs[9], mechs[7], mechs[2], mechs[3]]),
+            # Pair 2: AS7+TDR+SHD+HBK+PNT (6106) vs AWS+CPLT+GRF+CN9+JR7 (6096)
+            ([mechs[8], mechs[9], mechs[3], mechs[0], mechs[11]], [mechs[4], mechs[5], mechs[10], mechs[1], mechs[6]]),
+            # Pair 3: AWS+WHM+GRF+CN9+PNT (5890) vs CPLT+TDR+WVR+SHD+HBK (5940)
+            ([mechs[4], mechs[7], mechs[10], mechs[1], mechs[11]], [mechs[5], mechs[9], mechs[2], mechs[3], mechs[0]]),
+            # Pair 4: AS7+GRF+WVR+CN9+PNT (5984) vs CPLT+TDR+WHM+SHD+JR7 (5972)
+            ([mechs[8], mechs[10], mechs[2], mechs[1], mechs[11]], [mechs[5], mechs[9], mechs[7], mechs[3], mechs[6]]),
+            # Pair 5: AWS+TDR+WVR+HBK+JR7 (5957) vs AS7+WHM+SHD+CN9+PNT (5974)
+            ([mechs[4], mechs[9], mechs[2], mechs[0], mechs[6]], [mechs[8], mechs[7], mechs[3], mechs[1], mechs[11]]),
+        ]
+
+    active_suite: Optional[Tuple[str, ...]] = None
+    if princess_suite == "hard4":
+        active_suite = HARD_PRINCESS_PROFILES
+    elif princess_suite == "varied6" or vary_princess:
+        active_suite = PRINCESS_PROFILES
 
     schedule: List[MatchSpec] = []
     for offset in range(num_matches):
         i = start_match + offset
         pair_num = i // 2
-        profile = (
-            PRINCESS_PROFILES[pair_num % len(PRINCESS_PROFILES)]
-            if vary_princess
-            else princess_profile.upper()
-        )
+        if active_suite is not None:
+            profile = active_suite[pair_num % len(active_suite)]
+            suite_len = len(active_suite)
+        else:
+            profile = princess_profile.upper()
+            suite_len = len(PRINCESS_PROFILES)
         # Decorrelate lance pairs from Princess profiles across cycles
-        pair_idx = (pair_num + pair_num // len(PRINCESS_PROFILES)) % len(pairs)
+        pair_idx = (pair_num + pair_num // suite_len) % len(pairs)
         board_idx = pair_num % len(boards)
         a_team, b_team = pairs[pair_idx]
         if i % 2 == 0:
@@ -264,6 +297,7 @@ def build_match_schedule(
                 p1_mechs=p1,
                 p2_mechs=p2,
                 princess_profile=profile,
+                princess_skill=princess_skill,
             )
         )
     return schedule
@@ -355,8 +389,8 @@ def _build_replay_frame(
         if i < len(positions) and len(positions[i]) == 2:
             ux, uy = int(positions[i][0]), int(positions[i][1])
         else:
-            ux = int(round(u[1] * max(width - 1, 1)))
-            uy = int(round(u[2] * max(height - 1, 1)))
+            ux = int(round(((u[1] + 1.0) * 0.5) * max(width - 1, 1)))
+            uy = int(round(((u[2] + 1.0) * 0.5) * max(height - 1, 1)))
         ang = math.atan2(u[3], u[4])
         facing = int(round(ang / (math.pi / 3.0))) % 6
         s_ang = math.atan2(u[5], u[6])
@@ -926,6 +960,8 @@ def run_single_megamek_match(
         "-princessProfile", spec.princess_profile,
         "-maxRounds", str(max_rounds),
     ]
+    if spec.princess_skill:
+        cmd.extend(["-p2Skill", spec.princess_skill])
     if spec.board_path:
         cmd.extend(["-board", spec.board_path])
     else:
@@ -1036,6 +1072,7 @@ def run_single_megamek_match(
                         "destroyed": bool(em.get("destroyed", False)),
                         "done": bool(em.get("done", False)),
                         "heat": int(em.get("heat", 0)),
+                        "heat_buildup": int(em.get("heat_buildup", 0)),
                         "moved": str(em.get("moved", "MOVE_NONE")),
                         "delta_distance": int(em.get("delta_distance", 0)),
                         "gunnery": int(em.get("gunnery", 4)),
@@ -1259,24 +1296,36 @@ def main() -> None:
     )
     parser.add_argument("--checkpoint", type=Path, required=True, help="Path to .pt checkpoint")
     parser.add_argument("--ensemble-ckpts", type=str, default=None, help="Optional comma-separated extra checkpoints for Product-of-Experts ensemble")
-    parser.add_argument("--preset", choices=["fast", "standard", "extended"], default="fast")
-    parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4], default=2)
+    parser.add_argument("--preset", choices=["fast", "standard", "extended"], default="extended")
+    parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4, 5], default=4)
     parser.add_argument("--matches", type=int, default=6)
     parser.add_argument("--start-match", type=int, default=0, help="Starting global match index for multi-wave gauntlets")
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
-    parser.add_argument("--stochastic", action="store_true", help="Sample stochastically instead of deterministic beam search")
-    parser.add_argument("--beam-width", type=int, default=3, help="Beam search width (1 = greedy, 3 = recommended)")
+    parser.add_argument("--stochastic", action="store_true", help="Sample stochastically instead of deterministic decoding")
+    parser.add_argument("--beam-width", type=int, default=1, help="Beam search width (1 = greedy recommended under DECLARE_FIRE)")
     parser.add_argument(
         "--princess-profile",
         type=str,
         default="DEFAULT",
-        help="Princess BehaviorSettings profile (DEFAULT, RUTHLESS, BERSERK, CAUTIOUS_SNIPER, COHESIVE_LANCE, PIRATE)",
+        help="Princess BehaviorSettings profile (DEFAULT, DEFAULT_HARD, HARD_UTILITY, AGGRESSIVE_SWARM, RUTHLESS, BERSERK, CAUTIOUS_SNIPER, COHESIVE_LANCE, PIRATE)",
+    )
+    parser.add_argument(
+        "--princess-suite",
+        choices=["varied6", "hard4"],
+        default=None,
+        help="Cycle mirrored lance pairs across a profile suite ('varied6' or 'hard4')",
+    )
+    parser.add_argument(
+        "--princess-skill",
+        type=str,
+        default=None,
+        help="Optional Princess pilot skill G/P override (e.g. '3/4' for Veteran stress test; default '4/5')",
     )
     parser.add_argument(
         "--vary-princess",
         action="store_true",
-        help="Cycle mirrored lance pairs across all 6 authentic Princess BehaviorSettings profiles",
+        help="Alias for --princess-suite varied6",
     )
     parser.add_argument("--base-port", type=int, default=24000)
     parser.add_argument("--timeout", type=float, default=240.0, help="Per-match timeout seconds")
@@ -1314,9 +1363,18 @@ def main() -> None:
         args.random_map,
         princess_profile=args.princess_profile,
         vary_princess=args.vary_princess,
+        princess_suite=args.princess_suite,
+        princess_skill=args.princess_skill,
         start_match=args.start_match,
     )
-    prof_desc = "VARIED(6)" if args.vary_princess else args.princess_profile.upper()
+    if args.princess_suite == "hard4":
+        prof_desc = "HARD(4)"
+    elif args.princess_suite == "varied6" or args.vary_princess:
+        prof_desc = "VARIED(6)"
+    else:
+        prof_desc = args.princess_profile.upper()
+    if args.princess_skill:
+        prof_desc += f"[skill={args.princess_skill}]"
     print(
         f"=== Live MegaMek Princess Gauntlet ({args.team_size}v{args.team_size}, {args.matches} matches "
         f"[idx {args.start_match}..{args.start_match + args.matches - 1}], princess={prof_desc}, preset={args.preset}, "

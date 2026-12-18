@@ -151,7 +151,7 @@ def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dic
     ckpt = torch.load(path, map_location=device, weights_only=False)
     agent = MegaMekAgent(
         hidden_dim=int(ckpt.get("hidden_dim", 128)),
-        action_feature_dim=int(ckpt.get("action_feature_dim", 17)),
+        action_feature_dim=int(ckpt.get("action_feature_dim", 18)),
         num_latent_queries=int(ckpt.get("num_latent_queries", 32)),
         hgt_stages=tuple(ckpt.get("hgt_stages", (4, 2))),
         num_heads=int(ckpt.get("num_heads", 4)),

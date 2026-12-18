@@ -8,8 +8,9 @@ use std::f32::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
-use crate::board::{coords_distance, coords_translate, is_in_arc, Board, FiringArc};
+use crate::board::{coords_distance, coords_radian, coords_translate, is_in_arc, Board, FiringArc};
 use crate::combat::calc_weapon_to_hit;
+use crate::heat::movement_heat;
 use crate::los::calculate_los;
 use crate::movement::LegalMove;
 use crate::physical::{calc_physical_to_hit, kick_damage, punch_damage};
@@ -21,12 +22,15 @@ use crate::types::{
 use crate::unit::Unit;
 
 pub const HEX_FEAT_DIM: usize = 16;
-pub const UNIT_FEAT_DIM: usize = 66;
-pub const WEAPON_FEAT_DIM: usize = 14;
+pub const UNIT_FEAT_DIM: usize = 89;
+pub const WEAPON_FEAT_DIM: usize = 21;
 pub const GLOBAL_CTX_DIM: usize = 12;
 pub const ACTION_CONT_OFFSET: usize = 11;
-pub const ACTION_FEAT_DIM: usize = 17;
+pub const ACTION_CONT_DIM: usize = 7;
+pub const ACTION_FEAT_DIM: usize = ACTION_CONT_OFFSET + ACTION_CONT_DIM;
 pub const NUM_EDGE_TYPES: usize = 28;
+pub const LOS_TARGET_ATTR_DIM: usize = 7;
+pub const LOS_THREAT_ATTR_DIM: usize = 4;
 
 /// Canonical 28 bidirectional HGT edge names matching `schema/state_schema.json`.
 pub const EDGE_TYPE_NAMES: [&str; NUM_EDGE_TYPES] = [
@@ -131,7 +135,7 @@ pub enum ActionPayload {
     },
 }
 
-/// Flat row-major v2 heterogeneous `StateGraph` ready for zero-copy NumPy/PyTorch transfer.
+/// Flat row-major canonical heterogeneous `StateGraph` ready for zero-copy NumPy/PyTorch transfer.
 #[derive(Debug, Clone)]
 pub struct StateGraph {
     pub num_hexes: usize,
@@ -139,14 +143,20 @@ pub struct StateGraph {
     pub num_weapons: usize,
     /// Flattened `[num_hexes * 16]`
     pub hex_x: Vec<f32>,
-    /// Flattened `[num_units * 56]`
+    /// Flattened `[num_units * 89]`
     pub unit_x: Vec<f32>,
-    /// Flattened `[num_weapons * 12]`
+    /// Flattened `[num_weapons * 21]`
     pub weapon_x: Vec<f32>,
-    /// `[14]`
+    /// `[12]`
     pub global_context: [f32; GLOBAL_CTX_DIM],
     /// For each of the 28 edge types: `(src_indices, dst_indices)`
     pub edges: [EdgeList; NUM_EDGE_TYPES],
+    /// Flattened `[E_los_target * 7]` SE(2)-invariant relative geometry on `LOSTarget` (edge 25)
+    pub los_target_attr: Vec<f32>,
+    /// Flattened `[E_los_threat * 4]` SE(2)-invariant relative geometry on `LOSThreat` (edge 23)
+    pub los_threat_attr: Vec<f32>,
+    /// Flattened `[E_threat_by_los * 4]` SE(2)-invariant relative geometry on `threatenedByLOS` (edge 24)
+    pub threatened_by_los_attr: Vec<f32>,
     /// Mapping `(unit_idx, local_weapon_idx) -> global weapon node index`
     pub weapon_node_offset: Vec<usize>,
 }
@@ -179,6 +189,26 @@ impl EdgeList {
         for (i, (s, d)) in pairs.into_iter().enumerate() {
             self.src[i] = s;
             self.dst[i] = d;
+        }
+    }
+
+    /// Canonically sort `(src, dst)` together with row-major `attr` of width `attr_dim`.
+    pub fn sort_canonical_with_attr(&mut self, attr: &mut Vec<f32>, attr_dim: usize) {
+        let n = self.src.len();
+        if n <= 1 {
+            return;
+        }
+        debug_assert_eq!(attr.len(), n * attr_dim);
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by_key(|&i| (self.src[i], self.dst[i]));
+        let old_src = self.src.clone();
+        let old_dst = self.dst.clone();
+        let old_attr = attr.clone();
+        for (new_i, &old_i) in order.iter().enumerate() {
+            self.src[new_i] = old_src[old_i];
+            self.dst[new_i] = old_dst[old_i];
+            attr[new_i * attr_dim..(new_i + 1) * attr_dim]
+                .copy_from_slice(&old_attr[old_i * attr_dim..(old_i + 1) * attr_dim]);
         }
     }
 }
@@ -236,7 +266,7 @@ impl ActionTree {
     fn push_node(
         &mut self,
         atype: SubActionType,
-        cont: [f32; 6],
+        cont: [f32; ACTION_CONT_DIM],
         parent_idx: i32,
         next_parent: i32,
         source_unit_idx: i32,
@@ -433,8 +463,8 @@ impl CachedBoardGraph {
                 let min_ex = x.min(w - 1 - x) as f32 / 16.0;
                 let min_ey = y.min(h - 1 - y) as f32 / 17.0;
                 hex_x.extend_from_slice(&[
-                    x as f32 / w_denom,                        // 0: x_norm
-                    y as f32 / h_denom,                        // 1: y_norm
+                    2.0 * (x as f32 / w_denom) - 1.0,          // 0: x_norm (centered [-1, 1])
+                    2.0 * (y as f32 / h_denom) - 1.0,          // 1: y_norm (centered [-1, 1])
                     min_ex,                                    // 2: min_edge_x_phys
                     min_ey,                                    // 3: min_edge_y_phys
                     hx.elev as f32 / 10.0,                     // 4: elevation
@@ -492,7 +522,24 @@ pub fn build_graph_and_action_tree(
         edges[d] = cached_board.hex_adj[d].clone();
     }
 
-    // Populate unit_x (56 dims) and weapon_x (12 dims) + occupies / equips edges
+    // Precompute pending declared weapon heat and arm firing flags per unit for exact intra-round sigma-algebra
+    let mut pending_heat = vec![0i32; num_units];
+    let mut pending_arm_la = vec![false; num_units];
+    let mut pending_arm_ra = vec![false; num_units];
+    for atk in &state.pending_weapon_attacks {
+        if let Some(ai) = state.unit_index(atk.attacker_id) {
+            if let Some(wm) = state.units[ai].weapons.get(atk.weapon_idx) {
+                pending_heat[ai] += wm.kind.spec().heat;
+                if wm.location == Location::LeftArm {
+                    pending_arm_la[ai] = true;
+                } else if wm.location == Location::RightArm {
+                    pending_arm_ra[ai] = true;
+                }
+            }
+        }
+    }
+
+    // Populate unit_x (89 dims) and weapon_x (21 dims) + occupies / equips edges
     let mut total_weapons = 0usize;
     for (ui, u) in state.units.iter().enumerate() {
         weapon_node_offset.push(total_weapons);
@@ -515,8 +562,8 @@ pub fn build_graph_and_action_tree(
 
         let mut ufeat = [0.0f32; UNIT_FEAT_DIM];
         ufeat[0] = if u.player == perspective_player { 1.0 } else { 0.0 };
-        ufeat[1] = u.pos.x as f32 / w_denom;
-        ufeat[2] = u.pos.y as f32 / h_denom;
+        ufeat[1] = 2.0 * (u.pos.x as f32 / w_denom) - 1.0;
+        ufeat[2] = 2.0 * (u.pos.y as f32 / h_denom) - 1.0;
         ufeat[3] = f_rad.sin();
         ufeat[4] = f_rad.cos();
         ufeat[5] = sf_rad.sin();
@@ -580,6 +627,32 @@ pub fn build_graph_and_action_tree(
         for loc in 0..8 {
             ufeat[58 + loc] = expl_dmg[loc].min(200.0) / 200.0;
         }
+        // Absolute remaining armor/internal HP (66..84) + intra-round heat/move/arm-fired (85..88)
+        for loc in 0..8 {
+            ufeat[66 + loc] = (u.armor_front[loc].max(0) as f32).min(75.0) / 50.0;
+        }
+        for r in 0..3 {
+            ufeat[74 + r] = (u.armor_rear[r].max(0) as f32).min(30.0) / 20.0;
+        }
+        for loc in 0..8 {
+            ufeat[77 + loc] = (u.internal[loc].max(0) as f32).min(52.5) / 35.0;
+        }
+        let move_h = movement_heat(u.moved_this_round, u.hexes_moved);
+        let committed_h = (move_h + u.heat_buildup + pending_heat[ui]).max(0) as f32;
+        ufeat[85] = committed_h.min(45.0) / 30.0;
+        ufeat[86] = (u.hexes_moved.min(15) as f32) / 15.0;
+        let la_fired = u.arm_fired_this_round[0]
+            || pending_arm_la[ui]
+            || u.weapons
+                .iter()
+                .any(|w| w.location == Location::LeftArm && w.fired_this_round);
+        let ra_fired = u.arm_fired_this_round[1]
+            || pending_arm_ra[ui]
+            || u.weapons
+                .iter()
+                .any(|w| w.location == Location::RightArm && w.fired_this_round);
+        ufeat[87] = if la_fired { 1.0 } else { 0.0 };
+        ufeat[88] = if ra_fired { 1.0 } else { 0.0 };
         unit_x.extend_from_slice(&ufeat);
 
         if u.is_alive() {
@@ -610,22 +683,25 @@ pub fn build_graph_and_action_tree(
             } else {
                 1.0
             };
-            weapon_x.extend_from_slice(&[
-                spec.min_range as f32 / 24.0,
-                spec.short_range as f32 / 24.0,
-                spec.med_range as f32 / 24.0,
-                spec.long_range as f32 / 24.0,
-                max_dmg / 20.0,
-                if u.weapon_ready(wi) { 1.0 } else { 0.0 },
-                if spec.is_cluster { 1.0 } else { 0.0 },
-                spec.rack_size as f32 / 20.0,
-                ammo_ratio,
-                spec.heat as f32 / 15.0,
-                if spec.is_heat_weapon { 1.0 } else { 0.0 },
-                wm.location.idx() as f32 / 7.0,
-                if wm.rear_mounted { 1.0 } else { 0.0 },
-                tracks_sec,
-            ]);
+            let mut wfeat = [0.0f32; WEAPON_FEAT_DIM];
+            wfeat[0] = spec.min_range as f32 / 24.0;
+            wfeat[1] = spec.short_range as f32 / 24.0;
+            wfeat[2] = spec.med_range as f32 / 24.0;
+            wfeat[3] = spec.long_range as f32 / 24.0;
+            wfeat[4] = max_dmg / 20.0;
+            wfeat[5] = if u.weapon_ready(wi) { 1.0 } else { 0.0 };
+            wfeat[6] = if spec.is_cluster { 1.0 } else { 0.0 };
+            wfeat[7] = spec.rack_size as f32 / 20.0;
+            wfeat[8] = ammo_ratio;
+            wfeat[9] = spec.heat as f32 / 15.0;
+            wfeat[10] = if spec.is_heat_weapon { 1.0 } else { 0.0 };
+            let loc_idx = wm.location.idx();
+            if loc_idx < 8 {
+                wfeat[11 + loc_idx] = 1.0;
+            }
+            wfeat[19] = if wm.rear_mounted { 1.0 } else { 0.0 };
+            wfeat[20] = tracks_sec;
+            weapon_x.extend_from_slice(&wfeat);
             edges[8].push(wnode, ui); // weapon equips unit
             edges[9].push(ui, wnode); // unit equipped_with weapon
         }
@@ -689,11 +765,22 @@ pub fn build_graph_and_action_tree(
         unit_moves[ui] = moves;
     }
 
-    // 25: LOSTarget (unit -> enemy unit with LOS) + 23/24 LOSThreat + 26/27 partialCover
+    // 25: LOSTarget (unit -> enemy unit with LOS + 7-dim SE(2)-invariant edge_attr)
+    // + 23/24 LOSThreat / threatenedByLOS (+ 4-dim SE(2)-invariant edge_attr) + 26/27 partialCover
+    let mut los_target_attr: Vec<f32> = Vec::new();
+    let mut los_threat_attr: Vec<f32> = Vec::new();
+    let mut threatened_by_los_attr: Vec<f32> = Vec::new();
+    let pi_over_3 = std::f64::consts::PI / 3.0;
     for (ui, u) in state.units.iter().enumerate() {
         if !u.is_alive() {
             continue;
         }
+        let u_abs_elev = state
+            .board
+            .get(u.pos)
+            .map(|hx| hx.elev as i32)
+            .unwrap_or(0)
+            + u.elevation;
         for (ti, t) in state.units.iter().enumerate() {
             if !t.is_alive() || u.team == t.team {
                 continue;
@@ -701,6 +788,32 @@ pub fn build_graph_and_action_tree(
             let los = calculate_los(&state.board, u.pos, u.elevation, u.prone, t.pos, t.elevation, t.prone);
             if los.can_see {
                 edges[25].push(ui, ti);
+                let dist = coords_distance(u.pos, t.pos) as f32 / 24.0;
+                let t_abs_elev = state
+                    .board
+                    .get(t.pos)
+                    .map(|hx| hx.elev as i32)
+                    .unwrap_or(0)
+                    + t.elevation;
+                let elev_diff = (u_abs_elev - t_abs_elev) as f32 / 10.0;
+                let los_mod = (los.los_mod_value.clamp(0, 4) as f32) / 4.0;
+                let (sin_atk, cos_atk, sin_def, cos_def) = if u.pos == t.pos {
+                    (0.0f32, 1.0f32, 0.0f32, 1.0f32)
+                } else {
+                    let rel_atk = coords_radian(u.pos, t.pos)
+                        - (u.secondary_facing.as_u8() as f64) * pi_over_3;
+                    let rel_def = coords_radian(t.pos, u.pos)
+                        - (t.facing.as_u8() as f64) * pi_over_3;
+                    (
+                        rel_atk.sin() as f32,
+                        rel_atk.cos() as f32,
+                        rel_def.sin() as f32,
+                        rel_def.cos() as f32,
+                    )
+                };
+                los_target_attr.extend_from_slice(&[
+                    dist, elev_diff, los_mod, sin_atk, cos_atk, sin_def, cos_def,
+                ]);
             }
         }
         // Compute LOSThreat / partialCover against candidate reachable hexes of opposing units
@@ -734,15 +847,23 @@ pub fn build_graph_and_action_tree(
                     if d == 0 || d > max_r {
                         continue;
                     }
-                    let h_elev = state
-                        .board
-                        .get(hc)
+                    let hx_opt = state.board.get(hc);
+                    let h_elev = hx_opt
                         .map(|hx| if hx.water > 0 { -(hx.water as i32) } else { 0 })
                         .unwrap_or(0);
                     let los = calculate_los(&state.board, u.pos, u.elevation, u.prone, hc, h_elev, false);
                     if los.can_see {
+                        let h_abs_elev = hx_opt.map(|hx| hx.elev as i32).unwrap_or(0) + h_elev;
+                        let elev_diff = (u_abs_elev - h_abs_elev) as f32 / 10.0;
+                        let los_mod = (los.los_mod_value.clamp(0, 4) as f32) / 4.0;
+                        let rel_cos = (coords_radian(u.pos, hc)
+                            - (u.facing.as_u8() as f64) * pi_over_3)
+                            .cos() as f32;
+                        let attr4 = [d as f32 / 24.0, elev_diff, los_mod, rel_cos];
                         edges[23].push(ui, hidx as usize); // LOSThreat
+                        los_threat_attr.extend_from_slice(&attr4);
                         edges[24].push(hidx as usize, ui); // threatenedByLOS
+                        threatened_by_los_attr.extend_from_slice(&attr4);
                         if los.target_cover != 0 {
                             edges[26].push(ui, hidx as usize); // partialCover
                             edges[27].push(hidx as usize, ui); // providesCoverAgainst
@@ -767,7 +888,7 @@ pub fn build_graph_and_action_tree(
     let my_left = state.eligible_unit_indices(perspective_player).len() as f32;
     let en_left = state.eligible_unit_indices(1 - perspective_player).len() as f32;
     let global_context = [
-        state.turn_counter as f32 / 50.0,                           // 0: turn_norm
+        (state.turn_counter.min(300) as f32) / 300.0,               // 0: turn_norm (compact [0,1])
         state.round as f32 / 30.0,                                  // 1: round_norm
         phase_id / 2.0,                                             // 2: phase_id_norm
         if state.initiative_winner == perspective_player { 1.0 } else { 0.0 }, // 3: is_init_winner
@@ -781,9 +902,15 @@ pub fn build_graph_and_action_tree(
         h as f32 / 34.0,                                            // 11: board_height_norm
     ];
 
-    // Canonically sort all dynamic edge lists `(src, dst)` for exact element-wise Layer 4 parity
-    for e in edges.iter_mut().skip(6) {
-        e.sort_canonical();
+    // Canonically sort all dynamic edge lists `(src, dst)` (along with edge_attr rows) for exact Layer 4 parity
+    for ei in 6..NUM_EDGE_TYPES {
+        match ei {
+            23 => edges[ei].sort_canonical_with_attr(&mut los_threat_attr, LOS_THREAT_ATTR_DIM),
+            24 => edges[ei]
+                .sort_canonical_with_attr(&mut threatened_by_los_attr, LOS_THREAT_ATTR_DIM),
+            25 => edges[ei].sort_canonical_with_attr(&mut los_target_attr, LOS_TARGET_ATTR_DIM),
+            _ => edges[ei].sort_canonical(),
+        }
     }
 
     let graph = StateGraph {
@@ -795,6 +922,9 @@ pub fn build_graph_and_action_tree(
         weapon_x,
         global_context,
         edges,
+        los_target_attr,
+        los_threat_attr,
+        threatened_by_los_attr,
         weapon_node_offset: weapon_node_offset.clone(),
     };
 
@@ -830,7 +960,7 @@ fn build_action_tree_internal(
         let u = &state.units[ui];
         let u_node = tree.push_node(
             SubActionType::SelectUnit,
-            [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             -1,
             -1, // patched to self right below
             ui as i32,
@@ -858,7 +988,7 @@ fn build_action_tree_internal(
                     // Fallback pass if immobilized unexpectedly
                     tree.push_node(
                         SubActionType::EndOrHoldFire,
-                        [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                         u_node,
                         -2,
                         ui as i32,
@@ -892,6 +1022,7 @@ fn build_action_tree_internal(
                                 if hx.water > 0 { 1.0 } else { 0.0 },
                                 if hx.woods > 0 || hx.water == 1 { 1.0 } else { 0.0 },
                                 best_tmm,
+                                0.0,
                             ],
                             u_node,
                             -1,
@@ -918,6 +1049,7 @@ fn build_action_tree_internal(
                                     (mv.mode as u8) as f32 / 3.0,
                                     mv.tmm as f32 / 5.0,
                                     if mv.psr_risk { 1.0 } else { 0.0 },
+                                    if mv.ends_prone { 1.0 } else { 0.0 },
                                 ],
                                 mh_node,
                                 -2,
@@ -949,7 +1081,7 @@ fn build_action_tree_internal(
                 // Canonical single Hold Fire node directly under SELECT_UNIT (unique path!)
                 tree.push_node(
                     SubActionType::EndOrHoldFire,
-                    [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                     u_node,
                     -2,
                     ui as i32,
@@ -1009,7 +1141,7 @@ fn build_action_tree_internal(
                 }
                 let declare_node = tree.push_node(
                     SubActionType::DeclareFire,
-                    [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                     u_node,
                     -1,
                     ui as i32,
@@ -1027,7 +1159,7 @@ fn build_action_tree_internal(
                 for (tw, twisted, primary_capable) in valid_twists {
                     let tw_node = tree.push_node(
                         SubActionType::TorsoTwist,
-                        [tw as f32, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        [tw as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                         declare_node,
                         -1,
                         ui as i32,
@@ -1142,7 +1274,7 @@ fn build_action_tree_internal(
 
                         tree.push_node(
                             SubActionType::SelectPrimaryTarget,
-                            [n_prim_w / 10.0, max_edmg / 40.0, dist, p_armor, 0.0, 0.0],
+                            [n_prim_w / 10.0, max_edmg / 40.0, dist, p_armor, 0.0, 0.0, 0.0],
                             tw_node,
                             slot_groups[0],
                             ui as i32,
@@ -1197,6 +1329,7 @@ fn build_action_tree_internal(
                                         spec.heat as f32 / 15.0,
                                         ammo_ratio,
                                         if is_rear_arc { 1.0 } else { 0.0 },
+                                        0.0,
                                     ],
                                     cur_g,
                                     nxt_g,
@@ -1219,7 +1352,7 @@ fn build_action_tree_internal(
                             // Weapon skip option (masked out by bijection guard if `is_last_p && shots_on_primary == 0`)
                             tree.push_node(
                                 SubActionType::WeaponSkip,
-                                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                                 cur_g,
                                 nxt_g,
                                 ui as i32,
@@ -1243,7 +1376,7 @@ fn build_action_tree_internal(
             Phase::Physical => {
                 tree.push_node(
                     SubActionType::EndOrHoldFire,
-                    [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [phase_norm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                     u_node,
                     -2,
                     ui as i32,
@@ -1301,7 +1434,7 @@ fn build_action_tree_internal(
                         enemy.total_armor() as f32 / enemy.max_total_armor().max(1) as f32;
                     let pt_node = tree.push_node(
                         SubActionType::SelectPhysicalTarget,
-                        [armor_r, if enemy.prone { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0],
+                        [armor_r, if enemy.prone { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0, 0.0],
                         u_node,
                         -1,
                         ui as i32,
@@ -1336,6 +1469,7 @@ fn build_action_tree_internal(
                                 atk_type_norm,
                                 edmg / 20.0,
                                 if self_psr { 1.0 } else { 0.0 },
+                                0.0,
                                 0.0,
                                 0.0,
                             ],

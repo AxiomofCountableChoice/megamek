@@ -87,18 +87,18 @@ def train_stage1_vs_bot(
     bc_warmup_updates: int = 0,
     bc_decay_updates: int = 60,
     bv_weight: float = 0.15,
-    kill_weight: float = 0.60,
+    bv_weight_final: Optional[float] = None,
+    kill_weight: float = 0.50,
+    kill_weight_final: Optional[float] = None,
     psi_prob: float = 0.25,
     bot_temperature: float = 0.0,
     bot_profile: str = "princess_varied",
     eval_every: int = 50,
     eval_matches: int = 64,
     eval_zero_shot_4v4: bool = False,
+    eval_5v5: bool = False,
     critic_warmup_updates: int = 0,
-    vtrace_epochs: int = 1,
-    trace_lambda: float = 1.0,
-    ppo_clip: float = 0.0,
-    target_kl: float = 0.0,
+    trace_lambda: float = 0.95,
     rollout_temperature: float = 1.0,
     normalize_adv: bool = True,
     envs_per_step: int = 0,
@@ -112,8 +112,8 @@ def train_stage1_vs_bot(
 ) -> Dict[str, Any]:
     """
     Stage 1 Stationary-MDP RL training against the native Rust tactical heuristic bot using
-    Exact Macro-Level IMPALA V-Trace (`ppo_clip=0.0` default; opt-in macro-PPO clip + k3 KL
-    guard for multi-epoch sync rollouts), optional annealed BC co-training, and in-memory PSI.
+    Pure 1-Pass Exact Macro-Level IMPALA V-Trace (zero PPO clipping), smooth Lanchester
+    `kill_weight` + `bv_weight` annealing -> `0.0`, optional BC co-training, and in-memory PSI.
     """
     import rust_sim  # type: ignore
 
@@ -145,13 +145,22 @@ def train_stage1_vs_bot(
     t_start = time.perf_counter()
     total_env_steps = 0
 
+    bv_final = bv_weight if bv_weight_final is None else float(bv_weight_final)
+    kill_final = kill_weight if kill_weight_final is None else float(kill_weight_final)
     use_amp = device.type == "cuda"
     for upd in range(1, total_updates + 1):
+        decay_u = max(1, total_updates - 1)
+        cur_bv_w = compute_annealed_weight(upd - 1, bv_weight, bv_final, 0, decay_u, "linear")
+        cur_kill_w = compute_annealed_weight(upd - 1, kill_weight, kill_final, 0, decay_u, "linear")
+        vec.set_shaping_weights(cur_bv_w, cur_kill_w)
+
         # 1. Collect fresh unroll of length T across N parallel envs
         agent.eval()
         traj_obs: List[List[Dict[str, Any]]] = []
         traj_paths: List[List[List[int]]] = []
         traj_mu_lps: List[torch.Tensor] = []
+        traj_mu_step_lps: List[List[List[float]]] = []
+        traj_v_roll: List[torch.Tensor] = []
         traj_rewards: List[torch.Tensor] = []
         traj_dones: List[torch.Tensor] = []
 
@@ -161,8 +170,11 @@ def train_stage1_vs_bot(
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
             for _t in range(unroll_length):
                 batch_t = collate_rust_obs_batch(obs_list, device=device)
-                paths, mu_lps, _vp = agent.act_batch(
-                    batch_t, deterministic=False, temperature=rollout_temperature
+                paths, mu_lps, vp_roll, mu_step_lps = agent.act_batch(
+                    batch_t,
+                    deterministic=False,
+                    temperature=rollout_temperature,
+                    return_step_log_probs=True,
                 )
                 next_obs, rews_np, dones_np, winners = vec.step_batch_vs_bot(
                     paths, policy_sides, bot_temperature
@@ -171,6 +183,8 @@ def train_stage1_vs_bot(
                 traj_obs.append(obs_list)
                 traj_paths.append(paths)
                 traj_mu_lps.append(mu_lps.detach().float())
+                traj_mu_step_lps.append(mu_step_lps)
+                traj_v_roll.append(vp_roll.detach().float())
                 traj_rewards.append(torch.from_numpy(rews_np).to(device=device, dtype=torch.float32))
                 traj_dones.append(torch.from_numpy(dones_np).to(device=device, dtype=torch.float32))
 
@@ -202,10 +216,28 @@ def train_stage1_vs_bot(
         )
 
         mu_lp_tn = torch.stack(traj_mu_lps, dim=0)
+        v_roll_tn = torch.stack(traj_v_roll, dim=0)
         rew_tn = torch.stack(traj_rewards, dim=0)
         done_tn = torch.stack(traj_dones, dim=0)
 
-        n_passes = 1 if in_critic_warmup else max(1, vtrace_epochs)
+        # Compute full-unroll (T*N) advantage mean/std to prevent per-chunk sign/variance inversion
+        global_adv_stats = None
+        if normalize_adv and num_envs > 1:
+            with torch.no_grad():
+                vt_full = compute_macro_vtrace(
+                    pi_log_probs=mu_lp_tn,
+                    mu_log_probs=mu_lp_tn,
+                    rewards=rew_tn,
+                    dones=done_tn,
+                    v_preds=v_roll_tn,
+                    v_boot_preds=v_boot_preds,
+                    gamma=gamma,
+                    trace_lambda=trace_lambda,
+                    normalize_adv=False,
+                )
+                adv_full = vt_full["advantages"]
+                global_adv_stats = (adv_full.mean(), adv_full.std(unbiased=False))
+
         chunk_n = num_envs if (envs_per_step <= 0 or envs_per_step >= num_envs) else envs_per_step
         bc_loss_val = 0.0
         grad_norm = 0.0
@@ -219,138 +251,95 @@ def train_stage1_vs_bot(
         }
         n_opt_steps = 0
 
-        precollated_chunks = None
-        if accum_chunks and n_passes > 1:
-            precollated_chunks = []
-            for e_start in range(0, num_envs, chunk_n):
-                e_ids = list(range(e_start, min(e_start + chunk_n, num_envs)))
-                c_obs = [traj_obs[t][i] for t in range(unroll_length) for i in e_ids]
-                c_paths = [traj_paths[t][i] for t in range(unroll_length) for i in e_ids]
-                mbs = [
-                    collate_rust_obs_batch(
-                        c_obs[s : s + microbatch_size],
-                        y_sequences=c_paths[s : s + microbatch_size],
-                        device=device,
+        # Canonical Pure 1-Pass Macro-Level IMPALA V-Trace (consume each rollout strictly once)
+        env_order = list(range(num_envs))
+        if chunk_n < num_envs:
+            rng.shuffle(env_order)
+
+        n_chunks = (num_envs + chunk_n - 1) // chunk_n
+        if accum_chunks:
+            optimizer.zero_grad(set_to_none=True)
+
+        for e_start in range(0, num_envs, chunk_n):
+            e_ids = env_order[e_start : e_start + chunk_n]
+            e_idx_t = torch.tensor(e_ids, dtype=torch.long, device=device)
+            cn = len(e_ids)
+            pi_lp_parts = []
+            ent_parts = []
+            v_pred_parts = []
+
+            c_obs = [traj_obs[t][i] for t in range(unroll_length) for i in e_ids]
+            c_paths = [traj_paths[t][i] for t in range(unroll_length) for i in e_ids]
+            c_mu_step_lps = [traj_mu_step_lps[t][i] for t in range(unroll_length) for i in e_ids]
+            for s in range(0, len(c_obs), microbatch_size):
+                mb = collate_rust_obs_batch(
+                    c_obs[s : s + microbatch_size],
+                    y_sequences=c_paths[s : s + microbatch_size],
+                    device=device,
+                )
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    pi_lp_m, ent_m, v_pred_m, _c_m, _st_m = agent.evaluate_actions(
+                        mb,
+                        mu_step_log_probs=c_mu_step_lps[s : s + microbatch_size],
                     )
-                    for s in range(0, len(c_obs), microbatch_size)
-                ]
-                precollated_chunks.append((e_ids, torch.tensor(e_ids, dtype=torch.long, device=device), mbs))
+                pi_lp_parts.append(pi_lp_m.float())
+                ent_parts.append(ent_m.float())
+                v_pred_parts.append(v_pred_m.float())
 
-        for _pass in range(n_passes):
-            env_order = list(range(num_envs))
-            if chunk_n < num_envs and precollated_chunks is None:
-                rng.shuffle(env_order)
+            pi_lp_tn = torch.cat(pi_lp_parts, dim=0).view(unroll_length, cn)
+            ent_tn = torch.cat(ent_parts, dim=0).view(unroll_length, cn)
+            v_preds_tn = torch.cat(v_pred_parts, dim=0).view(unroll_length, cn)
 
-            n_chunks = (num_envs + chunk_n - 1) // chunk_n
-            if accum_chunks:
-                optimizer.zero_grad(set_to_none=True)
-
-            pass_kl_sum = 0.0
-            pass_chunks = 0
-            chunk_iter = (
-                precollated_chunks
-                if precollated_chunks is not None
-                else [
-                    (
-                        env_order[e_start : e_start + chunk_n],
-                        torch.tensor(env_order[e_start : e_start + chunk_n], dtype=torch.long, device=device),
-                        None,
-                    )
-                    for e_start in range(0, num_envs, chunk_n)
-                ]
+            vt = compute_macro_vtrace(
+                pi_log_probs=pi_lp_tn,
+                mu_log_probs=mu_lp_tn[:, e_idx_t],
+                rewards=rew_tn[:, e_idx_t],
+                dones=done_tn[:, e_idx_t],
+                v_preds=v_preds_tn,
+                v_boot_preds=v_boot_preds[e_idx_t],
+                gamma=gamma,
+                trace_lambda=trace_lambda,
+                entropy=ent_tn,
+                entropy_coef=entropy_coef,
+                critic_coef=critic_coef,
+                normalize_adv=normalize_adv,
+                adv_stats=global_adv_stats,
             )
 
-            for e_ids, e_idx_t, cached_mbs in chunk_iter:
-                cn = len(e_ids)
-                pi_lp_parts = []
-                ent_parts = []
-                v_pred_parts = []
-
-                if cached_mbs is not None:
-                    mb_iter = cached_mbs
-                else:
-                    c_obs = [traj_obs[t][i] for t in range(unroll_length) for i in e_ids]
-                    c_paths = [traj_paths[t][i] for t in range(unroll_length) for i in e_ids]
-                    mb_iter = [
-                        collate_rust_obs_batch(
-                            c_obs[s : s + microbatch_size],
-                            y_sequences=c_paths[s : s + microbatch_size],
-                            device=device,
-                        )
-                        for s in range(0, len(c_obs), microbatch_size)
-                    ]
-
-                for mb in mb_iter:
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                        pi_lp_m, ent_m, v_pred_m, _c_m, _st_m = agent.evaluate_actions(mb)
-                    pi_lp_parts.append(pi_lp_m.float())
-                    ent_parts.append(ent_m.float())
-                    v_pred_parts.append(v_pred_m.float())
-
-                pi_lp_tn = torch.cat(pi_lp_parts, dim=0).view(unroll_length, cn)
-                ent_tn = torch.cat(ent_parts, dim=0).view(unroll_length, cn)
-                v_preds_tn = torch.cat(v_pred_parts, dim=0).view(unroll_length, cn)
-
-                vt = compute_macro_vtrace(
-                    pi_log_probs=pi_lp_tn,
-                    mu_log_probs=mu_lp_tn[:, e_idx_t],
-                    rewards=rew_tn[:, e_idx_t],
-                    dones=done_tn[:, e_idx_t],
-                    v_preds=v_preds_tn,
-                    v_boot_preds=v_boot_preds[e_idx_t],
-                    gamma=gamma,
-                    trace_lambda=trace_lambda,
-                    ppo_clip=ppo_clip,
-                    entropy=ent_tn,
-                    entropy_coef=entropy_coef,
-                    critic_coef=critic_coef,
-                    normalize_adv=normalize_adv,
+            total_loss = vt["critic_loss"] if in_critic_warmup else vt["total_rl_loss"]
+            if not in_critic_warmup and bc_buffer and lam_bc > 1e-5:
+                k_bc = min(len(bc_buffer), microbatch_size)
+                bc_picks = rng.sample(bc_buffer, k_bc)
+                bc_batch = collate_rust_obs_batch(
+                    [x.obs for x in bc_picks],
+                    y_sequences=[x.path for x in bc_picks],
+                    device=device,
                 )
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    bc_lp, _, _, _, bc_steps = agent.evaluate_actions(bc_batch)
+                bc_loss = -bc_lp.float().sum() / bc_steps.float().sum().clamp(min=1.0)
+                total_loss = total_loss + lam_bc * bc_loss
+                bc_loss_val = float(bc_loss.item())
 
-                total_loss = vt["critic_loss"] if in_critic_warmup else vt["total_rl_loss"]
-                if not in_critic_warmup and bc_buffer and lam_bc > 1e-5:
-                    k_bc = min(len(bc_buffer), microbatch_size)
-                    bc_picks = rng.sample(bc_buffer, k_bc)
-                    bc_batch = collate_rust_obs_batch(
-                        [x.obs for x in bc_picks],
-                        y_sequences=[x.path for x in bc_picks],
-                        device=device,
-                    )
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                        bc_lp, _, _, _, bc_steps = agent.evaluate_actions(bc_batch)
-                    bc_loss = -bc_lp.float().sum() / bc_steps.float().sum().clamp(min=1.0)
-                    total_loss = total_loss + lam_bc * bc_loss
-                    bc_loss_val = float(bc_loss.item())
-
-                if accum_chunks:
-                    (total_loss / float(n_chunks)).backward()
-                else:
-                    optimizer.zero_grad(set_to_none=True)
-                    total_loss.backward()
-                    grad_norm = float(torch.nn.utils.clip_grad_norm_(agent.parameters(), 0.5).item())
-                    optimizer.step()
-
-                kl_val = float(vt["approx_kl"].item())
-                pass_kl_sum += kl_val
-                pass_chunks += 1
-                vt_accum["actor_loss"] += float(vt["actor_loss"].item())
-                vt_accum["critic_loss"] += float(vt["critic_loss"].item())
-                vt_accum["entropy_mean"] += float(vt["entropy_mean"].item())
-                vt_accum["rho_mean"] += float(vt["rho_mean"].item())
-                vt_accum["rho_p10"] += float(vt["rho_p10"].item())
-                vt_accum["approx_kl"] += kl_val
-                n_opt_steps += 1
-
-            pass_kl = pass_kl_sum / max(pass_chunks, 1)
-            if target_kl > 0.0 and _pass > 0 and pass_kl > target_kl * 1.5:
-                if accum_chunks:
-                    optimizer.zero_grad(set_to_none=True)
-                break
             if accum_chunks:
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(agent.parameters(), 1.5).item())
+                (total_loss / float(n_chunks)).backward()
+            else:
+                optimizer.zero_grad(set_to_none=True)
+                total_loss.backward()
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(agent.parameters(), 0.5).item())
                 optimizer.step()
-            if target_kl > 0.0 and _pass > 0 and pass_kl > target_kl:
-                break
+
+            vt_accum["actor_loss"] += float(vt["actor_loss"].item())
+            vt_accum["critic_loss"] += float(vt["critic_loss"].item())
+            vt_accum["entropy_mean"] += float(vt["entropy_mean"].item())
+            vt_accum["rho_mean"] += float(vt["rho_mean"].item())
+            vt_accum["rho_p10"] += float(vt["rho_p10"].item())
+            vt_accum["approx_kl"] += float(vt["approx_kl"].item())
+            n_opt_steps += 1
+
+        if accum_chunks:
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(agent.parameters(), 1.0).item())
+            optimizer.step()
 
         if not in_critic_warmup:
             scheduler.step()
@@ -363,6 +352,8 @@ def train_stage1_vs_bot(
             "update": float(upd),
             "env_steps": float(total_env_steps),
             "sps": sps,
+            "bv_w": cur_bv_w,
+            "kill_w": cur_kill_w,
             "actor_loss": vt_accum["actor_loss"] * inv_steps,
             "critic_loss": vt_accum["critic_loss"] * inv_steps,
             "bc_loss": bc_loss_val,
@@ -389,10 +380,10 @@ def train_stage1_vs_bot(
 
         if upd == 1 or upd % max(1, eval_every // 2) == 0 or upd == total_updates:
             print(
-                f"[Stage1 upd {upd:4d}/{total_updates}] steps={total_env_steps:7d} ({sps:6.0f} sps) | "
-                f"L_act={metrics['actor_loss']:+.3f} L_crit={metrics['critic_loss']:.3f} "
-                f"L_bc={bc_loss_val:.3f}(w={lam_bc:.2f}) | H={metrics['entropy']:.2f} "
-                f"rho={metrics['rho_mean']:.3f}(p10={metrics['rho_p10']:.3f},kl={metrics['approx_kl']:.4f}) "
+                f"[Stage1 upd {upd:4d}/{total_updates}] steps={total_env_steps:7d} ({sps:6.0f} sps) "
+                f"bv={cur_bv_w:.2f} kill={cur_kill_w:.2f} | "
+                f"L_act={metrics['actor_loss']:+.3f} L_crit={metrics['critic_loss']:.3f} | "
+                f"H={metrics['entropy']:.2f} rho={metrics['rho_mean']:.3f}(p10={metrics['rho_p10']:.3f}) "
                 f"||w||={w_norm:.1f} | rollWR={metrics['roll_win_rate']:.2%}",
                 flush=True,
             )
@@ -425,12 +416,28 @@ def train_stage1_vs_bot(
                     device=device,
                     deterministic=True,
                     bot_temperature=0.0,
-                    bot_profile=bot_profile,
+                    bot_profile="princess",
                     seed=9444,
                     max_rounds=max_rounds,
                 )
-                metrics["eval_zs4v4_win_rate"] = ev4["win_rate"]
-                zs_str = f" | [Read-Only ZS-4v4={ev4['win_rate']:.1%}]"
+                metrics["eval_4v4_default"] = ev4["win_rate"]
+                zs_str += f" | [4v4-DEF={ev4['win_rate']:.1%}]"
+            if eval_5v5:
+                ev5 = evaluate_vs_rust_bot(
+                    agent,
+                    board_paths,
+                    mech_paths,
+                    num_matches=min(eval_matches, 64),
+                    team_size=5,
+                    device=device,
+                    deterministic=True,
+                    bot_temperature=0.0,
+                    bot_profile="hard_tactical",
+                    seed=9555,
+                    max_rounds=max_rounds,
+                )
+                metrics["eval_5v5_hard"] = ev5["win_rate"]
+                zs_str += f" | [5v5-HARD={ev5['win_rate']:.1%}]"
             if writer is not None:
                 writer.add_scalar("Eval/WinRate_vs_Bot", ev["win_rate"], upd)
                 writer.add_scalar("Eval/ScoreRate_vs_Bot", ev["score_rate"], upd)
@@ -569,14 +576,12 @@ def train_stage2_league(
     opponent_switch_every: int = 6,
     snapshot_every: int = 30,
     critic_warmup_updates: int = 0,
-    vtrace_epochs: int = 1,
-    trace_lambda: float = 1.0,
-    ppo_clip: float = 0.0,
-    target_kl: float = 0.0,
+    trace_lambda: float = 0.95,
     normalize_adv: bool = True,
     eval_every: int = 0,
     eval_matches: int = 64,
     eval_zero_shot_4v4: bool = False,
+    eval_5v5: bool = False,
     checkpoint_path: Optional[Path] = None,
     resume_opt_state: Optional[Dict[str, Any]] = None,
     const_lr: bool = False,
@@ -647,6 +652,8 @@ def train_stage2_league(
         per_env_obs: List[List[Dict[str, Any]]] = [[] for _ in range(num_envs)]
         per_env_paths: List[List[List[int]]] = [[] for _ in range(num_envs)]
         per_env_lps: List[List[float]] = [[] for _ in range(num_envs)]
+        per_env_step_lps: List[List[List[float]]] = [[] for _ in range(num_envs)]
+        per_env_vps: List[List[float]] = [[] for _ in range(num_envs)]
         per_env_rews: List[List[float]] = [[] for _ in range(num_envs)]
         per_env_dones: List[List[float]] = [[] for _ in range(num_envs)]
         boot_obs: List[Optional[Dict[str, Any]]] = [None for _ in range(num_envs)]
@@ -676,13 +683,19 @@ def train_stage2_league(
 
                 chosen_paths: List[Optional[List[int]]] = [None] * num_envs
                 chosen_lps: Dict[int, float] = {}
+                chosen_step_lps: Dict[int, List[float]] = {}
+                chosen_vps: Dict[int, float] = {}
 
                 if main_idx:
                     b_main = collate_rust_obs_batch([obs_list[i] for i in main_idx], device=device)
-                    p_m, lp_m, _ = agent.act_batch(b_main, deterministic=False)
+                    p_m, lp_m, vp_m, slp_m = agent.act_batch(
+                        b_main, deterministic=False, return_step_log_probs=True
+                    )
                     for k, ei in enumerate(main_idx):
                         chosen_paths[ei] = p_m[k]
                         chosen_lps[ei] = float(lp_m[k].item())
+                        chosen_step_lps[ei] = slp_m[k]
+                        chosen_vps[ei] = float(vp_m[k].item())
 
                 if opp_idx:
                     if active_opp.is_rust_bot:
@@ -711,6 +724,8 @@ def train_stage2_league(
                         per_env_obs[i].append(obs_list[i])
                         per_env_paths[i].append(chosen_paths[i])  # type: ignore
                         per_env_lps[i].append(chosen_lps[i])
+                        per_env_step_lps[i].append(chosen_step_lps[i])
+                        per_env_vps[i].append(chosen_vps[i])
                         per_env_rews[i].append(r_main)
                         per_env_dones[i].append(1.0 if is_done else 0.0)
                         total_env_steps += 1
@@ -758,6 +773,11 @@ def train_stage2_league(
             dtype=torch.float32,
             device=device,
         )
+        vp_roll_all = torch.tensor(
+            [[per_env_vps[i][t] for i in range(num_envs)] for t in range(min_t)],
+            dtype=torch.float32,
+            device=device,
+        )
         rew_all = torch.tensor(
             [[per_env_rews[i][t] for i in range(num_envs)] for t in range(min_t)],
             dtype=torch.float32,
@@ -769,91 +789,100 @@ def train_stage2_league(
             device=device,
         )
 
+        global_adv_stats_l = None
+        if normalize_adv and num_envs > 1:
+            with torch.no_grad():
+                vt_full_l = compute_macro_vtrace(
+                    pi_log_probs=mu_all,
+                    mu_log_probs=mu_all,
+                    rewards=rew_all,
+                    dones=done_all,
+                    v_preds=vp_roll_all,
+                    v_boot_preds=v_boot_preds,
+                    gamma=gamma,
+                    trace_lambda=trace_lambda,
+                    normalize_adv=False,
+                )
+                adv_full_l = vt_full_l["advantages"]
+                global_adv_stats_l = (adv_full_l.mean(), adv_full_l.std(unbiased=False))
+
         chunk_n = num_envs if (envs_per_step <= 0 or envs_per_step >= num_envs) else envs_per_step
         env_order = list(range(num_envs))
-        n_passes_l = 1 if in_critic_warmup else max(1, vtrace_epochs)
         vt_accum = {"actor": 0.0, "critic": 0.0, "ent": 0.0, "rho": 0.0, "rho_p10": 0.0, "kl": 0.0}
         n_opt = 0
 
-        for _pass_l in range(n_passes_l):
-            if chunk_n < num_envs:
-                rng.shuffle(env_order)
-            n_chunks_l = (num_envs + chunk_n - 1) // chunk_n
-            if accum_chunks:
-                optimizer.zero_grad(set_to_none=True)
-            pass_kl_sum = 0.0
-            pass_chunks = 0
-            for e_start in range(0, num_envs, chunk_n):
-                e_ids = env_order[e_start : e_start + chunk_n]
-                cn = len(e_ids)
-                e_idx_t = torch.tensor(e_ids, dtype=torch.long, device=device)
+        # Canonical Pure 1-Pass Macro-Level IMPALA V-Trace
+        if chunk_n < num_envs:
+            rng.shuffle(env_order)
+        n_chunks_l = (num_envs + chunk_n - 1) // chunk_n
+        if accum_chunks:
+            optimizer.zero_grad(set_to_none=True)
 
-                c_obs = [per_env_obs[i][t] for t in range(min_t) for i in e_ids]
-                c_paths = [per_env_paths[i][t] for t in range(min_t) for i in e_ids]
+        for e_start in range(0, num_envs, chunk_n):
+            e_ids = env_order[e_start : e_start + chunk_n]
+            cn = len(e_ids)
+            e_idx_t = torch.tensor(e_ids, dtype=torch.long, device=device)
 
-                pi_parts, ent_parts, vp_parts = [], [], []
-                for s in range(0, len(c_obs), microbatch_size):
-                    mb = collate_rust_obs_batch(
-                        c_obs[s : s + microbatch_size],
-                        y_sequences=c_paths[s : s + microbatch_size],
-                        device=device,
-                    )
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                        plp, ent, vp, _, _ = agent.evaluate_actions(mb)
-                    pi_parts.append(plp.float())
-                    ent_parts.append(ent.float())
-                    vp_parts.append(vp.float())
+            c_obs = [per_env_obs[i][t] for t in range(min_t) for i in e_ids]
+            c_paths = [per_env_paths[i][t] for t in range(min_t) for i in e_ids]
+            c_mu_step_lps = [per_env_step_lps[i][t] for t in range(min_t) for i in e_ids]
 
-                pi_tn = torch.cat(pi_parts, dim=0).view(min_t, cn)
-                ent_tn = torch.cat(ent_parts, dim=0).view(min_t, cn)
-                vp_tn = torch.cat(vp_parts, dim=0).view(min_t, cn)
-
-                vt = compute_macro_vtrace(
-                    pi_log_probs=pi_tn,
-                    mu_log_probs=mu_all[:, e_idx_t],
-                    rewards=rew_all[:, e_idx_t],
-                    dones=done_all[:, e_idx_t],
-                    v_preds=vp_tn,
-                    v_boot_preds=v_boot_preds[e_idx_t],
-                    gamma=gamma,
-                    trace_lambda=trace_lambda,
-                    ppo_clip=ppo_clip,
-                    entropy=ent_tn,
-                    entropy_coef=entropy_coef,
-                    critic_coef=critic_coef,
-                    normalize_adv=normalize_adv,
+            pi_parts, ent_parts, vp_parts = [], [], []
+            for s in range(0, len(c_obs), microbatch_size):
+                mb = collate_rust_obs_batch(
+                    c_obs[s : s + microbatch_size],
+                    y_sequences=c_paths[s : s + microbatch_size],
+                    device=device,
                 )
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    plp, ent, vp, _, _ = agent.evaluate_actions(
+                        mb,
+                        mu_step_log_probs=c_mu_step_lps[s : s + microbatch_size],
+                    )
+                pi_parts.append(plp.float())
+                ent_parts.append(ent.float())
+                vp_parts.append(vp.float())
 
-                loss = vt["critic_loss"] if in_critic_warmup else vt["total_rl_loss"]
-                if accum_chunks:
-                    (loss / float(n_chunks_l)).backward()
-                else:
-                    optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(agent.parameters(), 0.5)
-                    optimizer.step()
+            pi_tn = torch.cat(pi_parts, dim=0).view(min_t, cn)
+            ent_tn = torch.cat(ent_parts, dim=0).view(min_t, cn)
+            vp_tn = torch.cat(vp_parts, dim=0).view(min_t, cn)
 
-                kl_val = float(vt["approx_kl"].item())
-                pass_kl_sum += kl_val
-                pass_chunks += 1
-                vt_accum["actor"] += float(vt["actor_loss"].item())
-                vt_accum["critic"] += float(vt["critic_loss"].item())
-                vt_accum["ent"] += float(vt["entropy_mean"].item())
-                vt_accum["rho"] += float(vt["rho_mean"].item())
-                vt_accum["rho_p10"] += float(vt["rho_p10"].item())
-                vt_accum["kl"] += kl_val
-                n_opt += 1
+            vt = compute_macro_vtrace(
+                pi_log_probs=pi_tn,
+                mu_log_probs=mu_all[:, e_idx_t],
+                rewards=rew_all[:, e_idx_t],
+                dones=done_all[:, e_idx_t],
+                v_preds=vp_tn,
+                v_boot_preds=v_boot_preds[e_idx_t],
+                gamma=gamma,
+                trace_lambda=trace_lambda,
+                entropy=ent_tn,
+                entropy_coef=entropy_coef,
+                critic_coef=critic_coef,
+                normalize_adv=normalize_adv,
+                adv_stats=global_adv_stats_l,
+            )
 
-            pass_kl = pass_kl_sum / max(pass_chunks, 1)
-            if target_kl > 0.0 and _pass_l > 0 and pass_kl > target_kl * 1.5:
-                if accum_chunks:
-                    optimizer.zero_grad(set_to_none=True)
-                break
+            loss = vt["critic_loss"] if in_critic_warmup else vt["total_rl_loss"]
             if accum_chunks:
-                torch.nn.utils.clip_grad_norm_(agent.parameters(), 1.0)
+                (loss / float(n_chunks_l)).backward()
+            else:
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(agent.parameters(), 0.5)
                 optimizer.step()
-            if target_kl > 0.0 and _pass_l > 0 and pass_kl > target_kl:
-                break
+
+            vt_accum["actor"] += float(vt["actor_loss"].item())
+            vt_accum["critic"] += float(vt["critic_loss"].item())
+            vt_accum["ent"] += float(vt["entropy_mean"].item())
+            vt_accum["rho"] += float(vt["rho_mean"].item())
+            vt_accum["rho_p10"] += float(vt["rho_p10"].item())
+            vt_accum["kl"] += float(vt["approx_kl"].item())
+            n_opt += 1
+
+        if accum_chunks:
+            torch.nn.utils.clip_grad_norm_(agent.parameters(), 1.0)
+            optimizer.step()
 
         if not in_critic_warmup:
             scheduler.step()

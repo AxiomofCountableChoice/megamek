@@ -2,10 +2,9 @@
 """
 Stage 1 (Stationary MDP vs. Rust Bot) & Stage 2 (Self-Play Elo League) RL CLI.
 
-Uses purely model-free Exact Macro-Level IMPALA V-Trace (`--ppo-clip 0.0` default;
-opt-in `--ppo-clip` + `--target-kl` for sync multi-epoch runs), zero-sum Lanchester
-`kill_weight` + `bv_weight` annealing -> `0.0`, and lean `AttentionPooledCritic`.
-Supports arbitrary `1v1..4v4+` team sizes directly in native `rust-sim`.
+Uses purely model-free Pure 1-Pass Exact Macro-Level IMPALA V-Trace (zero PPO clipping),
+zero-sum Lanchester `kill_weight` + `bv_weight` annealing -> `0.0`, and lean `AttentionPooledCritic`.
+Supports arbitrary `1v1..5v5+` team sizes directly in native `rust-sim`.
 """
 
 from __future__ import annotations
@@ -63,15 +62,18 @@ def main() -> None:
     parser.add_argument("--entropy-coef", type=float, default=0.001)
     parser.add_argument("--critic-coef", type=float, default=0.5)
     parser.add_argument("--critic-warmup-updates", type=int, default=0)
-    parser.add_argument("--vtrace-epochs", type=int, default=1)
-    parser.add_argument("--trace-lambda", type=float, default=1.0)
-    parser.add_argument("--ppo-clip", type=float, default=0.0, help="Opt-in macro-PPO clip epsilon for sync multi-epoch runs (0.0 = Pure IMPALA)")
-    parser.add_argument("--target-kl", type=float, default=0.0, help="Opt-in Schulman k3 KL early-stop threshold per rollout")
+    parser.add_argument("--trace-lambda", type=float, default=0.95)
     parser.add_argument("--rollout-temp", type=float, default=1.0)
     parser.add_argument("--normalize-adv", action="store_true")
-    parser.add_argument("--bot-profile", choices=["princess", "princess_varied", "legacy"], default="princess_varied")
-    parser.add_argument("--bv-weight", type=float, default=0.10, help="Stage 1 surviving-BV shaping weight")
-    parser.add_argument("--kill-weight", type=float, default=0.60, help="Stage 1 Lanchester unit-destruction BV shaping weight")
+    parser.add_argument(
+        "--bot-profile",
+        choices=["princess", "hard_tactical", "princess_varied", "legacy"],
+        default="princess_varied",
+    )
+    parser.add_argument("--bv-weight", type=float, default=0.15, help="Stage 1 initial surviving-BV shaping weight")
+    parser.add_argument("--bv-weight-final", type=float, default=None, help="Stage 1 final surviving-BV shaping weight (defaults to --bv-weight)")
+    parser.add_argument("--kill-weight", type=float, default=0.50, help="Stage 1 initial Lanchester unit-destruction BV shaping weight")
+    parser.add_argument("--kill-weight-final", type=float, default=None, help="Stage 1 final Lanchester kill weight (defaults to --kill-weight)")
     parser.add_argument("--bv-init", type=float, default=0.10, help="Stage 2 initial BV shaping weight (anneals to --bv-final)")
     parser.add_argument("--bv-final", type=float, default=0.0, help="Stage 2 final BV shaping weight")
     parser.add_argument("--kill-init", type=float, default=0.40, help="Stage 2 initial Lanchester kill weight (anneals to --kill-final)")
@@ -87,6 +89,7 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=40)
     parser.add_argument("--eval-matches", type=int, default=64)
     parser.add_argument("--eval-zero-shot-4v4", action="store_true")
+    parser.add_argument("--eval-5v5", action="store_true")
     parser.add_argument("--checkpoint", type=Path, default=SCRIPT_DIR / "model_objects" / "rl_agent.pt")
     parser.add_argument("--load", type=Path, default=None)
     parser.add_argument("--log-dir", type=Path, default=None)
@@ -122,7 +125,7 @@ def main() -> None:
     print(
         f"train_rl | device={device} | stage={args.stage} | {ts_desc} | preset={args.preset} | "
         f"bot={args.bot_profile} | params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
-        f"ppo_clip={args.ppo_clip} epochs={args.vtrace_epochs}",
+        f"pure-1pass-IMPALA unroll={args.unroll_len}",
         flush=True,
     )
 
@@ -161,17 +164,17 @@ def main() -> None:
             bc_warmup_updates=args.bc_warmup_updates,
             bc_decay_updates=args.bc_decay_updates,
             bv_weight=args.bv_weight,
+            bv_weight_final=args.bv_weight_final,
             kill_weight=args.kill_weight,
+            kill_weight_final=args.kill_weight_final,
             psi_prob=args.psi_prob,
             bot_profile=args.bot_profile,
             eval_every=args.eval_every,
             eval_matches=args.eval_matches,
             eval_zero_shot_4v4=args.eval_zero_shot_4v4,
+            eval_5v5=args.eval_5v5,
             critic_warmup_updates=args.critic_warmup_updates,
-            vtrace_epochs=args.vtrace_epochs,
             trace_lambda=args.trace_lambda,
-            ppo_clip=args.ppo_clip,
-            target_kl=args.target_kl,
             rollout_temperature=args.rollout_temp,
             normalize_adv=args.normalize_adv,
             envs_per_step=args.envs_per_step,
@@ -213,14 +216,12 @@ def main() -> None:
             anchor_prob=args.anchor_prob,
             snapshot_every=args.snapshot_every,
             critic_warmup_updates=args.critic_warmup_updates,
-            vtrace_epochs=args.vtrace_epochs,
             trace_lambda=args.trace_lambda,
-            ppo_clip=args.ppo_clip,
-            target_kl=args.target_kl,
             normalize_adv=args.normalize_adv,
             eval_every=args.eval_every,
             eval_matches=args.eval_matches,
             eval_zero_shot_4v4=args.eval_zero_shot_4v4,
+            eval_5v5=args.eval_5v5,
             checkpoint_path=args.checkpoint,
             resume_opt_state=loaded_opt_state if args.stage == "league" else None,
             const_lr=args.const_lr,

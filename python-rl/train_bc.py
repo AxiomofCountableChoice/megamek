@@ -53,7 +53,11 @@ def main() -> None:
         default=None,
         help="Optional weighted comma-separated team sizes (e.g. '1,2,2,3,3,4,4')",
     )
-    parser.add_argument("--bot-profile", choices=["princess", "princess_varied", "legacy"], default="princess_varied")
+    parser.add_argument(
+        "--bot-profile",
+        choices=["princess", "hard_tactical", "princess_varied", "legacy"],
+        default="princess",
+    )
     parser.add_argument("--bot-temp", type=float, default=0.05)
     parser.add_argument("--winners-only", action="store_true", help="Keep only winning-side BC trajectories")
     parser.add_argument("--samples", type=int, default=60000)

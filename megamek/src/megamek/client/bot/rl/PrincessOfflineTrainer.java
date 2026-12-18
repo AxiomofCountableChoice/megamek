@@ -54,6 +54,8 @@ public class PrincessOfflineTrainer {
         String p2Meks = "";
         String princessProfile = "DEFAULT";
         String princessDials = "";
+        int p2Gunnery = -1;
+        int p2Piloting = -1;
         int randomBVTarget = 0;
         int maxMeks = 4;
         boolean autoSaveMidGame = false;
@@ -91,6 +93,12 @@ public class PrincessOfflineTrainer {
                 princessProfile = args[++i];
             } else if (args[i].equalsIgnoreCase("-princessDials")) {
                 princessDials = args[++i];
+            } else if (args[i].equalsIgnoreCase("-p2Skill")) {
+                String[] sp = args[++i].trim().split("/");
+                if (sp.length == 2) {
+                    p2Gunnery = Integer.parseInt(sp[0].trim());
+                    p2Piloting = Integer.parseInt(sp[1].trim());
+                }
             } else if (args[i].equalsIgnoreCase("-randomBV")) {
                 randomBVTarget = Integer.parseInt(args[++i]);
             } else if (args[i].equalsIgnoreCase("-maxMeks")) {
@@ -266,7 +274,7 @@ public class PrincessOfflineTrainer {
                 megamek.client.bot.princess.BehaviorSettings bs = buildPrincessBehavior(princessProfile, princessDials);
                 p2Bot.setBehaviorSettings(bs);
                 System.out.println(String.format(
-                        "Configured Princess P2 profile=%s (agg=%d pres=%d fall=%d herd=%d brav=%d anti=%d tmm=%d pirate=%s autoFlee=%s forcedWithdrawal=%s)",
+                        "Configured Princess P2 profile=%s (agg=%d pres=%d fall=%d herd=%d brav=%d anti=%d tmm=%d exp=%s pirate=%s autoFlee=%s forcedWithdrawal=%s skill=%s)",
                         bs.getDescription(),
                         bs.getHyperAggressionIndex(),
                         bs.getSelfPreservationIndex(),
@@ -275,9 +283,11 @@ public class PrincessOfflineTrainer {
                         bs.getBraveryIndex(),
                         bs.getAntiCrowding(),
                         bs.getFavorHigherTMM(),
+                        bs.isExperimental(),
                         bs.iAmAPirate(),
                         bs.shouldAutoFlee(),
-                        bs.isForcedWithdrawal()));
+                        bs.isForcedWithdrawal(),
+                        (p2Gunnery >= 0 ? (p2Gunnery + "/" + p2Piloting) : "4/5")));
                 p2 = p2Bot;
             } else {
                 // Used for bcDataGen or default manual operation
@@ -423,6 +433,12 @@ public class PrincessOfflineTrainer {
                                 if (ent instanceof megamek.common.units.Mek mekEnt) {
                                     mekEnt.setAutoEject(false);
                                 }
+                                if (p2Gunnery >= 0 && p2Piloting >= 0 && ent.getCrew() != null) {
+                                    for (int slot = 0; slot < ent.getCrew().getSlotCount(); slot++) {
+                                        ent.getCrew().setGunnery(p2Gunnery, slot);
+                                        ent.getCrew().setPiloting(p2Piloting, slot);
+                                    }
+                                }
                                 ent.setOwner(player2);
                                 ent.setDeployed(true);
                                 megamek.common.board.Coords spawn = null;
@@ -504,6 +520,12 @@ public class PrincessOfflineTrainer {
                             for (megamek.common.units.Entity ent : force2) {
                                 if (ent instanceof megamek.common.units.Mek mekEnt) {
                                     mekEnt.setAutoEject(false);
+                                }
+                                if (p2Gunnery >= 0 && p2Piloting >= 0 && ent.getCrew() != null) {
+                                    for (int slot = 0; slot < ent.getCrew().getSlotCount(); slot++) {
+                                        ent.getCrew().setGunnery(p2Gunnery, slot);
+                                        ent.getCrew().setPiloting(p2Piloting, slot);
+                                    }
                                 }
                                 ent.setOwner(player2);
                                 ent.setDeployed(true);
@@ -692,6 +714,51 @@ public class PrincessOfflineTrainer {
                 bs.setNumberOfEnemiesToConsiderFacing(2);
                 bs.setExclusiveHerding(false);
             }
+            case "DEFAULT_HARD" -> {
+                bs = factory.DEFAULT_BEHAVIOR.getCopy();
+                bs.setDescription("DEFAULT_HARD");
+                bs.setHyperAggressionIndex(6);
+                bs.setSelfPreservationIndex(6);
+                bs.setFallShameIndex(6);
+                bs.setHerdMentalityIndex(6);
+                bs.setBraveryIndex(7);
+                bs.setAntiCrowding(2);
+                bs.setFavorHigherTMM(4);
+                bs.setNumberOfEnemiesToConsiderFacing(4);
+                bs.setAllowFacingTolerance(0);
+                bs.setExclusiveHerding(false);
+                bs.setExperimental(false);
+            }
+            case "HARD_UTILITY" -> {
+                bs = factory.DEFAULT_BEHAVIOR.getCopy();
+                bs.setDescription("HARD_UTILITY");
+                bs.setHyperAggressionIndex(6);
+                bs.setSelfPreservationIndex(6);
+                bs.setFallShameIndex(6);
+                bs.setHerdMentalityIndex(6);
+                bs.setBraveryIndex(7);
+                bs.setAntiCrowding(2);
+                bs.setFavorHigherTMM(4);
+                bs.setNumberOfEnemiesToConsiderFacing(4);
+                bs.setAllowFacingTolerance(0);
+                bs.setExclusiveHerding(false);
+                bs.setExperimental(true);
+            }
+            case "AGGRESSIVE_SWARM" -> {
+                bs = factory.DEFAULT_BEHAVIOR.getCopy();
+                bs.setDescription("AGGRESSIVE_SWARM");
+                bs.setHyperAggressionIndex(8);
+                bs.setSelfPreservationIndex(6);
+                bs.setFallShameIndex(4);
+                bs.setHerdMentalityIndex(8);
+                bs.setBraveryIndex(8);
+                bs.setAntiCrowding(3);
+                bs.setFavorHigherTMM(5);
+                bs.setNumberOfEnemiesToConsiderFacing(4);
+                bs.setAllowFacingTolerance(1);
+                bs.setExclusiveHerding(false);
+                bs.setExperimental(false);
+            }
             case "PIRATE" -> bs = factory.PIRATE_BEHAVIOR.getCopy();
             case "DEFAULT" -> bs = factory.DEFAULT_BEHAVIOR.getCopy();
             default -> {
@@ -717,6 +784,7 @@ public class PrincessOfflineTrainer {
                     case "facingtol" -> bs.setAllowFacingTolerance(Integer.parseInt(v));
                     case "exclherd" -> bs.setExclusiveHerding(Boolean.parseBoolean(v));
                     case "pirate" -> bs.setIAmAPirate(Boolean.parseBoolean(v));
+                    case "exp", "experimental" -> bs.setExperimental(Boolean.parseBoolean(v));
                     default -> System.out.println("WARNING: Unknown princess dial key: " + k);
                 }
             }

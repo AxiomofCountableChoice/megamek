@@ -2,11 +2,12 @@
 Canonical Agent & Modular Training Verification Suite:
   - Multi-stage Residual HGT + Interstitial Full-Board Perceiver RPW (`(4,2)`, `(2,2)`, `(2,2,2)`)
   - Single lean `AttentionPooledCritic` (~0.53M params at d=256, invariant to latent count K)
-  - Binary `HOLD_FIRE` vs. `DECLARE_FIRE` Firing Phase ActionTree (`action.x: 17`)
+  - Binary `HOLD_FIRE` vs. `DECLARE_FIRE` Firing Phase ActionTree (`action.x: 18`, `unit.x: 89`, `weapon.x: 21`)
+  - Symmetry-preserving Geometric HGT (`C_6` shared-base `hexAdj` + `SE(2)` `LOSTarget`/`LOSThreat` `edge_attr`)
   - 3-Slot ActionMLP non-overwrite & 2-layer Latent-Memory TransformerDecoder
   - Exact `< 1e-5` log-prob equivalence between `act_batch` / `get_action` and parallel `evaluate_actions`
-  - Fast `collate_rust_obs_batch` bit-exact equivalence with `Batch.from_data_list`
-  - Exact Macro-Level IMPALA V-Trace mathematics (Pure 1-Pass `ppo_clip=0.0` & opt-in sync clip)
+  - Fast `collate_rust_obs_batch` bit-exact equivalence with `Batch.from_data_list` (including `edge_attr`)
+  - Exact Pure 1-Pass Macro-Level IMPALA V-Trace mathematics (zero PPO surrogates)
   - Rust tactical heuristic bot win-rate vs random, zero-sum Lanchester `kill_weight`, throughput & PSI
   - End-to-end Stage 0 BC -> Stage 1 V-Trace -> Stage 2 Elo League -> PoE Distillation smoke & CLI checks
 """
@@ -89,8 +90,18 @@ def test_collate_rust_obs_batch_matches_pyg_batch(fast_assets):
         assert torch.equal(fast_batch[nt].x, pyg_batch[nt].x), f"{nt}.x mismatch"
         assert torch.equal(fast_batch[nt].batch, pyg_batch[nt].batch), f"{nt}.batch mismatch"
         assert torch.equal(fast_batch[nt].ptr, pyg_batch[nt].ptr), f"{nt}.ptr mismatch"
+    assert fast_batch["hex"].x.shape[1] == 16
+    assert fast_batch["unit"].x.shape[1] == 89
+    assert fast_batch["weapon"].x.shape[1] == 21
     assert fast_batch.global_context.shape[1] == 12
-    assert fast_batch["action"].x.shape[1] == 17
+    assert fast_batch["action"].x.shape[1] == 18
+    for et, exp_d in (
+        (("unit", "LOSTarget", "unit"), 7),
+        (("unit", "LOSThreat", "hex"), 4),
+        (("hex", "threatenedByLOS", "unit"), 4),
+    ):
+        assert fast_batch[et].edge_attr.shape[1] == exp_d
+        assert torch.equal(fast_batch[et].edge_attr, pyg_batch[et].edge_attr), f"{et}.edge_attr mismatch"
     assert torch.equal(fast_batch.global_context, pyg_batch.global_context)
     assert torch.equal(fast_batch.y_sequence, pyg_batch.y_sequence)
     assert torch.equal(fast_batch.y_len, pyg_batch.y_len)
@@ -184,13 +195,13 @@ def test_encoder_stages_attention_critic_and_gradient_flow(fast_assets, hgt_stag
     assert compute_weight_norm(agent) > 0.0
 
 
-def test_attention_critic_parameter_budget_at_d256():
-    """Verify lean AttentionPooledCritic shrinks d=256, K=48 model from 41.15M to 15.78M (0.53M Critic)."""
+def test_attention_critic_and_c6_parameter_budget_at_d256():
+    """Verify AttentionPooledCritic (0.53M) + C_6 shared-base hexAdj shrinks d=256, K=48 model below 15.5M."""
     ag = MegaMekAgent(hidden_dim=256, num_latent_queries=48, hgt_stages=(4, 2), num_heads=4)
     critic_params = sum(p.numel() for p in ag.critic.parameters())
     total_params = sum(p.numel() for p in ag.parameters())
     assert critic_params < 600_000, f"AttentionPooledCritic too large: {critic_params}"
-    assert total_params < 16_500_000, f"Total d=256 model too large: {total_params}"
+    assert total_params < 15_500_000, f"Total d=256 model too large (C_6 sharing missing?): {total_params}"
 
 
 def test_3slot_action_mlp_binds_unit_target_and_weapon_jointly(fast_assets):
@@ -237,13 +248,22 @@ def test_act_batch_and_get_action_logprob_equivalence(fast_assets):
 
     batch_inf = collate_rust_obs_batch(obs_list, device=DEVICE)
     with torch.no_grad():
-        paths_stoch, lps_stoch, _ = agent.act_batch(batch_inf, deterministic=False)
+        paths_stoch, lps_stoch, _, step_lps_stoch = agent.act_batch(
+            batch_inf, deterministic=False, return_step_log_probs=True
+        )
         batch_eval = collate_rust_obs_batch(obs_list, y_sequences=paths_stoch, device=DEVICE)
-        pi_lps, _, _, _, steps = agent.evaluate_actions(batch_eval)
+        pi_lps, _, _, _, steps, per_step_lps = agent.evaluate_actions(
+            batch_eval, return_per_step_log_probs=True
+        )
 
     max_diff_stoch = float((pi_lps - lps_stoch).abs().max().item())
     assert max_diff_stoch < 1e-5, f"Stochastic act_batch vs evaluate_actions diff={max_diff_stoch:.2e}"
     assert (steps >= 2).all()
+    for b_idx, (slp_act, slp_eval) in enumerate(zip(step_lps_stoch, per_step_lps)):
+        assert len(slp_act) == len(slp_eval) == len(paths_stoch[b_idx])
+        assert abs(sum(slp_act) - float(lps_stoch[b_idx].item())) < 1e-5
+        for a_val, e_val in zip(slp_act, slp_eval):
+            assert abs(a_val - float(e_val.item())) < 1e-5
 
     with torch.no_grad():
         paths_det, lps_det, _ = agent.act_batch(batch_inf, deterministic=True)
@@ -256,8 +276,12 @@ def test_act_batch_and_get_action_logprob_equivalence(fast_assets):
     for obs in obs_list[:4]:
         g = obs_to_heterodata(obs, device=DEVICE)
         with torch.no_grad():
-            res_beam, _, _, lp_beam = agent.get_action(g, deterministic=True, beam_width=3)
-            res_greedy, _, _, lp_greedy = agent.get_action(g, deterministic=True, beam_width=1)
+            res_beam, _, _, lp_beam, slp_beam = agent.get_action(
+                g, deterministic=True, beam_width=3, return_step_log_probs=True
+            )
+            res_greedy, _, _, lp_greedy, slp_greedy = agent.get_action(
+                g, deterministic=True, beam_width=1, return_step_log_probs=True
+            )
         g_eval_beam = obs_to_heterodata(obs, y_sequence=res_beam["action_path"], device=DEVICE)
         g_eval_greedy = obs_to_heterodata(obs, y_sequence=res_greedy["action_path"], device=DEVICE)
         with torch.no_grad():
@@ -265,11 +289,147 @@ def test_act_batch_and_get_action_logprob_equivalence(fast_assets):
             pi_greedy, _, _, _, _ = agent.evaluate_actions(g_eval_greedy)
         assert abs(float(pi_beam.item()) - float(lp_beam)) < 1e-5
         assert abs(float(pi_greedy.item()) - float(lp_greedy)) < 1e-5
+        assert abs(sum(slp_beam) - float(lp_beam)) < 1e-5
+        assert abs(sum(slp_greedy) - float(lp_greedy)) < 1e-5
         assert len(res_beam["action_path"]) >= 2 and len(res_greedy["action_path"]) >= 2
 
 
-def test_macro_vtrace_exact_math_pure_and_clipped():
-    """Verify exact scalar on-policy V-Trace returns, off-policy rho clipping, and opt-in PPO clip."""
+def _enumerate_terminal_paths(obs, limit: int = 256):
+    """Enumerate all legal terminal ActionTree paths for a single observation (returns None if > limit)."""
+    p = obs["parent_idx"]
+    np_arr = obs["next_parent"]
+    lps = obs.get("is_last_primary_slot")
+    hpt = obs.get("hits_primary_target")
+    results = []
+
+    def _dfs(prefix):
+        if len(results) > limit:
+            return
+        cands = MegaMekAgent._valid_cands_cpu(p, np_arr, lps, hpt, prefix)
+        if cands.size == 0:
+            if prefix:
+                results.append(list(prefix))
+            return
+        for c in cands:
+            c_int = int(c)
+            prefix.append(c_int)
+            if int(np_arr[c_int]) == -2:
+                results.append(list(prefix))
+            else:
+                _dfs(prefix)
+            prefix.pop()
+
+    _dfs([])
+    return results if len(results) <= limit else None
+
+
+def test_prefix_radon_nikodym_macro_entropy_exact_gradient(fast_assets):
+    """
+    Exact calculus proof on a real variable-depth Firing ActionTree (both shallow HOLD_FIRE
+    depth=2 and deep DECLARE_FIRE multi-weapon paths):
+      1. Exact analytical entropy gradient: grad_theta(-sum_a pi(a) log pi(a))
+      2. On-policy prefix Radon-Nikodym surrogate (`mu_step_log_probs=None`):
+         sum_a sg[pi(a)] * grad_theta(H_rn(a)) == exact gradient (< 1e-5)
+      3. Off-policy prefix Radon-Nikodym surrogate (`mu != pi`, `entropy_clip_rho=None`):
+         sum_a mu(a) * grad_theta(H_rn(a; mu)) == exact gradient (< 1e-5)
+      4. Clipped off-policy surrogate (`entropy_clip_rho=1.0`): non-negative forward nats & finite grads.
+    """
+    boards, mechs = fast_assets
+    vec = rust_sim.VecBattleTechEnv(
+        8, boards, mechs, team_size=1, seed=2026, max_rounds=20
+    )
+    obs_list = vec.reset_all()
+    chosen_obs = None
+    all_paths = None
+    for _ in range(150):
+        for o in obs_list:
+            if int(o["phase"]) == 1 and (o["action_type"] == StateParser.ACTION_DECLARE_FIRE).any():
+                enum_p = _enumerate_terminal_paths(o, limit=256)
+                if enum_p is not None and 4 <= len(enum_p) <= 256:
+                    lens = [len(p) for p in enum_p]
+                    if min(lens) == 2 and max(lens) >= 5:
+                        chosen_obs = o
+                        all_paths = enum_p
+                        break
+        if chosen_obs is not None:
+            break
+        obs_list, _, _, _ = vec.step_batch(vec.bot_action_paths(0.05))
+
+    assert chosen_obs is not None and all_paths is not None, (
+        "Failed to find enumerable variable-depth Firing observation"
+    )
+    M = len(all_paths)
+    batch_all = collate_rust_obs_batch([chosen_obs] * M, y_sequences=all_paths, device=DEVICE)
+
+    torch.manual_seed(17)
+    agent = MegaMekAgent(hidden_dim=32, hgt_stages=(2, 1), num_latent_queries=8).to(DEVICE)
+    agent.eval()
+
+    torch.manual_seed(999)
+    beh_agent = MegaMekAgent(hidden_dim=32, hgt_stages=(2, 1), num_latent_queries=8).to(DEVICE)
+    beh_agent.eval()
+
+    # Scale W_pointer slightly so both pi and mu are non-uniform and genuinely distinct
+    with torch.no_grad():
+        agent.actor_pointer.W_pointer.mul_(1.5)
+        beh_agent.actor_pointer.W_pointer.mul_(1.5)
+
+    target_params = [agent.actor_pointer.W_pointer, agent.actor_pointer.action_mlp[0].weight]
+
+    # 1. Exact analytical gradient of true macro-action entropy H(pi) = -sum_a pi(a) log pi(a)
+    pi_lps, ent_on, _, _, _ = agent.evaluate_actions(batch_all)
+    pi_probs = torch.exp(pi_lps)
+    assert abs(float(pi_probs.sum().item()) - 1.0) < 1e-5, (
+        f"Enumerated terminal paths must sum to 1.0, got {pi_probs.sum().item()}"
+    )
+    H_exact = -(pi_probs * pi_lps).sum()
+    assert abs(float((pi_probs.detach() * ent_on.detach()).sum().item()) - float(H_exact.item())) < 1e-5
+    g_exact = torch.autograd.grad(H_exact, target_params, retain_graph=True)
+
+    # 2. On-policy prefix Radon-Nikodym surrogate (`mu_step_log_probs=None`): exact gradient match
+    on_policy_obj = (pi_probs.detach() * ent_on).sum()
+    g_on = torch.autograd.grad(on_policy_obj, target_params, retain_graph=False)
+    for ge, go in zip(g_exact, g_on):
+        assert torch.allclose(go, ge, atol=1e-5, rtol=1e-4), (
+            f"On-policy RN entropy grad mismatch: max diff={(go - ge).abs().max().item():.2e}"
+        )
+
+    # 3. Off-policy prefix Radon-Nikodym surrogate (`mu != pi`, unclipped): exact unbiased match
+    with torch.no_grad():
+        mu_lps, _, _, _, _, mu_per_step = beh_agent.evaluate_actions(
+            batch_all, return_per_step_log_probs=True
+        )
+        mu_probs = torch.exp(mu_lps)
+        mu_step_lists = [[float(x.item()) for x in row] for row in mu_per_step]
+    assert float((mu_probs - pi_probs.detach()).abs().max().item()) > 1e-3, (
+        "Behavior policy mu must differ meaningfully from pi"
+    )
+
+    _, ent_off_unclipped, _, _, _ = agent.evaluate_actions(
+        batch_all, mu_step_log_probs=mu_step_lists, entropy_clip_rho=None
+    )
+    assert (ent_off_unclipped >= -1e-6).all()
+    assert abs(float((mu_probs * ent_off_unclipped.detach()).sum().item()) - float(H_exact.item())) < 1e-5
+    off_policy_obj = (mu_probs * ent_off_unclipped).sum()
+    g_off = torch.autograd.grad(off_policy_obj, target_params, retain_graph=False)
+    for ge, goff in zip(g_exact, g_off):
+        assert torch.allclose(goff, ge, atol=1e-5, rtol=1e-4), (
+            f"Off-policy RN entropy grad mismatch: max diff={(goff - ge).abs().max().item():.2e}"
+        )
+
+    # 4. V-Trace-clipped off-policy surrogate (`entropy_clip_rho=1.0`): non-negative, bounded, finite grads
+    _, ent_off_clipped, _, _, _ = agent.evaluate_actions(
+        batch_all, mu_step_log_probs=mu_step_lists, entropy_clip_rho=1.0
+    )
+    assert (ent_off_clipped >= -1e-6).all()
+    assert (ent_off_clipped <= ent_off_unclipped.detach() + 1e-5).all()
+    g_clip = torch.autograd.grad((mu_probs * ent_off_clipped).sum(), target_params)
+    for gc in g_clip:
+        assert torch.isfinite(gc).all()
+
+
+def test_macro_vtrace_exact_math_pure_impala():
+    """Verify exact scalar on-policy V-Trace returns and off-policy Espeholt rho_bar clipping (zero PPO)."""
     T, N = 4, 3
     gamma = 0.9
     rewards = torch.tensor(
@@ -285,9 +445,9 @@ def test_macro_vtrace_exact_math_pure_and_clipped():
     v_preds = (torch.arange(T * N, dtype=torch.float32).view(T, N) * 0.05).requires_grad_(True)
     v_boot_preds = torch.full((N,), 0.7)
 
-    # 1. Pure 1-Pass IMPALA V-Trace (`ppo_clip = 0.0`): on-policy v_targets == exact discounted returns
+    # 1. On-policy Pure IMPALA V-Trace: v_targets == exact discounted returns, rho == 1.0
     out0 = compute_macro_vtrace(
-        pi_lp, mu_lp, rewards, dones, v_preds, v_boot_preds, gamma=gamma, ppo_clip=0.0
+        pi_lp, mu_lp, rewards, dones, v_preds, v_boot_preds, gamma=gamma
     )
     assert abs(float(out0["rho_mean"].item()) - 1.0) < 1e-6
     assert abs(float(out0["approx_kl"].item())) < 1e-6
@@ -306,13 +466,26 @@ def test_macro_vtrace_exact_math_pure_and_clipped():
         g_env2[t] = running
     assert torch.allclose(out0["v_targets"][:, 2], torch.tensor(g_env2), atol=1e-5)
 
-    # 2. Off-policy shift -> non-zero Schulman k3 KL and opt-in macro-PPO clip executes cleanly
+    # 2. Off-policy shift -> rho_bar clipped at 1.0, non-zero Schulman k3 KL, finite V-Trace gradients
     pi_shifted = (mu_lp + 0.3).detach().requires_grad_(True)
-    out_ppo = compute_macro_vtrace(
-        pi_shifted, mu_lp, rewards, dones, v_preds, v_boot_preds, gamma=gamma, ppo_clip=0.15
+    out_off = compute_macro_vtrace(
+        pi_shifted,
+        mu_lp,
+        rewards,
+        dones,
+        v_preds,
+        v_boot_preds,
+        gamma=gamma,
+        clip_rho_threshold=1.0,
+        clip_c_threshold=1.0,
     )
-    assert float(out_ppo["approx_kl"].item()) > 0.01
-    assert torch.isfinite(out_ppo["total_rl_loss"])
+    assert float(out_off["approx_kl"].item()) > 0.01
+    assert abs(float(out_off["rho_mean"].item()) - float(torch.exp(torch.tensor(0.3)).item())) < 1e-5
+    # Because rho = exp(0.3) > 1.0 is clipped by rho_bar = c_bar = 1.0, v_targets must equal on-policy v_targets!
+    assert torch.allclose(out_off["v_targets"], out0["v_targets"], atol=1e-5)
+    assert torch.isfinite(out_off["total_rl_loss"])
+    out_off["total_rl_loss"].backward()
+    assert pi_shifted.grad is not None and torch.isfinite(pi_shifted.grad).all()
 
 
 def test_rust_bot_beats_random_zero_sum_kill_and_psi(fast_assets):
@@ -356,6 +529,14 @@ def test_rust_bot_beats_random_zero_sum_kill_and_psi(fast_assets):
     for _ in range(40):
         vec.step_batch_vs_bot(vec.bot_action_paths(0.1), sides, 0.0)
     assert sum(vec.psi_pool_sizes()) > 0, "PSI snapshot pool remained empty"
+
+    # Verify 5v5 stepping + hard_tactical bot profile + R_180 centered coords [-1, 1]
+    vec5 = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=5, seed=999, max_rounds=10)
+    vec5.set_bot_profile("hard_tactical")
+    obs5 = vec5.reset_all()
+    assert len(obs5) == 4 and obs5[0]["unit_x"].shape == (10, 89)
+    assert float(obs5[0]["hex_x"][:, :2].min()) >= -1.0001 and float(obs5[0]["hex_x"][:, :2].max()) <= 1.0001
+    vec5.step_batch(vec5.bot_action_paths(0.05))
 
 
 def test_training_pipeline_bc_rl_league_distill_and_clis_smoke(fast_assets, tmp_path: Path):

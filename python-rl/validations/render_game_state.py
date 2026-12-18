@@ -360,8 +360,8 @@ def generate_interactive_html(traj_paths, output_path="render.html"):
             const u = stepData.entities && stepData.entities[idx];
             if (!u) return [-1, -1];
             return [
-                Math.round(u[1] * Math.max(width - 1, 1)),
-                Math.round(u[2] * Math.max(height - 1, 1))
+                Math.round(((u[1] + 1.0) * 0.5) * Math.max(width - 1, 1)),
+                Math.round(((u[2] + 1.0) * 0.5) * Math.max(height - 1, 1))
             ];
         }}
         

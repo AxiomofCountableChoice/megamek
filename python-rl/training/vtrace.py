@@ -1,5 +1,5 @@
 """
-Canonical Exact Macro-Level IMPALA V-Trace Objective (ARCHITECTURE.md §3.1–3.3).
+Canonical Exact 1-Pass Macro-Level IMPALA V-Trace Objective (ARCHITECTURE.md §3.1–3.3).
 
 Shared across both synchronous `rust-sim` learners (`training/rl_loops.py`) and
 asynchronous multi-worker learners (`impala_master.py`).
@@ -8,17 +8,15 @@ Design invariants:
   - Importance ratios are computed strictly at the MACRO turn boundary:
       log_rho_t = sum_{j=1}^{L_t} (log pi(u_{t,j} | ...) - log mu(u_{t,j} | ...))
     preventing micro-step ratio collapse across variable-depth ActionTree turns.
-  - Pure 1-Pass IMPALA V-Trace (`ppo_clip = 0.0`, default) preserves the exact Espeholt et al.
-    (2018) contraction mapping to V^{pi_{rho_bar}} under asynchronous worker lag.
-  - Opt-in Macro-Level PPO clipping (`ppo_clip > 0.0`, typically paired with Schulman k3
-    `target_kl` early stopping) is available strictly for synchronous multi-epoch rollouts
-    (`--vtrace-epochs > 1`) where re-using a single batch changes the trust region.
+  - Strictly 1-pass Espeholt et al. (2018) V-Trace (zero PPO surrogate clipping):
+    each rollout chunk is consumed exactly once, preserving exact L_infinity contraction
+    to V^{pi_{rho_bar}} and clean two-timescale Stackelberg actor-critic guarantees.
   - Single lean scalar `AttentionPooledCritic` trained with standard MSE against `v_t`.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 
@@ -34,11 +32,11 @@ def compute_macro_vtrace(
     clip_rho_threshold: float = 1.0,
     clip_c_threshold: float = 1.0,
     trace_lambda: float = 1.0,
-    ppo_clip: float = 0.0,
     entropy: Optional[torch.Tensor] = None,
     entropy_coef: float = 0.01,
     critic_coef: float = 0.5,
     normalize_adv: bool = False,
+    adv_stats: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Dict[str, torch.Tensor]:
     """
     Compute Exact Macro-Level IMPALA V-Trace loss and diagnostics over a chunk `(T, N)`:
@@ -77,21 +75,22 @@ def compute_macro_vtrace(
         v_target_next = torch.cat([v_targets[1:], v_boot_det.unsqueeze(0)], dim=0)  # (T, N)
         advantages = rewards + discounts * v_target_next - v_det  # (T, N)
         if normalize_adv and advantages.numel() > 1:
-            advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-6)
+            if adv_stats is not None:
+                adv_mean, adv_std = adv_stats
+                advantages = (advantages - adv_mean) / (adv_std + 1e-6)
+            else:
+                advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-6)
 
-    # Actor Policy Gradient Loss: Pure 1-Pass IMPALA V-Trace (default) or opt-in Macro-PPO clip
-    if ppo_clip > 0.0:
-        ratios = torch.exp(torch.clamp(pi_log_probs - mu_log_probs.detach(), -10.0, 10.0))
-        surr1 = ratios * advantages
-        surr2 = torch.clamp(ratios, 1.0 - ppo_clip, 1.0 + ppo_clip) * advantages
-        actor_loss = -torch.minimum(surr1, surr2).mean()
-    else:
-        actor_loss = -(rho_bar * pi_log_probs * advantages).mean()
+    # Canonical Exact 1-Pass IMPALA V-Trace Actor Policy Gradient Loss
+    actor_loss = -(rho_bar * pi_log_probs * advantages).mean()
 
     # Standard Scalar MSE Critic Loss against exact V-Trace targets
     critic_loss = ((v_preds - v_targets) ** 2).mean()
 
-    # Entropy Regularization
+    # Exact Prefix Radon-Nikodym Macro-Action Entropy Regularization (ARCHITECTURE.md §3.3)
+    # `entropy` from `MegaMekAgent.evaluate_actions` carries forward value
+    # `sum_m rho_bar_{<m} * H_m >= 0` and exact product-rule gradient
+    # `sum_m rho_bar_{<m} * (grad H_m + grad log pi(a_{<m}) * H_m)`.
     if entropy is not None:
         entropy_mean = entropy.mean()
         entropy_loss = -entropy_coef * entropy_mean

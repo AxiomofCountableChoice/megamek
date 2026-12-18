@@ -34,7 +34,7 @@ class ActionConditionedPointer(nn.Module):
     def __init__(
         self,
         hidden_dim: int = 128,
-        action_feature_dim: int = 17,
+        action_feature_dim: int = 18,
         num_heads: int = 4,
         num_decoder_layers: int = 2,
     ):
@@ -42,7 +42,7 @@ class ActionConditionedPointer(nn.Module):
         self.hidden_dim = hidden_dim
         self.action_feature_dim = action_feature_dim
 
-        # 1. 3-Slot ActionMLP: H_sourceUnit (d) + H_targetNode (d) + H_weapon (d) + x_action (17)
+        # 1. 3-Slot ActionMLP: H_sourceUnit (d) + H_targetNode (d) + H_weapon (d) + x_action (18)
         input_dim = hidden_dim * 3 + action_feature_dim
         self.action_mlp = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),

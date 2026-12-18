@@ -14,7 +14,8 @@ use rayon::prelude::*;
 
 use crate::action_tree::{
     build_graph_and_action_tree, ActionTree, CachedBoardGraph, StateGraph, ACTION_FEAT_DIM,
-    EDGE_TYPE_NAMES, HEX_FEAT_DIM, UNIT_FEAT_DIM, WEAPON_FEAT_DIM,
+    EDGE_TYPE_NAMES, HEX_FEAT_DIM, LOS_TARGET_ATTR_DIM, LOS_THREAT_ATTR_DIM, UNIT_FEAT_DIM,
+    WEAPON_FEAT_DIM,
 };
 use crate::board::{Board, Hex};
 use crate::bot::{
@@ -95,6 +96,22 @@ fn pack_observation<'py>(
         edges_dict.set_item(*name, arr)?;
     }
     d.set_item("edges", edges_dict)?;
+
+    // SE(2)-invariant relative geometric edge attributes (`[E, d_e]` float32)
+    let edge_attr_dict = PyDict::new(py);
+    let n_lt = graph.edges[25].src.len();
+    let lt_arr = PyArray1::from_slice(py, &graph.los_target_attr)
+        .reshape([n_lt, LOS_TARGET_ATTR_DIM])?;
+    edge_attr_dict.set_item(EDGE_TYPE_NAMES[25], lt_arr)?;
+    let n_lth = graph.edges[23].src.len();
+    let lth_arr = PyArray1::from_slice(py, &graph.los_threat_attr)
+        .reshape([n_lth, LOS_THREAT_ATTR_DIM])?;
+    edge_attr_dict.set_item(EDGE_TYPE_NAMES[23], lth_arr)?;
+    let n_tbl = graph.edges[24].src.len();
+    let tbl_arr = PyArray1::from_slice(py, &graph.threatened_by_los_attr)
+        .reshape([n_tbl, LOS_THREAT_ATTR_DIM])?;
+    edge_attr_dict.set_item(EDGE_TYPE_NAMES[24], tbl_arr)?;
+    d.set_item("edge_attr", edge_attr_dict)?;
 
     // ActionTree flat contiguous arrays
     let act_x =
@@ -400,6 +417,7 @@ impl VecBattleTechEnv {
         bot_profile: BotProfile,
     ) {
         worker.bot_personality = match bot_profile {
+            BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
             BotProfile::PrincessVaried => PrincessPersonality::sample_varied(&mut worker.rng),
             _ => PrincessPersonality::default_balanced(),
         };
@@ -554,7 +572,18 @@ impl VecBattleTechEnv {
             for bp in board_paths {
                 let b = Board::from_file(&bp).map_err(PyValueError::new_err)?;
                 let c = CachedBoardGraph::from_board(&b);
+                // Exact R_180 automorphism augmentation for even-width boards (e.g. 16x17, 32x34)
+                let rot_opt = if b.width % 2 == 0 {
+                    let rb = b.rotated_180();
+                    let rc = CachedBoardGraph::from_board(&rb);
+                    Some(Arc::new((rb, format!("{}#r180", bp), rc)))
+                } else {
+                    None
+                };
                 boards.push(Arc::new((b, bp, c)));
+                if let Some(rot_arc) = rot_opt {
+                    boards.push(rot_arc);
+                }
             }
         }
 
@@ -676,6 +705,7 @@ impl VecBattleTechEnv {
         self.bot_profile = BotProfile::parse_str(profile).map_err(PyValueError::new_err)?;
         for w in &mut self.workers {
             w.bot_personality = match self.bot_profile {
+                BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
                 BotProfile::PrincessVaried => PrincessPersonality::sample_varied(&mut w.rng),
                 _ => PrincessPersonality::default_balanced(),
             };
@@ -733,6 +763,7 @@ impl VecBattleTechEnv {
             .par_iter_mut()
             .map(|w| {
                 let pers = match prof {
+                    BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
                     BotProfile::PrincessVaried => w.bot_personality,
                     _ => PrincessPersonality::default_balanced(),
                 };
@@ -1253,6 +1284,13 @@ fn hydrate_unit(board: &Board, v: &serde_json::Value) -> Result<Unit, String> {
             }
             if let Some(used) = ws.get("used_this_round").and_then(|b| b.as_bool()) {
                 u.weapons[wi].fired_this_round = used;
+                if used {
+                    if u.weapons[wi].location == Location::LeftArm {
+                        u.arm_fired_this_round[0] = true;
+                    } else if u.weapons[wi].location == Location::RightArm {
+                        u.arm_fired_this_round[1] = true;
+                    }
+                }
             }
         }
     }

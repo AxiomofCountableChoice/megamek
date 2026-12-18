@@ -95,4 +95,112 @@ mod tests {
         assert_eq!(*line.first().unwrap(), Coords::new(2, 2));
         assert_eq!(*line.last().unwrap(), Coords::new(6, 5));
     }
+
+    #[test]
+    fn test_r180_board_automorphism_and_se2_los_target_invariance() {
+        use crate::action_tree::{
+            build_graph_and_action_tree, CachedBoardGraph, LOS_TARGET_ATTR_DIM,
+        };
+        use crate::board::{Board, Hex};
+        use crate::mtf::MechTemplate;
+        use crate::state::GameState;
+        use crate::unit::Unit;
+
+        // Build a non-trivial 16x17 board with elevation, woods, water, and roads
+        let mut board = Board::new_clear(16, 17);
+        board.hexes[3 * 16 + 4] = Hex {
+            elev: 2,
+            woods: 1,
+            foliage_elev: 2,
+            road: true,
+            road_exits: 0b000110, // dirs 1 and 2
+            ..Hex::default()
+        };
+        board.hexes[8 * 16 + 9] = Hex {
+            elev: -1,
+            water: 1,
+            ..Hex::default()
+        };
+        let rot = board.rotated_180();
+        // Double R_180 must be exact identity
+        assert_eq!(rot.rotated_180(), board);
+
+        // Verify odd-q neighbor adjacency is preserved identically under R_180:
+        // R_180(translate(c, dir, 1)) == translate(R_180(c), (dir + 3) % 6, 1)
+        for y in 1..16i16 {
+            for x in 1..15i16 {
+                let c = Coords::new(x, y);
+                let rc = Coords::new(15 - x, 16 - y);
+                for d in 0..6u8 {
+                    let nb = coords_translate(c, d, 1);
+                    let r_nb = Coords::new(15 - nb.x, 16 - nb.y);
+                    let nb_r = coords_translate(rc, (d + 3) % 6, 1);
+                    assert_eq!(r_nb, nb_r, "R_180 mismatch at {:?} dir {}", c, d);
+                }
+            }
+        }
+
+        // Verify SE(2) invariance of LOSTarget 7-dim edge_attr under exact R_180
+        let mtf = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mm-data/data/mekfiles/meks/3039u/Hunchback HBK-4G.mtf");
+        if mtf.is_file() {
+            let tpl = MechTemplate::from_file(&mtf).unwrap();
+            let u0 = Unit::from_template(
+                1,
+                0,
+                1,
+                &tpl,
+                String::new(),
+                Coords::new(4, 5),
+                Facing::new(1),
+                Some(&board),
+            );
+            let u1 = Unit::from_template(
+                2,
+                1,
+                2,
+                &tpl,
+                String::new(),
+                Coords::new(10, 8),
+                Facing::new(4),
+                Some(&board),
+            );
+            let mut rng1 = FastRng::from_seed(7);
+            let st1 = GameState::new(board.clone(), String::new(), vec![u0, u1], 30, false, &mut rng1);
+            let c1 = CachedBoardGraph::from_board(&board);
+            let (g1, _) = build_graph_and_action_tree(&st1, &c1, 0);
+
+            let ru0 = Unit::from_template(
+                1,
+                0,
+                1,
+                &tpl,
+                String::new(),
+                Coords::new(15 - 4, 16 - 5),
+                Facing::new((1 + 3) % 6),
+                Some(&rot),
+            );
+            let ru1 = Unit::from_template(
+                2,
+                1,
+                2,
+                &tpl,
+                String::new(),
+                Coords::new(15 - 10, 16 - 8),
+                Facing::new((4 + 3) % 6),
+                Some(&rot),
+            );
+            let mut rng2 = FastRng::from_seed(7);
+            let st2 = GameState::new(rot.clone(), String::new(), vec![ru0, ru1], 30, false, &mut rng2);
+            let c2 = CachedBoardGraph::from_board(&rot);
+            let (g2, _) = build_graph_and_action_tree(&st2, &c2, 0);
+
+            assert_eq!(g1.edges[25].src, g2.edges[25].src);
+            assert_eq!(g1.edges[25].dst, g2.edges[25].dst);
+            assert_eq!(g1.los_target_attr.len(), g1.edges[25].src.len() * LOS_TARGET_ATTR_DIM);
+            for (a, b) in g1.los_target_attr.iter().zip(g2.los_target_attr.iter()) {
+                assert!((a - b).abs() < 1e-5, "SE(2) LOSTarget invariance violated: {} vs {}", a, b);
+            }
+        }
+    }
 }

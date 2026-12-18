@@ -16,10 +16,10 @@ from torch_geometric.data import HeteroData
 class StateParser:
     """
     Converts MegaMek `TOPOLOGY` + step delta payloads into PyG `HeteroData` graphs with:
-      - `hex.x` `(N_hex, 16)`, `unit.x` `(N_unit, 66)`, `weapon.x` `(N_weapon, 14)`
+      - `hex.x` `(N_hex, 16)`, `unit.x` `(N_unit, 89)`, `weapon.x` `(N_weapon, 21)`
       - `global_context` `(1, 12)`
       - All 28 canonically sorted bidirectional HGT edge types
-      - Canonical Weapon-Ordered ActionTree on `HeteroData['action']` (`action.x: 17`,
+      - Canonical Weapon-Ordered ActionTree on `HeteroData['action']` (`action.x: 18`,
         with binary `HOLD_FIRE` vs. `DECLARE_FIRE` branching in Firing Phase, 3-slot node
         bindings, `last_primary_capable_slot` + TW p. 109 bijection guard, dynamic
         `weapon_heat_delta`, and `raw_meta` for live MegaMek decoding).
@@ -27,10 +27,12 @@ class StateParser:
 
     SCHEMA_VERSION = "1.0"
     HEX_FEAT_DIM = 16
-    UNIT_FEAT_DIM = 66
-    WEAPON_FEAT_DIM = 14
+    UNIT_FEAT_DIM = 89
+    WEAPON_FEAT_DIM = 21
     GLOBAL_CTX_DIM = 12
-    ACTION_FEAT_DIM = 17
+    ACTION_FEAT_DIM = 18
+    LOS_TARGET_ATTR_DIM = 7
+    LOS_THREAT_ATTR_DIM = 4
 
     # Canonical Sub-Action Type IDs (0..10) matching schema/state_schema.json
     ACTION_SELECT_UNIT = 0
@@ -165,6 +167,47 @@ class StateParser:
         sp = sorted(zip(src, dst))
         return torch.tensor(sp, dtype=torch.long).T.contiguous()
 
+    @staticmethod
+    def _sort_edge_pairs_with_attr(
+        pairs: List[List[int]] | List[Tuple[int, int]],
+        attrs: Optional[List[List[float]]],
+        attr_dim: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if not pairs:
+            return (
+                torch.empty((2, 0), dtype=torch.long),
+                torch.empty((0, attr_dim), dtype=torch.float32),
+            )
+        if attrs is not None and len(attrs) == len(pairs):
+            combined = sorted(
+                ((int(a), int(b), [float(v) for v in row[:attr_dim]]) for (a, b), row in zip(pairs, attrs)),
+                key=lambda t: (t[0], t[1]),
+            )
+            ei = torch.tensor([(t[0], t[1]) for t in combined], dtype=torch.long).T.contiguous()
+            ea = torch.tensor([t[2] for t in combined], dtype=torch.float32)
+            return ei, ea
+        sp = sorted((int(a), int(b)) for a, b in pairs)
+        ei = torch.tensor(sp, dtype=torch.long).T.contiguous()
+        ea = torch.zeros((len(sp), attr_dim), dtype=torch.float32)
+        return ei, ea
+
+    @staticmethod
+    def _sort_reversed_edge_index_with_attr(
+        edge_index: torch.Tensor, edge_attr: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        attr_dim = edge_attr.size(1) if edge_attr.dim() == 2 else 0
+        if edge_index.numel() == 0:
+            return (
+                torch.empty((2, 0), dtype=torch.long),
+                torch.empty((0, attr_dim), dtype=torch.float32),
+            )
+        src = edge_index[1].tolist()
+        dst = edge_index[0].tolist()
+        order = sorted(range(len(src)), key=lambda i: (src[i], dst[i]))
+        rev_ei = torch.tensor([(src[i], dst[i]) for i in order], dtype=torch.long).T.contiguous()
+        rev_ea = edge_attr[order].contiguous()
+        return rev_ei, rev_ea
+
     @classmethod
     def _make_action_feature(
         cls,
@@ -175,6 +218,7 @@ class StateParser:
         f3: float = 0.0,
         f4: float = 0.0,
         f5: float = 0.0,
+        f6: float = 0.0,
     ) -> List[float]:
         vec = [0.0] * cls.ACTION_FEAT_DIM
         if 0 <= action_type_id < 11:
@@ -185,6 +229,7 @@ class StateParser:
         vec[14] = float(f3)
         vec[15] = float(f4)
         vec[16] = float(f5)
+        vec[17] = float(f6)
         return vec
 
     def handle_topology(self, payload: Dict[str, Any]) -> None:
@@ -251,7 +296,7 @@ class StateParser:
             h_val = float(self.board_height or 17)
             data.global_context = torch.tensor(
                 [[
-                    turn / 50.0,
+                    min(turn, 300.0) / 300.0,
                     round_num / 30.0,
                     phase_norm,
                     1.0 if raw_state.get("is_initiative_winner", False) else 0.0,
@@ -291,7 +336,7 @@ class StateParser:
                     (2, 0), dtype=torch.long
                 )
 
-        # 3. Unit nodes (66 dims)
+        # 3. Unit nodes (89 dims)
         raw_entities = raw_state.get("entities") or []
         entity_id_map = [int(x) for x in (raw_state.get("entity_id_map") or [])]
         if raw_entities:
@@ -335,8 +380,8 @@ class StateParser:
                 if len(ent) > 20 and ent[20] > 0.5:
                     continue
                 if self.board_width > 0 and self.board_height > 0:
-                    ux = int(round(float(ent[1]) * w_denom))
-                    uy = int(round(float(ent[2]) * h_denom))
+                    ux = int(round(((float(ent[1]) + 1.0) * 0.5) * w_denom))
+                    uy = int(round(((float(ent[2]) + 1.0) * 0.5) * h_denom))
                     if 0 <= ux < self.board_width and 0 <= uy < self.board_height:
                         pairs.append((ui, uy * self.board_width + ux))
             occ_ei = self._sort_edge_pairs(pairs)
@@ -355,8 +400,44 @@ class StateParser:
             if rev_rel is not None:
                 data[dst, rev_rel, src].edge_index = self._sort_reversed_edge_index(ei)
 
-        add_ephemeral("los_target_edges", "unit", "unit", "LOSTarget", None)
-        add_ephemeral("los_threat_edges", "unit", "hex", "LOSThreat", "threatenedByLOS")
+        def add_ephemeral_with_attr(
+            key: str,
+            attr_key: str,
+            attr_dim: int,
+            src: str,
+            dst: str,
+            fwd_rel: str,
+            rev_rel: Optional[str],
+        ) -> None:
+            if self.ablate_ephemeral:
+                data[src, fwd_rel, dst].edge_index = torch.empty((2, 0), dtype=torch.long)
+                data[src, fwd_rel, dst].edge_attr = torch.empty((0, attr_dim), dtype=torch.float32)
+                if rev_rel is not None:
+                    data[dst, rev_rel, src].edge_index = torch.empty((2, 0), dtype=torch.long)
+                    data[dst, rev_rel, src].edge_attr = torch.empty((0, attr_dim), dtype=torch.float32)
+                return
+            ei, ea = self._sort_edge_pairs_with_attr(
+                raw_state.get(key) or [], raw_state.get(attr_key), attr_dim
+            )
+            data[src, fwd_rel, dst].edge_index = ei
+            data[src, fwd_rel, dst].edge_attr = ea
+            if rev_rel is not None:
+                rev_ei, rev_ea = self._sort_reversed_edge_index_with_attr(ei, ea)
+                data[dst, rev_rel, src].edge_index = rev_ei
+                data[dst, rev_rel, src].edge_attr = rev_ea
+
+        add_ephemeral_with_attr(
+            "los_target_edges", "los_target_edge_attr", self.LOS_TARGET_ATTR_DIM, "unit", "unit", "LOSTarget", None
+        )
+        add_ephemeral_with_attr(
+            "los_threat_edges",
+            "los_threat_edge_attr",
+            self.LOS_THREAT_ATTR_DIM,
+            "unit",
+            "hex",
+            "LOSThreat",
+            "threatenedByLOS",
+        )
         add_ephemeral("partial_cover_edges", "unit", "hex", "partialCover", "providesCoverAgainst")
         add_ephemeral("movement_threat_edges", "unit", "hex", "movementThreat", "threatenedByMove")
         for b in range(5):
@@ -368,7 +449,7 @@ class StateParser:
                 f"reachableTMM_{b}",
             )
 
-        # 7. Canonical Weapon-Ordered ActionTree (`action.x: 17`, 3-slot bindings, bijection guard)
+        # 7. Canonical Weapon-Ordered ActionTree (`action.x: 18`, 3-slot bindings, bijection guard)
         self._build_action_tree(
             data=data,
             context=context,
@@ -414,7 +495,7 @@ class StateParser:
 
         def push_node(
             atype: int,
-            cont: Tuple[float, float, float, float, float, float],
+            cont: Tuple[float, ...],
             par: int,
             nxt: int,
             src_u: int,
@@ -502,8 +583,8 @@ class StateParser:
                     )
                     continue
 
-                ux = int(round(float(unit_x[ui, 1].item()) * w_denom)) if ui < unit_x.size(0) else 0
-                uy = int(round(float(unit_x[ui, 2].item()) * h_denom)) if ui < unit_x.size(0) else 0
+                ux = int(round(((float(unit_x[ui, 1].item()) + 1.0) * 0.5) * w_denom)) if ui < unit_x.size(0) else 0
+                uy = int(round(((float(unit_x[ui, 2].item()) + 1.0) * 0.5) * h_denom)) if ui < unit_x.size(0) else 0
 
                 by_hex: Dict[int, List[Dict[str, Any]]] = {}
                 for pm in mvs:
@@ -564,11 +645,12 @@ class StateParser:
                                 mode = 1
                         tmm_val = float(pm.get("tmm", 0)) / 5.0
                         psr_risk = 1.0 if bool(pm.get("psr_risk", False)) else 0.0
+                        ends_prone = 1.0 if bool(pm.get("ends_prone", False)) else 0.0
                         pidx = int(pm.get("path_index", -1))
 
                         mp_node = push_node(
                             self.ACTION_MOVE_PATH,
-                            (mp_used, math.sin(fr), math.cos(fr), mode / 3.0, tmm_val, psr_risk),
+                            (mp_used, math.sin(fr), math.cos(fr), mode / 3.0, tmm_val, psr_risk, ends_prone),
                             mh_node,
                             -2,
                             ui,

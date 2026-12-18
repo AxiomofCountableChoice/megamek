@@ -40,8 +40,11 @@ pub enum BotProfile {
     /// Upgraded multi-unit MegaMek Princess-inspired tactical heuristic (default balanced).
     #[default]
     Princess,
+    /// Disciplined harder Princess profile mirroring MegaMek's `DEFAULT_HARD` / `HARD_UTILITY`
+    /// (higher TMM, strict anti-crowding, cover discipline, concentrated focus fire, flanking).
+    HardTactical,
     /// Per-episode varied Princess personalities mirroring MegaMek's BehaviorSettings presets
-    /// (Default, Ruthless, Berserk, Cautious Sniper, Cohesive Lance, Pirate + continuous jitter).
+    /// (`3/8 DEFAULT`, `2/8 HARD_TACTICAL`, `3/8` rotated specialists + continuous jitter).
     PrincessVaried,
     /// Original Phase-3 per-unit 2-pass heuristic (kept fixed for historical benchmarking).
     Legacy,
@@ -51,10 +54,11 @@ impl BotProfile {
     pub fn parse_str(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "princess" | "v2" | "default" => Ok(Self::Princess),
+            "hard_tactical" | "hard" | "default_hard" | "hard_utility" => Ok(Self::HardTactical),
             "princess_varied" | "varied" | "princess-varied" => Ok(Self::PrincessVaried),
             "legacy" | "v1" | "phase3" => Ok(Self::Legacy),
             other => Err(format!(
-                "Unknown bot profile '{other}'; expected 'princess', 'princess_varied', or 'legacy'"
+                "Unknown bot profile '{other}'; expected 'princess', 'hard_tactical', 'princess_varied', or 'legacy'"
             )),
         }
     }
@@ -62,6 +66,7 @@ impl BotProfile {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Princess => "princess",
+            Self::HardTactical => "hard_tactical",
             Self::PrincessVaried => "princess_varied",
             Self::Legacy => "legacy",
         }
@@ -193,15 +198,37 @@ impl PrincessPersonality {
         }
     }
 
-    /// Sample one of the 6 authentic Princess archetypes with 3/8 DEFAULT weighting + mild ±15% jitter.
+    /// Disciplined harder Princess profile mirroring MegaMek `DEFAULT_HARD` / `HARD_UTILITY`
+    /// (`agg=6, pres=6, fall=6, herd=6, brav=7, anti=2, tmm=4`, strong focus fire & flanking).
+    pub const fn hard_tactical() -> Self {
+        Self {
+            tmm_weight: 1.40,
+            cover_weight: 1.35,
+            fall_shame: 11.5,
+            herd_weight: 1.35,
+            anti_crowd_weight: 1.65,
+            bravery_scale: 1.65,
+            self_pres_scale: 1.25,
+            aggression_scale: 0.90,
+            range_bias: -0.5,
+            focus_fire_mult: 1.55,
+            heat_tolerance: 0.95,
+        }
+    }
+
+    /// Sample one of the authentic Princess archetypes with `3/8 DEFAULT + 2/8 HARD_TACTICAL + 3/8`
+    /// rotated specialists + mild ±15% continuous jitter.
     pub fn sample_varied(rng: &mut impl RngSource) -> Self {
         let base = match rng.random_int(8) {
             0 | 1 | 2 => Self::default_balanced(),
-            3 => Self::ruthless(),
-            4 => Self::berserk(),
-            5 => Self::cautious_sniper(),
-            6 => Self::cohesive_lance(),
-            _ => Self::pirate(),
+            3 | 4 => Self::hard_tactical(),
+            _ => match rng.random_int(5) {
+                0 => Self::ruthless(),
+                1 => Self::berserk(),
+                2 => Self::cautious_sniper(),
+                3 => Self::cohesive_lance(),
+                _ => Self::pirate(),
+            },
         };
         let mut jitter = || 0.85 + 0.30 * (rng.random_int(10_000) as f32 / 10_000.0);
         let j_focus = 0.92 + 0.16 * ((jitter() - 0.85) / 0.30);
@@ -439,6 +466,7 @@ pub fn choose_bot_action_path_with_profile(
     profile: BotProfile,
 ) -> Vec<usize> {
     let personality = match profile {
+        BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
         BotProfile::PrincessVaried => PrincessPersonality::sample_varied(rng),
         _ => PrincessPersonality::default_balanced(),
     };
@@ -459,13 +487,13 @@ pub fn choose_bot_action_path_with_personality(
         return Vec::new();
     }
     let path = match (profile, state.phase) {
-        (BotProfile::Princess | BotProfile::PrincessVaried, Phase::Movement) => {
+        (BotProfile::Princess | BotProfile::HardTactical | BotProfile::PrincessVaried, Phase::Movement) => {
             choose_movement_path_princess(state, tree, rng, temperature, personality)
         }
-        (BotProfile::Princess | BotProfile::PrincessVaried, Phase::Firing) => {
+        (BotProfile::Princess | BotProfile::HardTactical | BotProfile::PrincessVaried, Phase::Firing) => {
             choose_firing_path_princess(state, tree, rng, temperature, personality)
         }
-        (BotProfile::Princess | BotProfile::PrincessVaried, Phase::Physical) => {
+        (BotProfile::Princess | BotProfile::HardTactical | BotProfile::PrincessVaried, Phase::Physical) => {
             choose_physical_path(state, tree, rng, temperature, true)
         }
         (BotProfile::Legacy, Phase::Movement) => {

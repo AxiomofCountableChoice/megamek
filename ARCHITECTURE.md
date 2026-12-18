@@ -21,42 +21,45 @@ BattleTech features multiple stochastic elements governed by 2d6 dice rolls (to-
 We represent the board state as an **augmented heterogeneous graph** $(\mathcal{V}, \mathcal{E})$, strictly codified in [`schema/state_schema.json`](schema/state_schema.json) (`"schema_version": "1.0"`).
 
 #### Node Sets ($\mathcal{V} = \mathcal{V}_H \cup \mathcal{V}_U \cup \mathcal{V}_W$)
-Rather than encoding hand-crafted heuristics that restrict the representational capacity of the policy class or discard state information, we construct the state map $\phi: \mathcal{G} \to \mathcal{X}$ so that $\sigma(\phi)$ generates the full observable **$\sigma$-algebra** of Classic BattleTech ground combat—making $\phi(g_t)$ a **sufficient statistic** for the Markov transition kernel $\mathbb{P}(\cdot \mid g_t, a_t)$ and reward $\mathcal{R}(g_t, a_t)$. Each node feature vector $x_v \in \mathbb{R}^{d_\tau}$ is scaled into a closed, bounded hyper-rectangle $K_\tau = \prod_{j=1}^{d_\tau} [a_j, b_j]$ of comparable $O(1)$ coordinate scale (typically $[-1, 1.5]$), rendering the finite-dimensional input domain $K_x$ **compact** (Heine–Borel). Because every layer of the architecture (`LayerNorm` with $\varepsilon > 0$, `GELU`, `Softmax`, and affine projections) is $C^\infty$ (hence $C^1$), compactness guarantees via the Extreme Value Theorem that for any fixed parameter vector $\theta$—and uniformly over the training trajectory once `AdamW` confines $\theta_t$ to a compact $\ell_\infty$-box $K_\theta$ (§3.5)—both the input Jacobian $\nabla_x f_\theta$ and parameter gradient $\nabla_\theta \mathcal{L}$ remain strictly bounded, providing global Lipschitz continuity, uniform approximation over the legal state space, and well-conditioned Jacobians through the pre-projection per-node-type `LayerNorm` (preventing large-scale raw features from dominating $\text{Var}(x)$ and suppressing smaller-scale sensitivities):
+Rather than encoding hand-crafted heuristics that restrict the representational capacity of the policy class or discard state information, we construct the state map $\phi: \mathcal{G} \to \mathcal{X}$ so that $\sigma(\phi)$ generates the full observable **$\sigma$-algebra** of Classic BattleTech ground combat—making $\phi(g_t)$ a **sufficient statistic** for the Markov transition kernel $\mathbb{P}(\cdot \mid g_t, a_t)$ and reward $\mathcal{R}(g_t, a_t)$. Each node feature vector $x_v \in \mathbb{R}^{d_\tau}$ is scaled into a closed, bounded hyper-rectangle $K_\tau = \prod_{j=1}^{d_\tau} [a_j, b_j]$ of comparable $O(1)$ coordinate scale (typically $[-1, 1.5]$), rendering the finite-dimensional input domain $K_x$ **compact** (Heine–Borel). Because every layer of the architecture (`LayerNorm` with $\varepsilon > 0$, `GELU`, `Softmax`, and affine projections) is $C^\infty$ (hence $C^1$), compactness guarantees via the Extreme Value Theorem that for any fixed parameter vector $\theta$—and uniformly over the training trajectory once `AdamW` confines $\Theta_k$ to a compact $\ell_\infty$-box $K_\Theta$ (§3.6)—both the input Jacobian $\nabla_x f_\theta$ and parameter gradient $\nabla_\theta \mathcal{L}$ remain strictly bounded, providing global Lipschitz continuity, uniform approximation over the legal state space, and well-conditioned Jacobians through the pre-projection per-node-type `LayerNorm` (preventing large-scale raw features from dominating $\text{Var}(x)$ and suppressing smaller-scale sensitivities):
 
-1. **Hex Nodes ($\mathcal{V}_H$, 16 dims):** Terrain geometry and physical map scale:
-   `x/(W-1)`, `y/(H-1)`, `min(x, W-1-x)/16`, `min(y, H-1-y)/17` *(preserving physical hex distance to every map border across `16x17` and `32x34` battlefields)*, `elevation/10`, `light_woods`, `heavy_woods`, `water_depth/4`, `rough`, `pavement`, `road`, `fire_smoke`, `building_cf/100`, `objective_vp/10`, `is_extraction_zone`, `(elevation - mean_elev)/10`.
-2. **Entity Nodes ($\mathcal{V}_U$, 66 dims — Combined-Arms Ground $\sigma$-Algebra):** Complete unit status, damage state, and combined-arms ground capabilities in MegaMek's `Mek.LOC_*` ordering (`HD, CT, RT, LT, RA, LA, RL, LL`, mapping Tank `LOC_BODY = 0` and Infantry troopers cleanly):
-   `is_friendly`, `x_norm`, `y_norm`, `sin/cos(facing)`, `sin/cos(secondary_facing)`, `heat/30`, `heat_capacity/30`, `armor_ratio`, `internal_ratio`, `tmm/5`, `speed_mode/3`, `gunnery/8`, `piloting/8`, `walk_mp/10`, `run_mp/15`, `jump_mp/10`, `weight/100`, `is_prone`, `is_destroyed`, `is_immobile`, `is_shutdown`, `pilot_unconscious`, `gyro_hits/2`, `engine_hits/3`, `sensor_hits/2`, `la_actuator_penalty/4`, `ra_actuator_penalty/4`, `leg_actuator_hits/8`, `is_done_this_phase`, `unit_class_one_hot(4: BipedMek/Vehicle/Infantry/Other)`, `height/3`, 8 front armor ratios, 3 rear armor ratios (`CT, RT, LT`), 8 internal structure ratios, `initial_bv/3000`, `crew_hits/6`, `is_secondary_facing_locked` *(prone Mek, turretless Tank, or turret-locked Tank)*, and 8 per-location explosive ammo blast potentials `min(explosive_ammo_dmg[loc], 200)/200`.
-3. **Weapon Nodes ($\mathcal{V}_W$, 14 dims):** Weapon kinematics, logistics, and mount geometry:
-   `min_range/24`, `short_range/24`, `medium_range/24`, `long_range/24`, `max_damage/20`, `is_operable`, `is_cluster`, `rack_size/20`, `ammo_ratio` (`1.0` for energy/unlimited else `min(pooled_shots, 20)/20`), `heat/15`, `is_heat_weapon`, `location_idx/7`, `is_rear_mounted` *(Mek rear-mounted or Tank `LOC_REAR` hull mount)*, `tracks_secondary_facing` *(`1.0` for Mek torso/arm/head, Tank turret/turret2, Infantry 360°; `0.0` for Tank hull mounts or Mek leg mounts)*.
+1. **Hex Nodes ($\mathcal{V}_H$, 16 dims):** Centered $R_{180}$-symmetric terrain geometry and physical map scale:
+   `2*(x/(W-1))-1`, `2*(y/(H-1))-1` *(centered in $[-1, 1]$ so $180^\circ$ map rotation is exact sign-flip negation $(x, y) \mapsto (-x, -y)$)*, `min(x, W-1-x)/16`, `min(y, H-1-y)/17` *(preserving physical hex distance to every map border across `16x17` and `32x34` battlefields)*, `elevation/10`, `light_woods`, `heavy_woods`, `water_depth/4`, `rough`, `pavement`, `road`, `fire_smoke`, `building_cf/100`, `objective_vp/10`, `is_extraction_zone`, `(elevation - mean_elev)/10`.
+2. **Entity Nodes ($\mathcal{V}_U$, 89 dims — Complete Combined-Arms Ground $\sigma$-Algebra):** Complete unit status, relative + absolute damage state, intra-round heat/movement/arm-fire memory, and combined-arms ground capabilities in MegaMek's `Mek.LOC_*` ordering (`HD, CT, RT, LT, RA, LA, RL, LL`, mapping Tank `LOC_BODY = 0` and Infantry troopers cleanly):
+   * `0..57`: `is_friendly`, centered `x_norm`, `y_norm` $\in [-1, 1]$, `sin/cos(facing)`, `sin/cos(secondary_facing)`, `heat/30`, `heat_capacity/30`, `armor_ratio`, `internal_ratio`, `tmm/5`, `speed_mode/3`, `gunnery/8`, `piloting/8`, `walk_mp/10`, `run_mp/15`, `jump_mp/10`, `weight/100`, `is_prone`, `is_destroyed`, `is_immobile`, `is_shutdown`, `pilot_unconscious`, `gyro_hits/2`, `engine_hits/3`, `sensor_hits/2`, `la_actuator_penalty/4`, `ra_actuator_penalty/4`, `leg_actuator_hits/8`, `is_done_this_phase`, `unit_class_one_hot(4: BipedMek/Vehicle/Infantry/Other)`, `height/3`, 8 front armor ratios, 3 rear armor ratios (`CT, RT, LT`), 8 internal structure ratios, `initial_bv/3000`, `crew_hits/6`, `is_secondary_facing_locked` *(prone Mek, turretless Tank, or turret-locked Tank)*.
+   * `58..65`: 8 per-location explosive ammo blast potentials `min(explosive_ammo_dmg[loc], 200)/200`.
+   * `66..84`: **Absolute remaining armor & internal structure** — 8 front armor (`min(armor, 75)/50`), 3 rear armor `CT/RT/LT` (`min(rear, 30)/20`), 8 internal structure (`min(internal, 52.5)/35`) — closing the critical $\sigma$-algebra gap where ratio-only features conflated a Locust's 50% CT (`5` pts) with an Atlas's 50% CT (`23` pts) against fixed discrete weapon damages (`5, 8, 10, 20`).
+   * `85..88`: **Intra-round Markov state** — `committed_round_heat` (`min(move_heat + heat_buildup + pending_weapon_heat, 45)/30`), `hexes_moved_norm` (`min(hexes_moved, 15)/15`, disambiguating Jump heat & movement distance beyond TMM), and `arm_fired_la`, `arm_fired_ra` *(closing the Physical Phase Punch legality $\sigma$-algebra gap)*.
+3. **Weapon Nodes ($\mathcal{V}_W$, 21 dims):** Weapon kinematics, logistics, and exact categorical mount geometry:
+   `min_range/24`, `short_range/24`, `medium_range/24`, `long_range/24`, `max_damage/20`, `is_operable`, `is_cluster`, `rack_size/20`, `ammo_ratio` (`1.0` for energy/unlimited else `min(pooled_shots, 20)/20`), `heat/15`, `is_heat_weapon`, **8-dim categorical location one-hot** (`loc_0_hd..loc_7_ll`, replacing the false ordinal `location_idx/7` so Left/Right Torso and Arm survivability map directly to unit damage slots), `is_rear_mounted` *(Mek rear-mounted or Tank `LOC_REAR` hull mount)*, `tracks_secondary_facing` *(`1.0` for Mek torso/arm/head, Tank turret/turret2, Infantry 360°; `0.0` for Tank hull mounts or Mek leg mounts)*.
 
-#### Directed & Bidirectional Edge Sets ($\mathcal{E}$, 28 Edge Types)
-We define 28 edge types capturing both battlefield geometry and bidirectional message flow (allowing terrain, cover, threat, and reachability covariates to aggregate back into unit and weapon embeddings during HGT message passing):
+#### Directed & Bidirectional Edge Sets ($\mathcal{E}$, 28 Edge Types + $SE(2)$-Invariant Edge Attributes)
+We define 28 edge types capturing both battlefield geometry and bidirectional message flow, paired with exact **$SE(2)$-invariant continuous edge attributes** on LOS relations so tactical range, elevation advantage, woods modifiers, and firing/aspect angles are directly observable without memorizing absolute map coordinates:
 
-1. Edges for showing two hexes are adjacent, and which of the 6 hex-sides they connect via ($i \in \{0, \dots, 5\}$, each hop representing exactly 1 physical BattleTech hex):
+1. Hex adjacency edges connecting the 6 hex-sides ($i \in \{0, \dots, 5\}$, each hop representing exactly 1 physical BattleTech hex), parameterized via a **$C_6$ shared-base relational kernel** (§2.1):
    $$\mathcal{E}_{\text{hexAdj}_i}: \mathcal{V}_H \to \mathcal{V}_H$$
-2. Bidirectional edges showing which hex a unit occupies (and which unit occupies a hex, enabling terrain covariates to flow into unit embeddings):
+2. Bidirectional occupancy edges (`occupies`, `occupied_by`):
    $$\mathcal{E}_{\text{occupies}}: \mathcal{V}_U \to \mathcal{V}_H, \quad \mathcal{E}_{\text{occupied\_by}}: \mathcal{V}_H \to \mathcal{V}_U$$
-3. Bidirectional edges showing which unit a weapon is equipped to (and which weapons a unit mounts):
+3. Bidirectional equipment edges (`equips`, `equipped_with`):
    $$\mathcal{E}_{\text{equips}}: \mathcal{V}_W \to \mathcal{V}_U, \quad \mathcal{E}_{\text{equipped\_with}}: \mathcal{V}_U \to \mathcal{V}_W$$
-4. Bidirectional edges showing which hexes a unit can move to across TMM brackets ($i \in \{0, \dots, 4\}$), allowing reachable terrain features to aggregate back into the unit's embedding:
+4. Bidirectional reachability edges across TMM brackets ($i \in \{0, \dots, 4\}$):
    $$\mathcal{E}_{\text{moveTypeTMM}_i}: \mathcal{V}_U \to \mathcal{V}_H, \quad \mathcal{E}_{\text{reachableTMM}_i}: \mathcal{V}_H \to \mathcal{V}_U$$
-5. Bidirectional edges showing which hexes an unactivated enemy can move to (`movementThreat` and its reverse `threatenedByMove`):
+5. Bidirectional enemy movement-threat edges (`movementThreat`, `threatenedByMove`):
    $$\mathcal{E}_{\text{movementThreat}}: \mathcal{V}_U \to \mathcal{V}_H, \quad \mathcal{E}_{\text{threatenedByMove}}: \mathcal{V}_H \to \mathcal{V}_U$$
-6. Bidirectional edges showing which hexes are in LOS of enemy units (`LOSThreat` and its reverse `threatenedByLOS`):
+6. Bidirectional enemy LOS-threat edges (`LOSThreat`, `threatenedByLOS`), each carrying a **4-dim $SE(2)$-invariant `edge_attr`** `e_LOSThreat = [dist/24, (elev_e - elev_h)/10, los_mod/4, cos(bearing(e->h) - facing_e)]`:
    $$\mathcal{E}_{\text{LOSThreat}}: \mathcal{V}_U \to \mathcal{V}_H, \quad \mathcal{E}_{\text{threatenedByLOS}}: \mathcal{V}_H \to \mathcal{V}_U$$
-7. Directed edges showing which enemies are in LOS of a unit:
+7. Directed unit-to-unit LOS edges (`LOSTarget`), carrying a **7-dim $SE(2)$-invariant `edge_attr`** `e_LOSTarget = [dist/24, (elev_u - elev_t)/10, los_mod/4, sin/cos(bearing(u->t) - sec_facing_u), sin/cos(bearing(t->u) - facing_t)]` *(strictly invariant under $R_{180}$ board rotation and hex translation!)*:
    $$\mathcal{E}_{\text{LOSTarget}}: \mathcal{V}_U \to \mathcal{V}_U$$
-8. Bidirectional edges showing which hexes provide partial cover against enemy units (`partialCover` and its reverse `providesCoverAgainst`):
+8. Bidirectional partial-cover edges (`partialCover`, `providesCoverAgainst`):
    $$\mathcal{E}_{\text{partialCover}}: \mathcal{V}_U \to \mathcal{V}_H, \quad \mathcal{E}_{\text{providesCoverAgainst}}: \mathcal{V}_H \to \mathcal{V}_U$$
-9. Directed edges showing which weapons have declared an attack against which target unit during the firing phase:
+9. Directed declared-attack edges during the Firing Phase (`targeted`):
    $$\mathcal{E}_{\text{targeted}}: \mathcal{V}_W \to \mathcal{V}_U$$
 
 Defining:
 $$\mathcal{V} = \mathcal{V}_U \cup \mathcal{V}_W \cup \mathcal{V}_H, \qquad \mathcal{E} = \bigcup_{e \in \mathcal{T}} \mathcal{E}_e$$
 
-we pair the board graph $(\mathcal{V}, \mathcal{E})$ with global phase metadata vector $p_t \in \mathcal{P} \subset \mathbb{R}^{12}$:
-* Turn and round counters (`turn/50`, `round/30`)
+we pair the board graph $(\mathcal{V}, \mathcal{E})$ with strictly compact global phase metadata vector $p_t \in \mathcal{P} \subset [0, 1]^{12}$:
+* Bounded turn and round counters (`min(turn, 300)/300`, `round/30`) — eliminating the unbounded `turn/50` drift in 4v4/5v5 matches
 * Current phase identifier (`phase_id/2`) and initiative status (`is_init_winner`)
 * Remaining unit activations (`my_act/12`, `enemy_act/12`)
 * Normalized surviving force Battle Values and Victory Points (`bv1_norm`, `bv2_norm`, `vp1`, `vp2`)
@@ -72,21 +75,21 @@ BattleTech's action space is extremely sparse and state-dependent (the phase dic
 
 However, every BattleTech turn declaration decomposes into a sequence of smaller atomic sub-decisions before the game state advances under the transition kernel. We define $\mathcal{A}$ as the space of all actions and $\mathcal{A}_g$ as the legal action set for state $g \in \mathcal{G}$, encoded directly on `HeteroData['action']` as a **Unified Phase-Agnostic Canonical Action Tree** whose Step-0 roots (`parent_idx = -1`) are always selectable units (`SELECT_UNIT`).
 
-Each tree node belongs to one of 11 sub-action types and carries a 17-dim feature vector $x_{a_k} \in \mathbb{R}^{17}$ (11-dim one-hot type + 6 bounded continuous covariates):
+Each tree node belongs to one of 11 sub-action types and carries an 18-dim feature vector $x_{a_k} \in \mathbb{R}^{18}$ (11-dim one-hot type + 7 bounded continuous covariates):
 
-| Type ID | Sub-Action Name | Parent | `next_parent_idx` | Continuous Covariates `[f0..f5]` |
+| Type ID | Sub-Action Name | Parent | `next_parent_idx` | Continuous Covariates `[f0..f6]` |
 | :--- | :--- | :--- | :--- | :--- |
-| `0` | `SELECT_UNIT` | Root (`-1`) | Self | `[phase/2, 0, 0, 0, 0, 0]` |
-| `1` | `MOVE_HEX` | `SELECT_UNIT` | Self | `[dist/15, dest_elev/10, has_woods, has_water, cover_flag, best_tmm/5]` |
-| `2` | `MOVE_PATH` | `MOVE_HEX` | Terminal (`-2`) | `[mp/15, sin_f, cos_f, mode/3, tmm/5, psr_risk]` |
-| `3` | `TORSO_TWIST` | `DECLARE_FIRE` | Self | `[twist (-1, 0, +1), 0, 0, 0, 0, 0]` |
-| `4` | `SELECT_PRIMARY_TARGET` | `TORSO_TWIST` | `weapon_slot_0` group | `[num_elig_weapons/10, max_exp_dmg/40, dist/24, target_armor_ratio, 0, 0]` |
-| `5` | `WEAPON_ASSIGN_TARGET` | `weapon_slot_i` | `weapon_slot_{i+1}` (or `-2`) | `[P(2d6 >= to_hit), is_primary, exp_dmg/20, heat/15, ammo_ratio, is_rear_arc]` |
-| `6` | `WEAPON_SKIP` | `weapon_slot_i` | `weapon_slot_{i+1}` (or `-2`) | `[0, 0, 0, 0, 0, 0]` |
-| `7` | `SELECT_PHYSICAL_TARGET` | `SELECT_UNIT` | Self | `[target_armor_ratio, target_is_prone, 0, 0, 0, 0]` |
-| `8` | `PHYSICAL_ATTACK` | `SELECT_PHYSICAL_TARGET` | Terminal (`-2`) | `[P(2d6 >= to_hit), atk_type/3, exp_dmg/20, self_psr_risk, 0, 0]` |
-| `9` | `END_OR_HOLD_FIRE` | `SELECT_UNIT` | Terminal (`-2`) | `[phase/2, 0, 0, 0, 0, 0]` |
-| `10` | `DECLARE_FIRE` | `SELECT_UNIT` | Self | `[phase/2, 0, 0, 0, 0, 0]` |
+| `0` | `SELECT_UNIT` | Root (`-1`) | Self | `[phase/2, 0, 0, 0, 0, 0, 0]` |
+| `1` | `MOVE_HEX` | `SELECT_UNIT` | Self | `[dist/15, dest_elev/10, has_woods, has_water, cover_flag, best_tmm/5, 0]` |
+| `2` | `MOVE_PATH` | `MOVE_HEX` | Terminal (`-2`) | `[mp/15, sin_f, cos_f, mode/3, tmm/5, psr_risk, ends_prone]` |
+| `3` | `TORSO_TWIST` | `DECLARE_FIRE` | Self | `[twist (-1, 0, +1), 0, 0, 0, 0, 0, 0]` |
+| `4` | `SELECT_PRIMARY_TARGET` | `TORSO_TWIST` | `weapon_slot_0` group | `[num_elig_weapons/10, max_exp_dmg/40, dist/24, target_armor_ratio, 0, 0, 0]` |
+| `5` | `WEAPON_ASSIGN_TARGET` | `weapon_slot_i` | `weapon_slot_{i+1}` (or `-2`) | `[P(2d6 >= to_hit), is_primary, exp_dmg/20, heat/15, ammo_ratio, is_rear_arc, 0]` |
+| `6` | `WEAPON_SKIP` | `weapon_slot_i` | `weapon_slot_{i+1}` (or `-2`) | `[0, 0, 0, 0, 0, 0, 0]` |
+| `7` | `SELECT_PHYSICAL_TARGET` | `SELECT_UNIT` | Self | `[target_armor_ratio, target_is_prone, 0, 0, 0, 0, 0]` |
+| `8` | `PHYSICAL_ATTACK` | `SELECT_PHYSICAL_TARGET` | Terminal (`-2`) | `[P(2d6 >= to_hit), atk_type/3, exp_dmg/20, self_psr_risk, 0, 0, 0]` |
+| `9` | `END_OR_HOLD_FIRE` | `SELECT_UNIT` | Terminal (`-2`) | `[phase/2, 0, 0, 0, 0, 0, 0]` |
+| `10` | `DECLARE_FIRE` | `SELECT_UNIT` | Self | `[phase/2, 0, 0, 0, 0, 0, 0]` |
 
 #### Phase Trajectories, Binary `DECLARE_FIRE` Branching & Weapon-Phase 1-to-1 Bijection
 1. **Movement Phase:** `SELECT_UNIT` $\to$ `MOVE_HEX` (reachable hexes only) $\to$ `MOVE_PATH` (facing + Walk/Run/Jump mode; terminal).
@@ -134,38 +137,38 @@ $$\mathcal{M} = \langle \mathcal{G}, \mathcal{A}^1, \mathcal{A}^2, \mathbb{P}, \
 
 The architecture separates **Shared Global-Local Graph Representation** from **Macro-Value Estimation (Attention-Pooled Scalar Critic)** and **Micro-Tactical Action Selection (3-Slot Autoregressive Latent-Memory Pointer Actor)**.
 
-### 2.0 Complete End-to-End Architecture Diagram (`d=256, K=48` $\approx 15.78\text{M}$ params)
+### 2.0 Complete End-to-End Architecture Diagram (`d=256, K=48` $= 14.84\text{M}$ params)
 
 ```mermaid
 flowchart TD
     subgraph Inputs["Graph Inputs (state_schema.json v1.0)"]
-        XH["Hex Nodes<br/>(N_H, 16)"]
-        XU["Unit Nodes<br/>(N_U, 66)"]
-        XW["Weapon Nodes<br/>(N_W, 14)"]
-        CTX["Global Context p_t<br/>(B, 12)"]
-        E28["28 Bidirectional<br/>Typed Edges"]
+        XH["Hex Nodes<br/>(N_H, 16) — Centered [-1, 1]"]
+        XU["Unit Nodes<br/>(N_U, 89) — Full Sigma-Algebra"]
+        XW["Weapon Nodes<br/>(N_W, 21) — 8-dim Loc One-Hot"]
+        CTX["Global Context p_t<br/>(B, 12) — Bounded turn/300"]
+        E28["28 Bidirectional Typed Edges<br/>+ SE(2) edge_attr (LOSTarget:7, LOSThreat:4)"]
     end
 
-    subgraph Encoder["Shared Encoder (~13.27M @ d=256, K=48)"]
+    subgraph Encoder["Shared Geometric Encoder (12.33M @ d=256, K=48)"]
         PROJ["Per-Type Projection<br/>LayerNorm -> Linear -> d"]
-        HGT1["Stage 1: 4x Pre-Norm<br/>ResidualHGTLayer (28 edges)"]
+        HGT1["Stage 1: 4x Geometric Pre-Norm<br/>ResidualHGTLayer (C_6 hexAdj + SE(2) edge_attr)"]
         PRPW["Interstitial Perceiver RPW<br/>Read(K=48 over all nodes) -> 2x SelfAttn -> Gated Write"]
-        HGT2["Stage 2: 2x Pre-Norm<br/>ResidualHGTLayer (28 edges)"]
+        HGT2["Stage 2: 2x Geometric Pre-Norm<br/>ResidualHGTLayer (C_6 hexAdj + SE(2) edge_attr)"]
         PFIN["Final Perceiver Read<br/>Read(K=48) -> 1x SelfAttn -> Z_latent (B, 48, d)"]
         CMLP["Context MLP<br/>LN(12) -> d -> GELU -> d -> z_ctx (B, 1, d)"]
         MEM["Shared Latent Memory M_t<br/>[Z_latent ; z_ctx] (B, 49, d)"]
     end
 
-    subgraph Critic["AttentionPooledCritic (~0.53M @ d=256)"]
+    subgraph Critic["AttentionPooledCritic (0.53M @ d=256)"]
         VQ["4 Learned Value Queries Q_val (4, d)<br/>Pre-Norm Cross-Attention over M_t -> (B, 4, d)"]
         VFLAT["Residual + Flatten (B, 4d) -> Linear(4d, d)<br/>-> LayerNorm -> GELU -> Linear(d, 1)"]
-        VOUT["Scalar Value V(g_t)<br/>(B, 1) — MSE vs Macro V-Trace v_t"]
+        VOUT["Scalar Value V(g_t)<br/>(B, 1) — MSE vs Pure Macro V-Trace v_t"]
     end
 
-    subgraph Actor["ActionConditionedPointer Actor (~1.98M @ d=256)"]
-        ACT_IN["Action Tree Nodes x_a (N_A, 17)<br/>11 one-hot (incl. DECLARE_FIRE) + 6 cont."]
+    subgraph Actor["ActionConditionedPointer Actor (1.98M @ d=256)"]
+        ACT_IN["Action Tree Nodes x_a (N_A, 18)<br/>11 one-hot (incl. DECLARE_FIRE) + 7 cont."]
         GATHER["3-Slot Node Gather<br/>H_srcUnit + H_target(hex/unit) + H_weapon + x_a"]
-        AMLP["ActionMLP<br/>Linear(3d+17, d) -> LN -> GELU -> Linear(d, d) -> e_a"]
+        AMLP["ActionMLP<br/>Linear(3d+18, d) -> LN -> GELU -> Linear(d, d) -> e_a"]
         HIST["Causal Action History<br/>[START, e_{a_0}+h_heat, ..., e_{a_{k-1}}+h_heat] + PosEnc"]
         TDEC["2-Layer Causal TransformerDecoder<br/>Cross-Attending to M_t (B, 49, d) -> s_k (B, d)"]
         PTR["Scaled Bilinear Pointer<br/>Logits(zeta) = (s_k W_ptr e_zeta) / sqrt(d)<br/>Masked Softmax over Legal Children C(a_{k-1})"]
@@ -188,15 +191,18 @@ flowchart TD
     TDEC & AMLP --> PTR
 ```
 
-### 2.1 Multi-Stage Residual HGT with Interstitial Full-Board Perceiver Enrichment
-The state graph $g_t = (b_t, p_t)$ consists of nodes $n \in \mathcal{V}_{b_t}$ and edges $\varepsilon \in \mathcal{E}_{b_t}$ with node-type identifier $\tau(n)$, edge-type identifier $\phi(\varepsilon)$, and 1-hop neighbourhood $\mathcal{N}_{b_t}(n)$.
+### 2.1 Symmetry-Preserving Geometric HGT with Interstitial Full-Board Perceiver
+The state graph $g_t = (b_t, p_t)$ consists of nodes $n \in \mathcal{V}_{b_t}$, typed edges $\varepsilon \in \mathcal{E}_{b_t}$ with optional $SE(2)$-invariant edge attribute $e_\varepsilon \in \mathbb{R}^{d_\varepsilon}$, node-type identifier $\tau(n)$, edge-type identifier $\phi(\varepsilon)$, and 1-hop neighbourhood $\mathcal{N}_{b_t}(n)$.
 
 1. **Normalized Projections:** Each node type $\tau \in \{\text{hex}, \text{unit}, \text{weapon}\}$ passes through `LayerNorm(d_in) -> Linear(d_in, d)` before message passing.
-2. **Heterogeneous Graph Transformer (HGT) Message Passing:** Within each Pre-Norm residual HGT layer $l$:
+2. **Geometric Residual HGT Message Passing ($C_6$ Shared-Base `hexAdj` + $SE(2)$ `edge_attr`):** Within each Pre-Norm residual HGT layer $l$:
    $$\tilde{h}_n^{(l-1)} = \text{LayerNorm}\!\left(h_n^{(l-1)}\right)$$
    $$Q(n_\iota) = \tilde{h}_{n_\iota}^{(l-1)} W_{Q\text{-}\tau(n_\iota)}, \quad K(n_s) = \tilde{h}_{n_s}^{(l-1)} W_{K\text{-}\tau(n_s)}, \quad V(n_s) = \tilde{h}_{n_s}^{(l-1)} W_{V\text{-}\tau(n_s)}$$
-   $$\text{Attention}(n_s, \varepsilon_{s,\iota}, n_\iota) = \underset{\forall n_s \in \mathcal{N}_{b_t}(n_\iota)}{\text{Softmax}} \left( \frac{K(n_s) W^{\text{ATT}}_{\phi(\varepsilon_{s,\iota})} Q(n_\iota)^T}{\sqrt{d}} \cdot \mu_{\langle \tau(n_s), \phi(\varepsilon_{s,\iota}), \tau(n_\iota) \rangle} \right)$$
-   $$h_{n_\iota}^{(l)} = h_{n_\iota}^{(l-1)} + \text{GELU} \left( \sum_{n_s \in \mathcal{N}_{b_t}(n_\iota)} \text{Attention}(n_s, \varepsilon_{s,\iota}, n_\iota) \cdot \left(V(n_s) W^{\text{MSG}}_{\phi(\varepsilon_{s,\iota})}\right) W_{A\text{-}\tau(n_\iota)} \right)$$
+   * **$C_6$ Shared-Base Hex Adjacency:** Rather than allocating 6 completely unshared $(d \times d)$ compass weight matrices for `hexAdj_0..5` (which forces the network to re-learn hex traversal physics independently in all 6 directions), all 6 hex-side relations share **one base relational attention/message kernel** $(W^{\text{ATT}}_{\text{hexAdj}}, W^{\text{MSG}}_{\text{hexAdj}})$ modulated by a smooth $C_6$ direction embedding of $(\sin(k\pi/3), \cos(k\pi/3)) \in \mathbb{R}^2$—cutting `~0.94M` redundant parameters across 6 HGT layers at $d=256$ while directly encoding rotational structure.
+   * **$SE(2)$-Invariant Edge Conditioning:** On `LOSTarget` ($d_\varepsilon = 7$) and `LOSThreat` / `threatenedByLOS` ($d_\varepsilon = 4$), edge attributes add a learned per-head attention logit bias $b_{\phi}(e_\varepsilon) \in \mathbb{R}^H$ and residual message offset $m_{\phi}(e_\varepsilon) \in \mathbb{R}^d$, making relative range, elevation differential, woods modifiers, and firing/aspect arcs directly visible in 1-hop message passing:
+   $$\text{Attention}(n_s, \varepsilon_{s,\iota}, n_\iota) = \underset{\forall n_s \in \mathcal{N}_{b_t}(n_\iota)}{\text{Softmax}} \left( \frac{K(n_s) W^{\text{ATT}}_{\phi(\varepsilon_{s,\iota})} Q(n_\iota)^T}{\sqrt{d}} \cdot \mu_{\langle \tau(n_s), \phi(\varepsilon_{s,\iota}), \tau(n_\iota) \rangle} + b_{\phi(\varepsilon_{s,\iota})}(e_{\varepsilon_{s,\iota}}) \right)$$
+   $$h_{n_\iota}^{(l)} = h_{n_\iota}^{(l-1)} + \text{GELU} \left( \sum_{n_s \in \mathcal{N}_{b_t}(n_\iota)} \text{Attention}(n_s, \varepsilon_{s,\iota}, n_\iota) \cdot \left(V(n_s) W^{\text{MSG}}_{\phi(\varepsilon_{s,\iota})} + m_{\phi(\varepsilon_{s,\iota})}(e_{\varepsilon_{s,\iota}})\right) W_{A\text{-}\tau(n_\iota)} \right)$$
+   * **Exact $R_{180}$ Board Automorphism Augmentation:** On even-width BattleTech odd-q boards (`16x17`, `32x34`), rotating the board $180^\circ$ ($(x, y) \mapsto (W-1-x, H-1-y)$, facing $f \mapsto (f+3)\bmod 6$, `road_exits` bit-rotated by 3) is an **exact graph automorphism** that preserves hex adjacency, LOS, range, elevation, and every $SE(2)$-invariant `edge_attr` bit-for-bit. `VecBattleTechEnv` pairs each board with its exact $R_{180}$ twin during training so West-vs.-East tactical deployment symmetry is learned natively without directional overfitting.
 3. **Interstitial Full-Board Perceiver Read–Process–Write ($O(K \cdot N_{\text{all}})$, zero new edges):**
    To break the 4-hop hex receptive field barrier without $O(N^2)$ attention or feature washout from mean/max pooling, we form $H_{\text{all}} = (H_{\text{hex}} + \tau_{\text{hex}}) \cup (H_{\text{unit}} + \tau_{\text{unit}}) \cup (H_{\text{weapon}} + \tau_{\text{weapon}})$ and interleave a Perceiver RPW block between HGT stages `hgt_stages=(4, 2)` (with $K=32$ at $d=128$ or $K=48$ at $d=256$):
    * **Read:** $Z = \text{MultiHeadAttention}(Q=L,\, K=H_{\text{all}},\, V=H_{\text{all}}) \in \mathbb{R}^{K \times d}$
@@ -209,7 +215,7 @@ The state graph $g_t = (b_t, p_t)$ consists of nodes $n \in \mathcal{V}_{b_t}$ a
 ---
 
 ### 2.2 3-Slot Action Embeddings & Latent-Memory Transformer Pointer Actor
-Every candidate sub-action $a_k \in \mathcal{V}_{\mathcal{A}_g^\eta}$ uses **three dedicated node-embedding slots** (preventing overwrite between target unit and target weapon; unused slots with `idx = -1` are zero-masked to $\mathbf{0} \in \mathbb{R}^d$, while the 11-dim sub-action type one-hot in $x_{a_k} \in \mathbb{R}^{17}$ provides a learned per-type bias):
+Every candidate sub-action $a_k \in \mathcal{V}_{\mathcal{A}_g^\eta}$ uses **three dedicated node-embedding slots** (preventing overwrite between target unit and target weapon; unused slots with `idx = -1` are zero-masked to $\mathbf{0} \in \mathbb{R}^d$, while the 11-dim sub-action type one-hot in $x_{a_k} \in \mathbb{R}^{18}$ provides a learned per-type bias):
 
 $$e_{a_k} = \text{ActionMLP}\Big( H_{\text{sourceUnit}} \oplus H_{\text{targetNode (hex or unit)}} \oplus H_{\text{weapon}} \oplus x_{a_k} \Big) \quad \forall a_k \in \mathcal{V}_{\mathcal{A}_g^\eta}$$
 
@@ -245,64 +251,155 @@ The current architecture operates strictly on the contemporary spatial graph, as
 
 ## 3. Optimization Framework: Macro-Level IMPALA (V-Trace)
 
-Aligned with Espeholt et al. (2018, IMPALA), trajectory generation runs in parallel CPU threads inside `rust-sim/` (`VecBattleTechEnv` or multi-worker async actors running diverse board/opponent configurations) decoupled from batched GPU optimization (RTX 5090). Core training remains **100% model-free**—using `rust-sim/` strictly as a fast, verified rules engine with zero simulator rollback or lookahead.
+Aligned with Espeholt et al. (2018, IMPALA), trajectory generation runs in parallel CPU threads (`rust-sim/` `VecBattleTechEnv`, or heterogeneous multi-worker async actors running diverse board/opponent configurations) decoupled from batched GPU optimization (RTX 5090). Core training remains **100% model-free**—using `rust-sim/` strictly as a fast, verified rules engine with zero simulator rollback or lookahead.
 
-Notation: **$t, s, j$** index **macro game turns** in $\mathcal{M}$; **$m \in \{0, \dots, M_t - 1\}$** (with $M_t = \varphi(a_t)$) index **micro sub-actions** traversing the Canonical Action Tree within turn $t$.
+**Notation:**
+* $\Theta = (\theta_{\text{enc}}, \theta_{\text{act}}, \theta_{\text{crit}}) \in \mathbb{R}^p$ denotes all trainable parameters, partitioned into actor parameters $\theta = (\theta_{\text{enc}}, \theta_{\text{act}})$ defining $\pi_\theta(a \mid g)$ and critic parameters $\omega = (\theta_{\text{enc}}, \theta_{\text{crit}})$ defining $V_\omega(g)$ (sharing the HGT + Perceiver backbone $\theta_{\text{enc}}$).
+* $k \in \mathbb{N}$ indexes **master/learner gradient updates** ($\Theta_k \mapsto \Theta_{k+1}$); $t, s \in \{0, \dots, T-1\}$ index **macro game turns** in $\mathcal{M}$; $m \in \{0, \dots, M(a_t) - 1\}$ (with $M(a_t) = \varphi(a_t)$) index **micro sub-actions** traversing the Canonical Action Tree within turn $t$.
+* $\mathrm{sg}[\cdot]$ denotes the stop-gradient operator (`.detach()`), and $\gamma_t \triangleq \gamma(1 - d_t)$ denotes the terminal-masked turn discount.
 
-### 3.1 Exact Macro-Level Importance Ratios & Scalar V-Trace Targets ($v_t$)
-Because the Value Critic $V_\omega(g_t)$ evaluates the **macro board state** $g_t$, both the Critic's V-Trace recursion and the Actor's policy gradient operate strictly at the **macro-action boundary** using the exact Radon–Nikodym derivative of the complete turn action $a_t = (a_{t,0}, \dots, a_{t,M_t-1})$:
+---
 
-$$\rho_t = \frac{\pi_\theta(a_t \mid g_t)}{\mu(a_t \mid g_t)} = \exp\!\left(\sum_{m=0}^{M_t - 1} \Big[\log \pi_\theta(a_{t,m} \mid g_t, a_{t,<m}) - \log \mu(a_{t,m} \mid g_t, a_{t,<m})\Big]\right)$$
+### 3.1 Population Objectives & Exact Population Gradients (Under Target Policy $\pi_\theta$)
 
-$$\bar{\rho}_t = \min\!\left(\bar{\rho},\; \rho_t\right), \qquad c_t = \lambda_{\text{trace}} \min\!\left(\bar{c},\; \rho_t\right)$$
+Before introducing off-policy behavior sampling, we define the three population RL functionals over a **fixed, $\theta$-independent reference state-visitation measure** $g \sim d(g)$—specifically the behavior-mixture occupancy $d = d_{\bar{\mu}}$ in the off-policy excursion formulation (Degris et al., 2012; Espeholt et al., 2018), which specializes to $d = d_{\pi_{\theta_k}}$ frozen at the current iterate $\theta_k$ when $\tau_{\max} = 0$—where **all action expectations are taken under the target policy $\pi_\theta(\cdot \mid g)$**. *(Holding $d$ fixed at $\theta_k$ matches the exact Sutton–McAllester Policy Gradient Theorem for $L_{\text{actor}}$ because the derivative of $d_{\pi_\theta}$ is already absorbed into $Q^{\pi_{\theta_k}}$, while keeping $L_{\text{entropy}}$ as IMPALA's myopic per-state entropy regularizer rather than Soft Actor-Critic's cumulative future-entropy value function.)*
 
-The scalar V-Trace target $v_t$ is defined recursively from detached value estimates $V_{\tilde{\omega}}$:
+Let $\pi_{\text{eval}}$ denote the evaluation policy whose value function supplies turn credit ($\pi_{\text{eval}} = \pi_\theta$ on-policy or under unclipped importance weights; $\pi_{\text{eval}} = \pi_{\bar{\rho}}$ under finite V-Trace clipping §3.3), and let $\mathcal{R}$ denote the multi-step V-Trace Bellman operator with fixed detached bootstrap critic $V_{\tilde{\omega}}$.
 
-$$\delta_s V = \bar{\rho}_s \left(r_s + \gamma (1 - d_s) V_{\tilde{\omega}}(g_{s+1}) - V_{\tilde{\omega}}(g_s)\right)$$
+#### 1. Population Loss Terms
+1. **Actor (Policy Improvement) Objective:** Maximize expected state–action value under $\pi_\theta(\cdot \mid g)$ (equivalently minimize $L_{\text{actor}}$):
+   $$L_{\text{actor}}(\theta) \triangleq -\,\mathbb{E}_{g \sim d}\!\left[\mathbb{E}_{a \sim \pi_\theta(\cdot \mid g)}\!\big[Q^{\pi_{\text{eval}}}(g, a)\big]\right]$$
+2. **Macro-Action Entropy Objective:** By the chain rule of Shannon entropy over variable-depth ActionTrees, each micro-step conditional entropy $H_m(\theta; g, a_{<m}) \triangleq -\sum_{\zeta \in \mathcal{C}(a_{m-1})} \pi_\theta(\zeta \mid g, a_{<m}) \log \pi_\theta(\zeta \mid g, a_{<m})$ depends only on the realized prefix $a_{<m}$:
+   $$L_{\text{entropy}}(\theta) \triangleq \mathbb{E}_{g \sim d}\!\Big[-H\big(\pi_\theta(\cdot \mid g)\big)\Big] = -\,\mathbb{E}_{g \sim d}\!\left[\mathbb{E}_{a \sim \pi_\theta(\cdot \mid g)}\!\left[\sum_{m=0}^{M(a) - 1} H_m(\theta; g, a_{<m})\right]\right]$$
+3. **Critic (Projected Bellman Evaluation) Objective:** Regress $V_\omega(g)$ toward the population V-Trace Bellman target $(\mathcal{R} V_{\tilde{\omega}})(g)$ (holding $\tilde{\omega}$ fixed as a semi-gradient target):
+   $$L_{\text{critic}}(\omega) \triangleq \mathbb{E}_{g \sim d}\!\left[\big(V_\omega(g) - (\mathcal{R} V_{\tilde{\omega}})(g)\big)^2\right]$$
 
-$$v_t = V_{\tilde{\omega}}(g_t) + \delta_t V + \gamma (1 - d_t) \, c_t \left(v_{t+1} - V_{\tilde{\omega}}(g_{t+1})\right)$$
+#### 2. Exact Population Gradients
+Because $d(g)$ is $\theta$-independent and our $C^\infty$ architecture on the compact joint domain $K_x \times K_\Theta$ (§1, §3.6) guarantees a uniform finite gradient bound $\|\nabla_\Theta(\cdot)\| \le M < \infty$ (integrable under probability measure $d$), the **Dominated Convergence Theorem (DCT)** justifies commuting $\nabla_\Theta$ inside the outer state expectation $\mathbb{E}_{g \sim d}[\cdot]$. For the inner action expectation, each legal ActionTree $\mathcal{A}(g)$ is finite, so $\mathbb{E}_{a \sim \pi_\theta(\cdot \mid g)}[\cdot] = \sum_{a \in \mathcal{A}(g)} \pi_\theta(a \mid g)\,[\cdot]$ is a finite sum against the $\theta$-independent counting measure; differentiating term-by-term and applying $\nabla_\theta \pi_\theta = \pi_\theta \nabla_\theta \log \pi_\theta$ re-expresses each gradient under $\mathbb{E}_{a \sim \pi_\theta(\cdot \mid g)}$:
 
-Under 1-pass asynchronous consumption, the Espeholt et al. (2018) V-Trace operator is a **contraction mapping** whose unique fixed point is $V^{\pi_{\bar{\rho}}}$ (with $V^{\pi_{\bar{\rho}}} = V^\pi$ as $\bar{\rho} \to \infty$, and tight bias-variance control at $\bar{\rho} = \bar{c} = 1.0$).
+1. **Actor Population Gradient:** Subtracting any state-only baseline $V_{\tilde{\omega}}(g)$ leaves the expectation identically unchanged because $\sum_a \nabla_\theta \pi_\theta(a \mid g)\, V_{\tilde{\omega}}(g) = V_{\tilde{\omega}}(g)\,\nabla_\theta 1 = 0$, yielding the macro-level score-function gradient:
+   $$\nabla_\theta L_{\text{actor}}(\theta) = -\,\mathbb{E}_{g \sim d}\!\left[\mathbb{E}_{a \sim \pi_\theta(\cdot \mid g)}\!\Big[\nabla_\theta \log \pi_\theta(a \mid g)\, A^{\pi_{\text{eval}}}(g, a)\Big]\right], \qquad A^{\pi_{\text{eval}}}(g, a) \triangleq Q^{\pi_{\text{eval}}}(g, a) - V_{\tilde{\omega}}(g)$$
+2. **Macro-Action Entropy Population Gradient:** Marginalizing every leaf $a \succ a_{<m}$ through its non-terminal prefix $a_{<m}$ gives $L_{\text{entropy}}(\theta) = -\mathbb{E}_{g \sim d}\!\left[\sum_{m \ge 0}\sum_{a_{<m}} \pi_\theta(a_{<m} \mid g)\,H_m(\theta; g, a_{<m})\right]$. Because **both** the prefix probability $\pi_\theta(a_{<m} \mid g)$ and the local conditional entropy $H_m(\theta; g, a_{<m})$ depend on $\theta$, the product rule yields **two** terms (with all $k \ge m$ score terms identically zero in expectation):
+   $$\nabla_\theta L_{\text{entropy}}(\theta) = -\,\mathbb{E}_{g \sim d}\!\left[\mathbb{E}_{a \sim \pi_\theta(\cdot \mid g)}\!\left[\underbrace{\sum_{m=0}^{M(a) - 1} \nabla_\theta H_m(\theta; g, a_{<m})}_{\text{Pathwise local conditional entropy}} \;+\; \underbrace{\sum_{k=0}^{M(a) - 2} \nabla_\theta \log \pi_\theta(a_k \mid g, a_{<k}) \sum_{m=k+1}^{M(a) - 1} H_m(\theta; g, a_{<m})}_{\text{Score-function downstream subtree-entropy bonus}}\right]\right]$$
+   The second term is crucial in variable-depth ActionTrees: it propagates downstream subtree uncertainty $H_{>k} = \sum_{m>k} H_m$ backward to branching decisions such as `HOLD_FIRE` ($M=2$, $H_{>1}=0$) vs. `DECLARE_FIRE` ($M \in [5, 10]$, $H_{>1} > 0$), driving exploration into uncertain multi-weapon subtrees and decaying automatically to $0$ as those subtrees sharpen.
+3. **Critic Population Semi-Gradient:** Differentiating w.r.t. $\omega$ with $\tilde{\omega}$ detached:
+   $$\nabla_\omega L_{\text{critic}}(\omega) = 2\,\mathbb{E}_{g \sim d}\!\Big[\big(V_\omega(g) - (\mathcal{R} V_{\tilde{\omega}})(g)\big)\,\nabla_\omega V_\omega(g)\Big]$$
 
-### 3.2 Actor Gradient: Pure 1-Pass IMPALA vs. Opt-In Synchronous Multi-Epoch Clipping
-The 1-step V-Trace turn advantage is:
+---
 
-$$A_t = r_t + \gamma (1 - d_t) v_{t+1} - V_{\tilde{\omega}}(g_t)$$
+### 3.2 Multi-Behavior Trajectory Sampling & Policy Lag (`max_lag`)
 
-1. **Canonical Pure 1-Pass IMPALA V-Trace (`ppo_clip = 0.0`, default):**
-   Used in asynchronous multi-worker IMPALA (`impala_master.py`) and single-pass `rust-sim` rollouts (`--vtrace-epochs 1`). Each rollout chunk is consumed once, preserving exact Espeholt contraction guarantees:
-   $$\nabla_\theta \hat{L}_{\text{actor}}(\theta) = -\hat{\mathbb{E}} \left[ \bar{\rho}_t \, \nabla_\theta \!\left[\log \pi_\theta(a_t \mid g_t)\right] A_t \right]$$
-2. **Opt-In Macro-Level PPO Clipping (`--ppo-clip > 0.0`, `--target-kl > 0.0`):**
-   Strictly an opt-in trust-region guard for **synchronous multi-epoch** runs (`--vtrace-epochs > 1`, where reusing the same on-policy chunk shifts $\pi_\theta$ away from $\mu$ on epochs $2+$). Note that PPO clipping replaces IMPALA's exact off-policy V-Trace fixed point with a local trust-region surrogate:
-   $$\hat{L}_{\text{actor}}^{\text{clip}}(\theta) = -\hat{\mathbb{E}}\!\left[\min\!\big(\rho_t A_t,\; \text{clip}(\rho_t, 1 - \epsilon, 1 + \epsilon) A_t\big)\right]$$
-   paired with the exact non-negative **Schulman $k_3$ KL estimator** $\widehat{D}_{\text{KL}}(\pi_\theta \| \mu) = \hat{\mathbb{E}}[(\rho_t - 1) - \log \rho_t]$ for epoch early stopping.
+In practice, the learner does not have closed-form access to $\mathbb{E}_{a \sim \pi_\theta(\cdot \mid g)}$ across BattleTech's combinatorial action space, nor must every rollout come from the exact current learner weights $\theta_k$. Instead, $W \ge 1$ parallel actor workers generate trajectories concurrently from a **family of frozen behavior policies** $\{\mu^{(w)}\}_{w=1}^{W}$:
 
-In both regimes, per-step entropy regularization is summed across all legally masked valid candidates $\mathcal{C}(a_{t,m-1})$:
+* **Per-Worker Behavior Policy:** At the start of an unroll, actor $w \in \{1, \dots, W\}$ holds a frozen snapshot $\mu^{(w)} \triangleq \pi_{\theta_{k_{\text{beh}}^{(w)}}}$ tagged with integer learner version $k_{\text{beh}}^{(w)} \le k$ (optionally tempered by rollout temperature $T_{\text{roll}}$). Because $\pi_{\theta_k}$ and every $\mu^{(w)}$ are finite-temperature softmax distributions over the exact same legal ActionTree mask $\mathcal{C}(a_{m-1})$, **absolute continuity $\pi_{\theta_k}(\cdot \mid g) \ll \mu^{(w)}(\cdot \mid g)$ holds identically** for every worker and state.
+* **Environment & Opponent Randomization:** Each parallel environment $n \in \{1, \dots, N_w\}$ independently randomizes initial board map, lance composition, team size (`1v1..5v5`), side assignment, Perturbed State Initialization (PSI) snapshot $g_0 \sim d_0$, independent 2d6 PRNG stream, and opponent policy $\pi_{\text{opp}}^{(w,n)} \sim \mathcal{P}_{\text{opp}}$ (`PrincessVaried` in Stage 1; PFSP historical snapshots + bot anchors in Stage 2).
+* **Version-Tagged Rollout Chunk:** Actor $w$ steps $N_w$ environments for $T$ macro turns and emits a chunk storing **per-micro-step** behavior log-probabilities:
+  $$\mathcal{B}^{(w)} = \left(k_{\text{beh}}^{(w)},\; \Big\{\big(g_t^{(n)},\, a_t^{(n)},\, \big\{\log \mu^{(w)}(a_{t,m}^{(n)} \mid g_t^{(n)}, a_{t,<m}^{(n)})\big\}_{m=0}^{M(a_t^{(n)})-1},\, r_t^{(n)},\, d_t^{(n)}\big)_{t=0}^{T-1},\; g_T^{(n)}\Big\}_{n=1}^{N_w}\right)$$
+* **Policy Lag $\tau$ & `max_lag` ($\tau_{\max}$):** When the master at update step $k$ consumes chunk $\mathcal{B}^{(w)}$, the exact integer policy lag is $\tau^{(w)} \triangleq k - k_{\text{beh}}^{(w)} \in \mathbb{Z}_{\ge 0}$. Enforcing the hard bound
+  $$0 \le k - k_{\text{beh}}^{(w)} \le \tau_{\max}$$
+  via producer backpressure and consumer staleness dropping unifies synchronous and asynchronous IMPALA under one parameter:
+  * **$\tau_{\max} = 0$ (Synchronous On-Policy):** $k_{\text{beh}}^{(w)} \equiv k$, so $\mu^{(w)} = \pi_{\theta_k}$ identically ($\rho_t = 1$, $d_{\bar{\mu}} = d_{\pi_{\theta_k}}$).
+  * **$\tau_{\max} = 1$ (1-Step Prefetch Async IMPALA):** CPU actors simulate chunk $\mathcal{B}_k$ under $\theta_k$ concurrently while the GPU executes update $k \to k+1$ on $\mathcal{B}_{k-1}$ ($\tau = 1$), achieving full CPU/GPU overlap while strictly bounding parameter drift via AdamW's uniform step bound (§3.6):
+    $$\|\theta_k - \theta_{k_{\text{beh}}^{(w)}}\|_\infty \le \tau_{\max}\,\eta\,\big(C_{\beta_1,\beta_2} + \lambda_{\text{wd}} R_\Theta\big) \quad\Longrightarrow\quad D_{\mathrm{KL}}\!\big(\mu^{(w)}(\cdot \mid g_t) \,\|\, \pi_{\theta_k}(\cdot \mid g_t)\big) = O\!\left(M(a_t)\,\tau_{\max}^2\,\eta^2\right)$$
+    Bounding $\tau_{\max} \le 1$ is critical on variable-depth ActionTrees because macro-turn KL scales linearly with depth $M(a_t)$ and quadratically with lag $\tau^2$: uncontrolled multi-step lag ($\tau \gg 1$) causes concave clipping $\bar{\rho}_t = \min(1, \rho_t)$ to selectively attenuate deep alpha-strike trees ($M \approx 8$) more heavily than shallow `HOLD_FIRE` turns ($M = 2$).
 
-$$\hat{L}_{\text{entropy}}(\theta) = \hat{\mathbb{E}} \left[ \sum_{m=0}^{M_t - 1} \sum_{\zeta \in \mathcal{C}(a_{t,m-1})} \pi_\theta(\zeta \mid g_t, a_{t,<m}) \log \pi_\theta(\zeta \mid g_t, a_{t,<m}) \right]$$
+#### Multi-Behavior Tower Identity & Radon–Nikodym $\to$ DCT Interchange
+Suppose the master draws a minibatch $\mathcal{M}_k$ by sampling workers $w$ with mixture weights $\{p_w\}_{w=1}^{W}$ ($\sum_w p_w = 1$), defining the $\theta$-independent mixture state-visitation measure $d_{\bar{\mu}}(g) \triangleq \sum_{w=1}^{W} p_w\, d_{\mu^{(w)}}(g)$. Because **each transition records its own generating worker's exact micro-step log-probabilities $\log \mu^{(w)}(a_{t,m} \mid g_t, a_{t,<m})$**, the per-sample Radon–Nikodym derivative cancels $\mu^{(w)}$ **individually inside each worker's conditional expectation**—without ever requiring the unknown mixture action density $\bar{\mu}(a \mid g)$:
 
-### 3.3 Critic Gradient (Standard Scalar MSE)
-The single `AttentionPooledCritic` minimizes standard Mean Squared Error against the detached V-Trace targets $v_t$:
+$$\mathbb{E}_{w \sim p}\!\left[\mathbb{E}_{g \sim d_{\mu^{(w)}}}\!\left[\mathbb{E}_{a \sim \mu^{(w)}(\cdot \mid g)}\!\left[\frac{\pi_{\theta_k}(a \mid g)}{\mu^{(w)}(a \mid g)}\, F_{\theta_k}(g, a)\right]\right]\right] = \sum_{w=1}^{W} p_w\,\mathbb{E}_{g \sim d_{\mu^{(w)}}}\!\Big[\mathbb{E}_{a \sim \pi_{\theta_k}(\cdot \mid g)}\!\big[F_{\theta_k}(g, a)\big]\Big] = \mathbb{E}_{g \sim d_{\bar{\mu}}}\!\Big[\mathbb{E}_{a \sim \pi_{\theta_k}(\cdot \mid g)}\!\big[F_{\theta_k}(g, a)\big]\Big]$$
 
-$$\hat{L}_{\text{critic}}(\omega) = \hat{\mathbb{E}}\!\left[\big(V_\omega(g_t) - v_t\big)^2\right]$$
+The exact same tower cancellation holds prefix-by-prefix via $\rho_{<m}^{(w)}(\theta) = \pi_\theta(a_{<m} \mid g) / \mu^{(w)}(a_{<m} \mid g)$ on variable-depth trees, which directly justifies interchanging differentiation and expectation under the behavior measure via the **Dominated Convergence Theorem (DCT)**:
+1. **$\theta$-Independent Sampling Measure:** Neither $p_w$, $d_{\mu^{(w)}}$, nor $\mu^{(w)}(\cdot \mid g)$ depends on the active learner parameters $\theta$.
+2. **Uniformly Integrable Dominating Bound via Compactness ($K_x \times K_\Theta$, §1 & §3.6):** Because logits are continuous on the compact joint domain $K_x \times K_\Theta$, they are uniformly bounded in $[-B, B]$, guaranteeing a strict uniform lower bound $\mu^{(w)}(a_m \mid g, a_{<m}) \ge c_{\min} > 0$ on every legal micro-action. Consequently, $\rho_{<m}^{(w)}(\theta) \le c_{\min}^{-M_{\max}} < \infty$ and $\big\|\nabla_\theta\!\big[\rho_{<m}^{(w)}(\theta)\, H_m(\theta; g, a_{<m})\big]\big\| \le M' < \infty$ uniformly on $K_x \times K_\Theta$.
+3. **Exact Differentiation Inside $\mathbb{E}_{\mu^{(w)}}$:** By DCT, $\nabla_\theta$ passes straight through all three expectations under $\mu^{(w)}$:
+   $$\nabla_\theta L_{\text{entropy}}(\theta) = -\,\mathbb{E}_{w \sim p,\, g \sim d_{\mu^{(w)}},\, a \sim \mu^{(w)}(\cdot \mid g)}\!\left[\sum_{m=0}^{M(a) - 1} \nabla_\theta\!\Big(\rho_{<m}^{(w)}(\theta)\, H_m(\theta; g, a_{<m})\Big)\right]$$
+   (and analogously $\nabla_\theta L_{\text{actor}}(\theta) = -\,\mathbb{E}_{w, g, a \sim \mu^{(w)}}[\nabla_\theta \rho^{(w)}(\theta)\, A^{\pi_{\text{eval}}}(g, a)]$), turning sample-wise autodiff differentiation over trajectories drawn from $\{\mu^{(w)}\}$ directly into unbiased stochastic estimators of the population gradients in §3.1.
 
-### 3.4 Unified Co-Training Objective with Annealed Supervised BC
-When optional BC co-training is active ($\lambda_{\text{BC}}(n) > 10^{-5}$), the total objective combines RL and teacher-forced BC:
+---
 
-$$\mathcal{L}_{\text{total}} = \hat{L}_{\text{actor}} + c_{\text{crit}}\,\hat{L}_{\text{critic}} + c_{\text{ent}}\,\hat{L}_{\text{entropy}} + \lambda_{\text{BC}}(n)\,\mathcal{L}_{\text{BC}}$$
+### 3.3 Stochastic Gradient Estimators, V-Trace & Exact Unbiasedness Accounting (Zero PPO Surrogates)
 
-Once $\lambda_{\text{BC}}(n) \le 10^{-5}$, the expert forward pass is skipped completely.
+Because `rust-sim/` generates fresh multi-lance trajectories cheaply in parallel Rayon threads, **all PPO trust-region surrogates (`ppo_clip`, `target_kl`, multi-epoch batch reuse) have been removed completely**. Every rollout chunk $\mathcal{B}^{(w)}$ is consumed **strictly once** (Pure 1-Pass Macro-Level IMPALA V-Trace).
 
-### 3.5 Parameter-Space Compactness & Optimization Dynamics (`AdamW`)
-All trainable parameters $\theta_t \in \mathbb{R}^p$ are updated via decoupled **AdamW** (Loshchilov & Hutter, 2019) with $\beta_1 = 0.9$, $\beta_2 = 0.999$ ($\beta_1^2 < \beta_2$), and $\lambda = 10^{-4}$ across all parameter groups:
+#### 1. Macro-Level Importance Ratios & Scalar V-Trace Targets ($v_t$)
+For each transition $(g_t, a_t, r_t, d_t)$ generated by worker $w$ under $\mu^{(w)}$, both the Critic's V-Trace recursion and the Actor's policy gradient operate strictly at the **macro-action boundary** using the joint Radon–Nikodym derivative:
 
-$$\theta_t = (1 - \eta_t \lambda)\,\theta_{t-1} - \eta_t u_t, \qquad u_t = \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \varepsilon}$$
+$$\rho_t^{(w)} = \frac{\pi_{\theta_k}(a_t \mid g_t)}{\mu^{(w)}(a_t \mid g_t)} = \exp\!\left(\sum_{m=0}^{M(a_t) - 1} \Big[\log \pi_{\theta_k}(a_{t,m} \mid g_t, a_{t,<m}) - \log \mu^{(w)}(a_{t,m} \mid g_t, a_{t,<m})\Big]\right)$$
 
-By Cauchy–Schwarz on the exponential moment recurrences, the adaptive step is uniformly coordinate-wise bounded independent of $\|\nabla_\theta \mathcal{L}\|$: $\|u_t\|_\infty \le C_{\beta_1, \beta_2} := [(1-\beta_2)(1-\beta_1^2/\beta_2)]^{-1/2} < \infty$. For $0 < \eta_t \lambda \le 1$, unrolling the recurrence yields a strict convex combination:
+$$\bar{\rho}_t = \min\!\left(\bar{\rho},\; \mathrm{sg}\!\big[\rho_t^{(w)}\big]\right), \qquad \bar{c}_t = \lambda_{\text{trace}} \min\!\left(\bar{c},\; \mathrm{sg}\!\big[\rho_t^{(w)}\big]\right)$$
 
-$$\|\theta_t\|_\infty \le \alpha_t \|\theta_0\|_\infty + (1 - \alpha_t)\frac{C_{\beta_1, \beta_2}}{\lambda} \le \max\!\left(\|\theta_0\|_\infty,\; \frac{C_{\beta_1, \beta_2}}{\lambda}\right) \qquad \forall t \ge 0, \quad \alpha_t := \prod_{s=1}^{t}(1 - \eta_s \lambda)$$
+The scalar V-Trace target $v_t$ and 1-step turn advantage $A_t$ are computed backward over the $T$-turn unroll using detached value predictions $V_{\tilde{\omega}} = \mathrm{sg}[V_{\omega_k}]$:
 
-Consequently, the closure $\overline{\{\theta_t\}_{t \ge 0}}$ remains inside a positively invariant **compact** $\ell_\infty$-hypercube $K_\theta$ without requiring an explicit hard projection operator $\Pi_{B_R}$—acting as a momentum-smoothed Frank–Wolfe dynamics over $\|\theta\|_\infty \le 1/\lambda$ (Xie & Li, 2024). Crucially, because $C_{\beta_1,\beta_2}$ does not depend on $\|\nabla_\theta \mathcal{L}\|$, this breaks the circularity of proving bounded gradients on $K_x \times K_\theta$: joint compactness of $K_x \times K_\theta$ holds *a priori*, and our $C^\infty$ architecture then guarantees uniformly bounded $\nabla_x f_\theta$ and $\nabla_\theta \mathcal{L}$ across training. Empirically at $d=256$ (`15.78M` params), pairing `weight_decay=1e-4` with conservative RL fine-tuning learning rates ($\eta \in [3.5\times 10^{-5}, 6.0\times 10^{-5}]$) keeps $\|w\|_2$ flat ($\approx 188.2$) and prevents catastrophic drift from BC representations.
+$$\delta_s V = \bar{\rho}_s \Big(r_s + \gamma_s V_{\tilde{\omega}}(g_{s+1}) - V_{\tilde{\omega}}(g_s)\Big), \qquad v_t = V_{\tilde{\omega}}(g_t) + \delta_t V + \gamma_t \bar{c}_t \big(v_{t+1} - V_{\tilde{\omega}}(g_{t+1})\big), \qquad v_T = V_{\tilde{\omega}}(g_T)$$
+
+$$A_t = r_t + \gamma_t v_{t+1} - V_{\tilde{\omega}}(g_t)$$
+
+*(When `--normalize-adv` is active, we standardize $A_t$ using full-unroll $(T \times N)$ statistics $(\bar{A}, \sigma_A)$ rather than per-subchunk statistics to avoid subchunk sign/variance inversion; subtracting a constant baseline $\bar{A}$ preserves zero-mean score-function invariance, while dividing by $\sigma_A$ uniformly rescales the step size.)*
+
+We also log the non-negative **Schulman $k_3$ KL diagnostic** $\widehat{D}_{\text{KL}}(\pi_{\theta_k} \| \mu) = \hat{\mathbb{E}}[(\rho_t - 1) - \log \rho_t]$ purely for off-policy lag observability (strictly diagnostic, never gating or clipping the objective).
+
+#### 2. Stochastic Loss & Gradient Estimators Over a Minibatch $\mathcal{M}_k$ of $N \times T$ Turns
+1. **Stochastic Actor Gradient:**
+   $$\hat{L}_{\text{actor}}(\theta_k) = -\frac{1}{NT}\sum_{n=1}^{N}\sum_{t=0}^{T-1} \bar{\rho}_t^{(n)} \log \pi_{\theta_k}(a_t^{(n)} \mid g_t^{(n)})\, A_t^{(n)}, \qquad \hat{g}_{\text{actor}}(\theta_k) = -\frac{1}{NT}\sum_{n=1}^{N}\sum_{t=0}^{T-1} \bar{\rho}_t^{(n)} \nabla_\theta \log \pi_{\theta_k}(a_t^{(n)} \mid g_t^{(n)})\, A_t^{(n)}$$
+2. **Stochastic Macro-Action Entropy Surrogate & Gradient (Prefix Radon–Nikodym / DiCE):**
+   Differentiating $-\sum_m H_m(\theta)$ naively along fixed discrete sample indices $a_t^{(n)} \sim \mu^{(w)}$ drops both the measure shift $\pi_{\theta_k}/\mu^{(w)}$ and the downstream subtree-entropy score term. Defining the **prefix Radon–Nikodym derivative**
+   $$\rho_{t,<m}^{(w)}(\theta_k) \triangleq \frac{\pi_{\theta_k}(a_{t,<m} \mid g_t)}{\mu^{(w)}(a_{t,<m} \mid g_t)} = \exp\!\left(\sum_{j=0}^{m-1} \Big[\log \pi_{\theta_k}(a_{t,j} \mid g_t, a_{t,<j}) - \log \mu^{(w)}(a_{t,j} \mid g_t, a_{t,<j})\Big]\right), \qquad \rho_{t,<0}^{(w)} \equiv 1,$$
+   with V-Trace-consistent detached magnitude cap $\bar{\rho}_{t,<m} = \min\!\big(\bar{\rho},\, \mathrm{sg}[\rho_{t,<m}^{(w)}]\big)$, `MegaMekAgent.evaluate_actions` evaluates the DiCE-style empirical surrogate (Foerster et al., 2018):
+   $$\hat{L}_{\text{entropy}}(\theta_k) = -\frac{1}{NT}\sum_{n=1}^{N}\sum_{t=0}^{T-1}\sum_{m=0}^{M(a_t^{(n)}) - 1} \bar{\rho}_{t,<m}^{(n)}\,\Big(H_m(\theta_k; g_t^{(n)}, a_{t,<m}^{(n)}) + \big(\log \pi_{\theta_k}(a_{t,<m}^{(n)} \mid g_t^{(n)}) - \mathrm{sg}[\log \pi_{\theta_k}(a_{t,<m}^{(n)} \mid g_t^{(n)})]\big)\cdot \mathrm{sg}\!\big[H_m(\theta_k; g_t^{(n)}, a_{t,<m}^{(n)})\big]\Big)$$
+   In the forward pass, $\log \pi_{\theta_k}(a_{t,<m}) - \mathrm{sg}[\log \pi_{\theta_k}(a_{t,<m})] \equiv 0$, so $-\hat{L}_{\text{entropy}}$ reports exact non-negative nats $\hat{\mathbb{E}}[\sum_m \bar{\rho}_{t,<m} H_m] \ge 0$. In the backward pass, `.backward()` automatically yields the exact product-rule stochastic gradient:
+   $$\hat{g}_{\text{entropy}}(\theta_k) = -\frac{1}{NT}\sum_{n=1}^{N}\sum_{t=0}^{T-1}\left[\sum_{m=0}^{M(a_t^{(n)}) - 1} \bar{\rho}_{t,<m}^{(n)}\,\nabla_\theta H_m(\theta_k) \;+\; \sum_{j=0}^{M(a_t^{(n)}) - 2} \nabla_\theta \log \pi_{\theta_k}(a_{t,j}^{(n)} \mid g_t^{(n)}, a_{t,<j}^{(n)}) \sum_{m=j+1}^{M(a_t^{(n)}) - 1} \bar{\rho}_{t,<m}^{(n)}\, H_m(\theta_k)\right]$$
+   Using prefix ratios $\rho_{t,<m}^{(w)}$ instead of full macro ratios $\rho_t^{(w)}$ automatically Rao–Blackwellizes every zero-mean $j \ge m$ score term, strictly reducing variance while suffering less ratio decay because $m < M(a_t)$.
+3. **Stochastic Critic MSE Semi-Gradient:**
+   $$\hat{L}_{\text{critic}}(\omega_k) = \frac{1}{NT}\sum_{n=1}^{N}\sum_{t=0}^{T-1}\big(V_{\omega_k}(g_t^{(n)}) - v_t^{(n)}\big)^2, \qquad \hat{g}_{\text{critic}}(\omega_k) = \frac{2}{NT}\sum_{n=1}^{N}\sum_{t=0}^{T-1}\big(V_{\omega_k}(g_t^{(n)}) - v_t^{(n)}\big)\,\nabla_\omega V_{\omega_k}(g_t^{(n)})$$
+
+#### 3. Exact Unbiasedness & Bias–Variance Accounting
+By the Multi-Behavior Tower Identity (§3.2) and the law of total expectation over randomized environments and workers $\mathcal{M}_k$:
+
+| Stochastic Estimator | Exact Unbiased Regime ($\mathbb{E}[\hat{g}] = \nabla L_{\text{pop}}$) | Controlled Bias Under Finite Clipping ($\bar{\rho} = \bar{c} = 1.0$, $\tau_{\max} \ge 1$) |
+| :--- | :--- | :--- |
+| **Critic $\hat{g}_{\text{critic}}(\omega_k)$** | **Always strictly unbiased** for the projected V-Trace Bellman semi-gradient $\nabla_\omega \mathbb{E}_{d_{\bar{\mu}}}[(V_\omega - \mathcal{R} V_{\tilde{\omega}})^2]$ (since $\mathbb{E}[v_t \mid g_t] = (\mathcal{R} V_{\tilde{\omega}})(g_t)$ and $v_t$ is detached). | Zero estimation bias w.r.t. $\mathcal{R}$; Espeholt et al. (2018, Theorem 1) proves $\mathcal{R}$ is an $L_\infty$ contraction with unique fixed point $V^{\pi_{\bar{\rho}}}$ (converging to $V^{\pi_{\theta_k}}$ as $\bar{\rho} \to \infty$ or $\tau_{\max} \to 0$). |
+| **Entropy $\hat{g}_{\text{entropy}}(\theta_k)$** | **Strictly unbiased** for $\nabla_\theta L_{\text{entropy}}(\theta_k)$ under $d_{\bar{\mu}}$ whenever $\rho_{t,<m}^{(w)} \le \bar{\rho}$ (all on-policy $\tau_{\max} = 0$ steps, and all off-policy steps with $\bar{\rho} = \infty$; verified to `< 1e-5` on exhaustive enumerated trees). | Bounded variance via $\bar{\rho}_{t,<m} \le \bar{\rho}$; clipping error vanishes as $O(\sqrt{m}\,\tau_{\max}\,\eta)$ (strictly tighter than actor clipping since prefix depth $m < M(a_t)$). |
+| **Actor $\hat{g}_{\text{actor}}(\theta_k)$** | **Strictly unbiased** for the off-policy excursion gradient $\nabla_\theta L_{\text{actor}}(\theta_k)$ under $d_{\bar{\mu}}$ when $\bar{\rho} = \bar{c} = \infty$ (with exact $V^{\pi_{\theta_k}}$); at $\tau_{\max} = 0$, $d_{\bar{\mu}} = d_{\pi_{\theta_k}}$ recovers the exact Sutton–McAllester policy gradient. | Trades exploding $\rho_t \gg 1$ variance for an explicit, bounded bias toward the clipped-importance policy $\pi_{\bar{\rho}}(a \mid g) \propto \min(\bar{\rho}\,\mu^{(w)}(a \mid g),\, \pi_{\theta_k}(a \mid g))$, with $\mathrm{TV}(\pi_{\bar{\rho}}, \pi_{\theta_k}) = O(\sqrt{M(a_t)}\,\tau_{\max}\,\eta)$ and state-occupancy shift $\|d_{\bar{\mu}} - d_{\pi_{\theta_k}}\|_1 = O(\tau_{\max}\eta/(1-\gamma))$. |
+
+---
+
+### 3.4 Multi-Trajectory Randomization & Anisotropic Minibatch Noise
+
+Let $\hat{g}^{(n)} \triangleq \frac{1}{T}\sum_{t=0}^{T-1} \hat{g}_t^{(n)}$ denote the combined RL gradient averaged across the $T$-turn unroll of environment $n \in \{1, \dots, N\}$, where $\hat{g}_t^{(n)}$ combines actor, critic, and entropy terms. Writing the minibatch gradient as a perturbation of the population gradient conditioned on the training filtration $\mathcal{F}_k$:
+
+$$\hat{g}(\Theta_k; \mathcal{M}_k) = \frac{1}{N}\sum_{n=1}^{N} \hat{g}^{(n)} = \nabla_\Theta \mathcal{L}_{\text{pop}}(\Theta_k) + b_{\text{clip}}(\Theta_k; \tau_{\max}) + \xi_k, \qquad \mathbb{E}[\xi_k \mid \mathcal{F}_k] = \mathbf{0}$$
+
+where $b_{\text{clip}} = \mathbf{0}$ in the exact unbiased regimes above (§3.3). Two structural properties of the zero-mean stochastic noise $\xi_k$ govern optimization stability and tactical generalization:
+
+1. **Why Multi-Trajectory Randomization Beats Single-Trajectory Pulls ($1/N$ Covariance Scaling):**
+   A single rollout trajectory $(g_0, \dots, g_{T-1})$ is a strongly autocorrelated Markov chain tied to one board, lance matchup, opponent mode, and dice realization. Its gradient covariance contains $O(T^2)$ cross-turn correlation terms:
+   $$\Sigma_{\text{traj}}(\Theta_k) \triangleq \mathrm{Cov}\!\left(\frac{1}{T}\sum_{t=0}^{T-1} \hat{g}_t^{(1)} \;\middle|\; \mathcal{F}_k\right) = \frac{1}{T^2}\sum_{t=0}^{T-1}\sum_{t'=0}^{T-1}\mathrm{Cov}\!\big(\hat{g}_t^{(1)}, \hat{g}_{t'}^{(1)} \mid \mathcal{F}_k\big)$$
+   Because the $N$ parallel environments in $\mathcal{M}_k$ are conditionally independent given $\mathcal{F}_k$ (independently randomized across maps, lances, team sizes, PSI states, opponent profiles, and 2d6 streams) and accumulated across all $N$ trajectories before a single optimizer step (`--accum-chunks`), the minibatch noise covariance shrinks cleanly inversely with $N$:
+   $$\Sigma(\Theta_k) \triangleq \mathrm{Cov}\!\big(\xi_k \mid \mathcal{F}_k\big) = \frac{1}{N}\,\Sigma_{\text{traj}}(\Theta_k)$$
+   *(Effective independent sample count scales primarily with the number of randomized parallel trajectories $N$, explaining empirically why accumulating across $N = 32\text{–}64$ diverse trajectories stabilizes `d=256` far more cleanly than taking sequential updates over smaller subchunks.)*
+2. **Anisotropic Minibatch Noise & Implicit Loss-Landscape Smoothing:**
+   Crucially, $\Sigma(\Theta_k)$ is **strongly anisotropic and parameter-dependent** ($\Sigma(\Theta_k) \neq \sigma^2 I$). Near stationary basins, the empirical gradient noise covariance closely aligns with the **Fisher Information / Generalized Gauss–Newton curvature** of the objective—exhibiting large variance along high-curvature (sharp) directions and small variance along flat directions. Under stochastic-gradient diffusion dynamics (Zhu et al., 2019), anisotropic noise preferentially destabilizes **sharp, brittle local optima** (e.g., policies overfit to a single map geometry or one Princess behavioral quirk) while remaining stable inside **wide, flat basins** that generalize across unseen `4v4`/`5v5` boards and harder Princess settings.
+   * *Preconditioning Caveat (`AdamW`):* Because `AdamW` rescales each coordinate by $D_k^{-1} = \mathrm{diag}(\sqrt{\hat{v}_k} + \varepsilon)^{-1}$, diagonal preconditioning partially homogenizes coordinate-wise noise variance relative to plain SGD; however, off-diagonal curvature coupling in $D_k^{-1}\Sigma(\Theta_k)D_k^{-1}$ and the finite effective noise scale $\eta / N$ still provide essential implicit landscape smoothing—making moderate randomized trajectory batches ($N = 32\text{–}64$, $NT \approx 1{,}024\text{–}2{,}048$ turns) paired with decoupled weight decay (`1e-4`) superior to both noisy single-trajectory pulls and overly large deterministic batches.
+
+---
+
+### 3.5 Unified Co-Training Objective with Annealed Supervised BC
+When optional BC co-training is active ($\lambda_{\text{BC}}(k) > 10^{-5}$), the total stochastic objective combines the three RL terms with teacher-forced BC:
+
+$$\mathcal{L}_{\text{total}}(\Theta_k) = \hat{L}_{\text{actor}}(\theta_k) + c_{\text{crit}}\,\hat{L}_{\text{critic}}(\omega_k) + c_{\text{ent}}\,\hat{L}_{\text{entropy}}(\theta_k) + \lambda_{\text{BC}}(k)\,\mathcal{L}_{\text{BC}}(\theta_k)$$
+
+Once $\lambda_{\text{BC}}(k) \le 10^{-5}$, the expert forward pass is skipped completely.
+
+### 3.6 Parameter-Space Compactness & Optimization Dynamics (`AdamW`)
+All trainable parameters $\Theta_k \in \mathbb{R}^p$ are updated via decoupled **AdamW** (Loshchilov & Hutter, 2019) with $\beta_1 = 0.9$, $\beta_2 = 0.999$ ($\beta_1^2 < \beta_2$), and weight decay $\lambda_{\text{wd}} = 10^{-4}$ across all parameter groups:
+
+$$\Theta_k = (1 - \eta_k \lambda_{\text{wd}})\,\Theta_{k-1} - \eta_k u_k, \qquad u_k = \frac{\hat{m}_k}{\sqrt{\hat{v}_k} + \varepsilon}$$
+
+By Cauchy–Schwarz on the exponential moment recurrences, the adaptive step is uniformly coordinate-wise bounded independent of $\|\nabla_\Theta \mathcal{L}\|$: $\|u_k\|_\infty \le C_{\beta_1, \beta_2} := [(1-\beta_2)(1-\beta_1^2/\beta_2)]^{-1/2} < \infty$. For $0 < \eta_k \lambda_{\text{wd}} \le 1$, unrolling the recurrence yields a strict convex combination:
+
+$$\|\Theta_k\|_\infty \le \alpha_k \|\Theta_0\|_\infty + (1 - \alpha_k)\frac{C_{\beta_1, \beta_2}}{\lambda_{\text{wd}}} \le R_\Theta := \max\!\left(\|\Theta_0\|_\infty,\; \frac{C_{\beta_1, \beta_2}}{\lambda_{\text{wd}}}\right) \qquad \forall k \ge 0, \quad \alpha_k := \prod_{s=1}^{k}(1 - \eta_s \lambda_{\text{wd}})$$
+
+Consequently, the closure $\overline{\{\Theta_k\}_{k \ge 0}}$ remains inside a positively invariant **compact** $\ell_\infty$-hypercube $K_\Theta$ without requiring an explicit hard projection operator $\Pi_{B_R}$—acting as a momentum-smoothed Frank–Wolfe dynamics over $\|\Theta\|_\infty \le 1/\lambda_{\text{wd}}$ (Xie & Li, 2024). Crucially, because $C_{\beta_1,\beta_2}$ does not depend on $\|\nabla_\Theta \mathcal{L}\|$, this breaks the circularity of proving bounded gradients on $K_x \times K_\Theta$: joint compactness of $K_x \times K_\Theta$ holds *a priori*, and our $C^\infty$ architecture then guarantees uniformly bounded $\nabla_x f_\Theta$ and $\nabla_\Theta \mathcal{L}$ across training. Empirically at $d=256$ (`14.84M` params), pairing `weight_decay=1e-4` with conservative RL fine-tuning learning rates ($\eta \in [3.5\times 10^{-5}, 6.0\times 10^{-5}]$) keeps $\|w\|_2$ bounded and prevents catastrophic drift from BC representations.
 
 ---
 
@@ -317,17 +414,18 @@ Simultaneously, the scalar `AttentionPooledCritic` is warm-started via MSE again
 
 * **Why Single-Mode BC Followed by Varied-Opponent RL:** Supervised imitation over a mixture of mutually contradictory, unobserved teacher personalities (`BERSERK` vs. `CAUTIOUS_SNIPER`) forces the conditional policy to output their Bayes-optimal mixture, inflating irreducible cross-entropy and entering RL with overly diffuse action distributions. Cloning a single coherent `DEFAULT` teacher first yields a sharp, low-entropy tactical prior (`val_CE = 0.4157`, `val_Top1 = 83.9%`, `val_Top3 = 96.8%`); opponent diversity (`PrincessVaried`, `3/8 DEFAULT` + `5 × 1/8` specialists) is then introduced in Stage 1 and Stage 2 RL, where maximizing expected zero-sum return naturally induces one coherent best-response policy against all six profiles.
 
-### 4.2 Curriculum, Rust-Only Trajectory Generation & League Training (`train_rl.py`, `distill_policy.py`)
-1. **Rust-Only Trajectory Generation / MegaMek Validation Discipline:** All training trajectories (`1v1`, `2v2`, `3v3`, `4v4+`) are generated exclusively inside `rust-sim/` at $>5{,}000$ steps/s. Live headless MegaMek is reserved strictly for Layer 2–4 parity verification and held-out Princess validation gauntlets (`eval_princess_gauntlet.py`).
-2. **Stage 1 (Multi-Scale Stationary MDP Validation):** Trains across `1v1..4v4` against `PrincessVaried` (`3/8 DEFAULT` + `1/8` each of `RUTHLESS`, `BERSERK`, `CAUTIOUS_SNIPER`, `COHESIVE_LANCE`, `PIRATE`) with Lanchester `kill_weight` + light `bv_weight` and in-memory PSI (`GameState::clone()`).
-3. **Stage 2 (Pure Sparse Self-Play Elo League):** Anneals **both $\beta_{\text{BV}} \to 0$ and $\beta_{\text{kill}} \to 0$** while pitting the learner against a Prioritized Fictitious Self-Play (PFSP) pool of frozen historical checkpoints plus `PrincessVaried` anchors—pushing symmetrically toward the true zero-sum Nash Equilibrium without cyclic forgetting.
-4. **Weight-Norm Telemetry & Full Cosine Horizon:** We log global parameter L2 norm ($\|w\|_2$) alongside win rate and save both `_best` and `_latest` checkpoints across full cosine cycles with AdamW weight decay (`1e-4`), avoiding premature early stopping so late-stage generalization / representation sharpening can emerge cleanly.
-5. **Optional Product-of-Experts (PoE) Consolidation (`distill_policy.py`):** When consolidating multiple diverse seeds or league specialists into a single fast deployment checkpoint, online DAgger Soft-Target KL Distillation minimizes exact step-level $D_{\text{KL}}(\pi_{\text{PoE}} \| \pi_{\text{student}})$ + scalar Critic MSE without adding inference overhead.
+### 4.2 Single-Pipeline Reproducibility, Curriculum & League Training (`train_rl.py`)
+1. **Principled Single-Pipeline Discipline (No Ad-Hoc Checkpoint Ensembling):** Training must be a single, reproducible end-to-end pipeline (`Stage 0 Coherent BC` $\to$ `Stage 1 Long-Horizon Pure-IMPALA` $\to$ `Stage 2 PFSP Self-Play League`) that outputs **one** standalone deployment model. Rather than hiding representation or credit-assignment weaknesses behind post-hoc Product-of-Experts checkpoint averaging, performance gains come strictly from (a) complete $\sigma$-algebra & strict compactness, (b) symmetry-preserving geometric HGT ($C_6$ + $SE(2)$ + $R_{180}$), and (c) long-horizon (`unroll_len = 32`) Pure 1-Pass Macro-Level IMPALA V-Trace. *(Optional PoE distillation in `distill_policy.py` remains available strictly as a general tool for consolidating distinct league specialists if ever needed, not as part of the canonical training recipe.)*
+2. **Rust-Only Trajectory Generation / MegaMek Validation Discipline:** All training trajectories (`1v1..5v5`) are generated exclusively inside `rust-sim/` at $>5{,}000$ steps/s. Live headless MegaMek is reserved strictly for Layer 2–4 parity verification and held-out harder-Princess validation gauntlets (`eval_princess_gauntlet.py`, testing `DEFAULT`, `DEFAULT_HARD`, `HARD_UTILITY` [`experimental=true` `UtilityPathRanker` + `SwarmContext`], `AGGRESSIVE_SWARM`, plus a Veteran `3/4` pilot anti-brittleness stress test).
+3. **Stage 1 (Multi-Scale Long-Horizon Pure-IMPALA):** Trains across `1v1..5v5` with `unroll_len = 32` against `PrincessVaried` (`3/8 DEFAULT` + `2/8 HARD_TACTICAL` + `3/8` specialists) using smoothly annealed zero-sum Lanchester `kill_weight` (`0.50 -> 0.0`) + `bv_weight` (`0.15 -> 0.0`) and in-memory PSI (`GameState::clone()`), converging to pure sparse win/loss optimization.
+4. **Stage 2 (Pure Sparse Self-Play Elo League):** Optimizes pure sparse win/loss ($\beta_{\text{BV}} = \beta_{\text{kill}} = 0$) against a Prioritized Fictitious Self-Play (PFSP) pool of frozen historical checkpoints plus `PrincessVaried` anchors—pushing symmetrically toward the true zero-sum Nash Equilibrium without cyclic forgetting.
+5. **Weight-Norm Telemetry & Full Cosine Horizon:** We log global parameter L2 norm ($\|w\|_2$) alongside win rate and save both `_best` and `_latest` checkpoints across full cosine cycles with AdamW weight decay (`1e-4`), avoiding premature early stopping so late-stage generalization / representation sharpening can emerge cleanly.
 
-### 4.3 Future Considerations: Distributional RL (IMPALA + IQN), Bayesian Uncertainty & Search
-* **Principled Distributional RL — IMPALA + IQN:** Rather than heuristic histogram critics (which introduce fixed-support bin discretization artifacts), BattleTech's heavy-tailed 2d6 aleatoric variance is best captured in a future dedicated pass by wrapping **Implicit Quantile Networks (IQN)** (Dabney et al., 2018) inside IMPALA's off-policy change-of-measure framework (computing a V-Trace quantile target analogue alongside entropy regularization, yielding exact risk-sensitive / tail-aware return distributions).
-* **Genuinely Bayesian Epistemic Uncertainty:** Exploring true variational / Bayesian posterior uncertainty over action-conditioned value or policy representations—rather than ad-hoc shared-backbone MLP head ensembles—remains an open research direction if sparse-reward exploration bottlenecks appear in Combined Arms.
-* **World-Model / Ground-Truth Search:** Optional evaluation of Sampled/Gumbel MCTS (Hubert et al., 2021; Danihelka et al., 2022) on `rust-sim/` or LeWorldModel (`SIGReg` regularizer, Maes et al., 2026) / SBEED primal-dual Bellman updates (Dai et al., 2018) as future extensions; core Stages 0–2 remain strictly model-free.
+### 4.3 Future Considerations (Post-Self-Play): Distributional RL (IMPALA + IQN), Epistemic Uncertainty & Search
+We intentionally keep both aleatoric distributional modeling and epistemic uncertainty exploration **out** of the current Pure-IMPALA baseline so we first measure how far complete $\sigma$-algebra + geometric symmetry + Pure 1-Pass IMPALA reach through self-play alone. When we revisit uncertainty modeling in a dedicated follow-up milestone:
+* **Principled Distributional RL — IMPALA + IQN (Aleatoric):** Wrapping **Implicit Quantile Networks (IQN)** (Dabney et al., 2018) inside IMPALA models BattleTech's heavy-tailed 2d6 return distribution without fixed-support histogram discretization artifacts. In the Stackelberg bilevel actor-critic formulation, the Actor still maximizes expected return $V_\omega(g_t) = \mathbb{E}_{\tau \sim U(0,1)}[Z_\omega(g_t; \tau)]$ (preserving the exact policy-gradient Stackelberg structure whenever the Actor remains risk-neutral), while **one key mathematical nuance** must be handled carefully: unlike the linear scalar Bellman operator, multi-step off-policy quantile recursion does not automatically satisfy an exact $L_\infty$/Wasserstein contraction under arbitrary $\bar{\rho} < \infty$ unless quantiles are properly coupled (e.g., quantile-coupled V-Trace / Retrace target transport) and proved empirically to outperform the scalar Critic.
+* **Principled Epistemic Uncertainty (Epinet / Bootstrapped Randomized Prior):** If sparse-reward exploration bottlenecks emerge during Self-Play or Combined Arms, epistemic uncertainty should be modeled cleanly via an **Epinet** (Osband et al., 2023) or Bootstrapped Randomized Prior network conditioned on detached latent memory (`M_t.detach()`) with an independent reference prior—never via ad-hoc shared-backbone MLP head variance.
+* **World-Model / Ground-Truth Search:** Optional evaluation of Sampled/Gumbel MCTS (Hubert et al., 2021; Danihelka et al., 2022) on `rust-sim/` or LeWorldModel (`SIGReg` regularizer, Maes et al., 2026) / SBEED primal-dual Bellman updates (Dai et al., 2018); core Stages 0–2 remain strictly model-free.
 
 ---
 
@@ -339,7 +437,7 @@ Simultaneously, the scalar `AttentionPooledCritic` is warm-started via MSE again
 * **Live MegaMek API Contract:** Streams static topology (`V_H`, `E_adj`) once per match and lightweight MessagePack step deltas conforming to [`schema/state_schema.json`](schema/state_schema.json) (`"1.0"`) with zero runtime dependency on `rust-sim/`.
 
 ### 5.2 Inference Time Considerations
-With the lean `AttentionPooledCritic`, a full `d=256, K=48` deployment checkpoint is only `15.78M` parameters (down `2.61x` from `41.15M`; `182 MB` on disk) and runs purely via a single forward pass of the Multi-Stage HGT + Perceiver Encoder and Latent-Memory Pointer Decoder at greedy `beam_width=1` (zero simulator rollbacks at runtime), delivering `27.8 ms` median CPU latency (`53 ms` under 6-JVM parallel CUDA load) and `atol=1e-6` live tensor parity inside MegaMek games.
+With the lean `AttentionPooledCritic` (`0.53M`) and $C_6$ shared-base `hexAdj` kernels, a full `d=256, K=48` deployment checkpoint is only `14.84M` parameters (`12.33M` Encoder, `1.98M` Actor, `0.53M` Critic) and runs purely via a single forward pass of the Geometric HGT + Perceiver Encoder and Latent-Memory Pointer Decoder at greedy `beam_width=1` (zero simulator rollbacks at runtime), delivering low-latency CPU/CUDA inference and `atol=1e-6` live tensor parity inside MegaMek games.
 
 ---
 
@@ -355,3 +453,6 @@ With the lean `AttentionPooledCritic`, a full `d=256, K=48` deployment checkpoin
 9. **Kani Rust Verifier:** AWS (2022). *Kani: A Bit-Precise Model Checker for Rust*.
 10. **AdamW (Decoupled Weight Decay):** Loshchilov, I., & Hutter, F. (2019). *Decoupled Weight Decay Regularization*. ICLR 2019 (`arXiv:1711.05101`).
 11. **Implicit Bias of AdamW ($\ell_\infty$ Constrained / Frank–Wolfe):** Xie, S., & Li, Z. (2024). *Implicit Bias of AdamW: $\ell_\infty$ Norm Constrained Optimization*. ICML 2024 (`arXiv:2404.04454`).
+12. **Off-Policy Actor-Critic:** Degris, T., White, M., & Sutton, R. S. (2012). *Off-Policy Actor-Critic*. ICML 2012 (`arXiv:1205.4839`).
+13. **DiCE (Exact Differentiable Monte-Carlo Estimator):** Foerster, J., Farquhar, G., Al-Shedivat, M., Rocktäschel, T., Xing, E. P., & Whiteson, S. (2018). *DiCE: The Infinitely Differentiable Monte-Carlo Estimator*. ICML 2018 (`arXiv:1802.05098`).
+14. **Anisotropic Minibatch Noise & Flat Minima:** Zhu, Z., Wu, J., Yu, B., Wu, L., & Ma, J. (2019). *The Anisotropic Noise in Stochastic Gradient Descent: Its Behavior of Escaping from Sharp Minima and Regularization Effects*. ICML 2019 (`arXiv:1803.00195`).
