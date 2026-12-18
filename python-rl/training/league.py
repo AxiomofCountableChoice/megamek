@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import random
 import threading
 import time
@@ -44,6 +45,9 @@ from training.impala_engine import (
     ImpalaActorWorker,
     ImpalaEngine,
     OpponentAssignment,
+    SnapshotGPUCache,
+    TacticalTelemetry,
+    extract_tactical_telemetry,
 )
 
 try:
@@ -109,7 +113,114 @@ def solve_symmetric_nash(
 
 
 # ---------------------------------------------------------------------------
-# League Member & Persistent Empirical PayoffMatrix
+# Anchored Bradley–Terry Logistic Fixed-Effects GLM + Fisher-Information 95% CIs
+# ---------------------------------------------------------------------------
+
+ELO_SCALE = 400.0 / math.log(10.0)
+
+
+def compute_bradley_terry_elos(
+    payoff: "PayoffMatrix",
+    entity_names: Sequence[str],
+    anchor_name: Optional[str] = None,
+    anchor_elo: float = 1200.0,
+    prior_strength: float = 0.25,
+    max_iter: int = 1000,
+    tol: float = 1e-7,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """
+    Exact Maximum Likelihood Estimator of the Bradley–Terry Logistic Fixed-Effects GLM
+    (`logit P(i beats j) = beta_i - beta_j`, Hunter 2004 MM fixed-point iteration) plus exact
+    Observed (= Expected) Fisher-Information Graph-Laplacian asymptotic standard errors:
+
+      I_ii = sum_{j != i} N_ij * p_ij * (1 - p_ij)
+      I_ij = -N_ij * p_ij * (1 - p_ij)   (i != j)
+      SE(R_i) = (400 / ln 10) * sqrt([I_{-anchor}^{-1}]_{ii})
+
+    Adding a weak symmetric tie prior `prior_strength` (default 0.25 virtual wins + 0.25 virtual
+    losses between every entity and `anchor_name`) guarantees strict concavity and finite MLEs
+    even on sparse early-League graphs.
+
+    Returns `(elos_by_name, se_by_name)` where `elos_by_name[anchor] == anchor_elo` and
+    `se_by_name[anchor] == 0.0`.
+    """
+    names = list(dict.fromkeys(entity_names))
+    k = len(names)
+    if k == 0:
+        return {}, {}
+    if k == 1:
+        return {names[0]: float(anchor_elo)}, {names[0]: 0.0}
+
+    if anchor_name is not None and anchor_name in names:
+        anchor_idx = names.index(anchor_name)
+    else:
+        anchor_idx = 0
+
+    W = np.zeros((k, k), dtype=np.float64)
+    for i, ni in enumerate(names):
+        inner = payoff.records.get(ni)
+        if not inner:
+            continue
+        for j, nj in enumerate(names):
+            if i == j:
+                continue
+            rec = inner.get(nj)
+            if rec is None:
+                continue
+            W[i, j] = float(rec[0]) + 0.5 * float(rec[2])
+
+    # Weak symmetric tie prior to anchor guarantees strict connectivity & concavity
+    eps = max(float(prior_strength), 1e-6)
+    for i in range(k):
+        if i == anchor_idx:
+            continue
+        W[i, anchor_idx] += eps
+        W[anchor_idx, i] += eps
+
+    N = W + W.T
+    wins_tot = W.sum(axis=1)
+    gamma = np.ones(k, dtype=np.float64)
+
+    for _ in range(max_iter):
+        # denom_i = sum_{j != i} N_ij / (gamma_i + gamma_j)
+        denom_mat = N / np.maximum(gamma[:, None] + gamma[None, :], 1e-30)
+        np.fill_diagonal(denom_mat, 0.0)
+        denom = denom_mat.sum(axis=1)
+        new_gamma = np.where(denom > 1e-30, wins_tot / np.maximum(denom, 1e-30), gamma)
+        new_gamma = np.maximum(new_gamma, 1e-12)
+        new_gamma /= new_gamma[anchor_idx]
+        max_elo_delta = float(np.max(np.abs(ELO_SCALE * np.log(new_gamma / np.maximum(gamma, 1e-30)))))
+        gamma = new_gamma
+        if max_elo_delta < tol:
+            break
+
+    elos_arr = float(anchor_elo) + ELO_SCALE * np.log(gamma)
+
+    # Exact Fisher Information Graph Laplacian on log-odds scale beta_i = ln(gamma_i)
+    p_mat = gamma[:, None] / np.maximum(gamma[:, None] + gamma[None, :], 1e-30)
+    var_mat = N * p_mat * (1.0 - p_mat)
+    np.fill_diagonal(var_mat, 0.0)
+    lap = np.diag(var_mat.sum(axis=1)) - var_mat
+
+    keep = [i for i in range(k) if i != anchor_idx]
+    lap_red = lap[np.ix_(keep, keep)] + 1e-12 * np.eye(len(keep), dtype=np.float64)
+    try:
+        cov_red = np.linalg.inv(lap_red)
+    except np.linalg.LinAlgError:
+        cov_red = np.linalg.pinv(lap_red)
+
+    ses_arr = np.zeros(k, dtype=np.float64)
+    for pos, idx in enumerate(keep):
+        ses_arr[idx] = ELO_SCALE * math.sqrt(max(0.0, float(cov_red[pos, pos])))
+
+    return (
+        {names[i]: float(elos_arr[i]) for i in range(k)},
+        {names[i]: float(ses_arr[i]) for i in range(k)},
+    )
+
+
+# ---------------------------------------------------------------------------
+# League Member & Persistent Dual-Layer Empirical PayoffMatrix
 # ---------------------------------------------------------------------------
 
 
@@ -118,6 +229,7 @@ class LeagueMember:
     name: str
     kind: str = "main_snap"  # "anchor" | "main_snap" | "main_exploiter_snap" | "league_exploiter_snap"
     elo: float = 1200.0
+    elo_se: float = 0.0
     state_dict: Optional[Dict[str, torch.Tensor]] = None
     is_rust_bot: bool = False
     bot_profile: str = "princess_varied"
@@ -130,43 +242,104 @@ class LeagueMember:
 class PayoffMatrix:
     """
     Tracks pairwise `(wins, losses, draws)` across all active roles, frozen League snapshots,
-    and Rust Princess anchors, computing PFSP weights, Elo ratings, and exact Empirical Nash
-    Equilibrium / `NashExploitability` diagnostics.
+    and Rust Princess anchors, supporting:
+      - Exponentially discounted effective counts (`online_decay` in `(0, 1]`) strictly on pairs
+        involving non-stationary active learners (`main`, `main_exploiter`, `league_exploiter`),
+        keeping stationary frozen-vs-frozen pairs exact and unweighted.
+      - Exact Anchored Bradley–Terry Logistic Fixed-Effects GLM + Fisher-Information 95% CIs
+        (`compute_bradley_terry`), eliminating online K-factor random-walk drift.
+      - PFSP priority distributions (`pfsp_distribution`), Regret Matching+ Empirical Nash
+        Equilibrium (`compute_pool_nash`), and worst-case `main_exploitability`.
     """
 
-    def __init__(self, k_factor: float = 24.0) -> None:
+    def __init__(
+        self,
+        k_factor: float = 24.0,
+        online_decay: float = 0.98,
+        non_stationary_entities: Sequence[str] = ("main", "main_exploiter", "league_exploiter"),
+    ) -> None:
         self.k_factor = float(k_factor)
-        # records[a][b] = [wins_a, losses_a, draws]
-        self.records: Dict[str, Dict[str, List[int]]] = {}
+        self.online_decay = float(online_decay)
+        self.non_stationary_entities: set[str] = set(non_stationary_entities)
+        # records[a][b] = [w_eff, l_eff, d_eff] (discounted for active learners; exact for stationary pairs)
+        self.records: Dict[str, Dict[str, List[float]]] = {}
+        # raw_records[a][b] = [w_raw, l_raw, d_raw] (exact integer lifetime counts)
+        self.raw_records: Dict[str, Dict[str, List[int]]] = {}
         self.elos: Dict[str, float] = {
             "main": 1200.0,
             "main_exploiter": 1200.0,
             "league_exploiter": 1200.0,
         }
+        self.elo_ses: Dict[str, float] = {}
         self._fixed_elo_names: set[str] = set()
 
     def register_entity(self, name: str, initial_elo: float = 1200.0, fixed_elo: bool = False) -> None:
         self.records.setdefault(name, {})
+        self.raw_records.setdefault(name, {})
         if name not in self.elos:
             self.elos[name] = float(initial_elo)
         if fixed_elo:
             self._fixed_elo_names.add(name)
 
+    def clear_entity_records(self, name: str) -> None:
+        """Clear all pairwise records touching `name` (used to refresh stationary `main` tournament row)."""
+        self.records[name] = {}
+        self.raw_records[name] = {}
+        for other, inner in self.records.items():
+            if other != name:
+                inner.pop(name, None)
+        for other, inner in self.raw_records.items():
+            if other != name:
+                inner.pop(name, None)
+
+    def set_pair_counts(self, player_a: str, player_b: str, wins_a: float, losses_a: float, draws: float = 0.0) -> None:
+        """Directly write exact stationary pair counts symmetrically (used by deterministic tournaments)."""
+        self.register_entity(player_a)
+        self.register_entity(player_b)
+        self.records[player_a][player_b] = [float(wins_a), float(losses_a), float(draws)]
+        self.records[player_b][player_a] = [float(losses_a), float(wins_a), float(draws)]
+        self.raw_records[player_a][player_b] = [int(round(wins_a)), int(round(losses_a)), int(round(draws))]
+        self.raw_records[player_b][player_a] = [int(round(losses_a)), int(round(wins_a)), int(round(draws))]
+
     def record_outcome(self, player_a: str, player_b: str, score_a: float) -> None:
         """Record one match result (`score_a` in `{1.0, 0.5, 0.0}`) symmetrically."""
         self.register_entity(player_a)
         self.register_entity(player_b)
-        rec_ab = self.records[player_a].setdefault(player_b, [0, 0, 0])
-        rec_ba = self.records[player_b].setdefault(player_a, [0, 0, 0])
+        rec_ab = self.records[player_a].setdefault(player_b, [0.0, 0.0, 0.0])
+        rec_ba = self.records[player_b].setdefault(player_a, [0.0, 0.0, 0.0])
+        raw_ab = self.raw_records[player_a].setdefault(player_b, [0, 0, 0])
+        raw_ba = self.raw_records[player_b].setdefault(player_a, [0, 0, 0])
+
+        # Apply EWMA discount strictly to pairs involving a moving (non-stationary) learner
+        apply_decay = (
+            self.online_decay < 1.0
+            and player_a != player_b
+            and (player_a in self.non_stationary_entities or player_b in self.non_stationary_entities)
+        )
+        if apply_decay:
+            lam = self.online_decay
+            rec_ab[0] *= lam
+            rec_ab[1] *= lam
+            rec_ab[2] *= lam
+            rec_ba[0] *= lam
+            rec_ba[1] *= lam
+            rec_ba[2] *= lam
+
         if score_a > 0.75:
-            rec_ab[0] += 1
-            rec_ba[1] += 1
+            rec_ab[0] += 1.0
+            rec_ba[1] += 1.0
+            raw_ab[0] += 1
+            raw_ba[1] += 1
         elif score_a < 0.25:
-            rec_ab[1] += 1
-            rec_ba[0] += 1
+            rec_ab[1] += 1.0
+            rec_ba[0] += 1.0
+            raw_ab[1] += 1
+            raw_ba[0] += 1
         else:
-            rec_ab[2] += 1
-            rec_ba[2] += 1
+            rec_ab[2] += 1.0
+            rec_ba[2] += 1.0
+            raw_ab[2] += 1
+            raw_ba[2] += 1
 
         if player_a != player_b:
             ea = self.elos[player_a]
@@ -179,8 +352,15 @@ class PayoffMatrix:
                 self.elos[player_b] = eb - delta
 
     def games_between(self, player_a: str, player_b: str) -> int:
+        raw = self.raw_records.get(player_a, {}).get(player_b)
+        if raw is not None:
+            return int(raw[0] + raw[1] + raw[2])
         rec = self.records.get(player_a, {}).get(player_b)
-        return int(rec[0] + rec[1] + rec[2]) if rec is not None else 0
+        return int(round(rec[0] + rec[1] + rec[2])) if rec is not None else 0
+
+    def eff_games_between(self, player_a: str, player_b: str) -> float:
+        rec = self.records.get(player_a, {}).get(player_b)
+        return float(rec[0] + rec[1] + rec[2]) if rec is not None else 0.0
 
     def win_prob(self, player_a: str, player_b: str) -> float:
         """Laplace-smoothed win rate `P(player_a beats player_b) in (0, 1)`."""
@@ -190,10 +370,29 @@ class PayoffMatrix:
         if rec is None:
             return 0.5
         w, l, d = rec
-        n = w + l + d
-        if n <= 0:
+        n = float(w + l + d)
+        if n <= 1e-9:
             return 0.5
         return float(w + 0.5 * d + 0.5) / float(n + 1.0)
+
+    def compute_bradley_terry(
+        self,
+        entity_names: Sequence[str],
+        anchor_name: Optional[str] = None,
+        anchor_elo: float = 1200.0,
+        prior_strength: float = 0.25,
+    ) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """Solve global Bradley–Terry GLM + Fisher 95% CIs and refresh `self.elos`/`self.elo_ses`."""
+        elos, ses = compute_bradley_terry_elos(
+            self,
+            entity_names=entity_names,
+            anchor_name=anchor_name,
+            anchor_elo=anchor_elo,
+            prior_strength=prior_strength,
+        )
+        self.elos.update(elos)
+        self.elo_ses.update(ses)
+        return elos, ses
 
     def pfsp_weights(
         self,
@@ -208,6 +407,21 @@ class PayoffMatrix:
             p = self.win_prob(player_id, opp)
             weights.append(max(min_weight, (1.0 - p) ** p_exp + min_weight))
         return weights
+
+    def pfsp_distribution(
+        self,
+        player_id: str,
+        candidate_names: Sequence[str],
+        p_exp: float = 2.0,
+        min_weight: float = 0.10,
+    ) -> Dict[str, float]:
+        """Normalized PFSP opponent sampling probability vector `p_PFSP(j | player_id)`."""
+        names = list(candidate_names)
+        if not names:
+            return {}
+        ws = self.pfsp_weights(player_id, names, p_exp=p_exp, min_weight=min_weight)
+        tot = max(sum(ws), 1e-12)
+        return {n: float(w / tot) for n, w in zip(names, ws)}
 
     def sample_pfsp(
         self,
@@ -271,21 +485,226 @@ class PayoffMatrix:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "k_factor": self.k_factor,
-            "records": self.records,
-            "elos": self.elos,
+            "online_decay": self.online_decay,
+            "non_stationary_entities": sorted(self.non_stationary_entities),
+            "records": {
+                a: {b: [float(x) for x in cnts] for b, cnts in inner.items()}
+                for a, inner in self.records.items()
+            },
+            "raw_records": self.raw_records,
+            "elos": {k: float(v) for k, v in self.elos.items()},
+            "elo_ses": {k: float(v) for k, v in self.elo_ses.items()},
             "fixed_elo_names": sorted(self._fixed_elo_names),
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PayoffMatrix":
-        pm = cls(k_factor=float(data.get("k_factor", 24.0)))
+        pm = cls(
+            k_factor=float(data.get("k_factor", 24.0)),
+            online_decay=float(data.get("online_decay", 0.98)),
+            non_stationary_entities=data.get(
+                "non_stationary_entities", ("main", "main_exploiter", "league_exploiter")
+            ),
+        )
         pm.records = {
-            str(a): {str(b): [int(v) for v in cnts] for b, cnts in inner.items()}
+            str(a): {str(b): [float(v) for v in cnts] for b, cnts in inner.items()}
             for a, inner in (data.get("records") or {}).items()
         }
+        raw_d = data.get("raw_records")
+        if raw_d:
+            pm.raw_records = {
+                str(a): {str(b): [int(v) for v in cnts] for b, cnts in inner.items()}
+                for a, inner in raw_d.items()
+            }
+        else:
+            pm.raw_records = {
+                a: {b: [int(round(v)) for v in cnts] for b, cnts in inner.items()}
+                for a, inner in pm.records.items()
+            }
         pm.elos = {str(k): float(v) for k, v in (data.get("elos") or {}).items()}
+        pm.elo_ses = {str(k): float(v) for k, v in (data.get("elo_ses") or {}).items()}
         pm._fixed_elo_names = set(data.get("fixed_elo_names") or [])
         return pm
+
+
+# ---------------------------------------------------------------------------
+# Clean Deterministic Head-to-Head Evaluator (Rust Bot OR Frozen Snapshot)
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def evaluate_head_to_head_rust(
+    agent_a: MegaMekAgent,
+    opponent: LeagueMember,
+    board_paths: Sequence[str],
+    mech_paths: Sequence[str],
+    num_matches: int = 16,
+    team_size: int = 4,
+    team_sizes: Optional[Sequence[int]] = None,
+    device: torch.device = torch.device("cuda"),
+    seed: int = 19999,
+    max_rounds: int = 30,
+    snapshot_cache: Optional[SnapshotGPUCache] = None,
+    infer_lock: Optional[threading.Lock] = None,
+) -> Dict[str, Any]:
+    """
+    Deterministic (`temp=0.0`), 50/50 mirrored head-to-head evaluation in `rust-sim` of
+    `agent_a` against either a Rust bot anchor or a frozen neural `LeagueMember`, returning
+    exact `(wins, losses, draws, win_rate, tactical)` with zero extra forward passes.
+    """
+    was_train = agent_a.training
+    agent_a.eval()
+    use_amp = device.type == "cuda"
+    num_envs = min(max(2, int(num_matches)), 64)
+    tac = TacticalTelemetry()
+    wins = losses = draws = 0
+    completed = 0
+
+    def _run_infer(model: MegaMekAgent, obs_sub: Sequence[Any], collate_fn):
+        cpu_b = collate_fn(obs_sub, device=None)
+        if infer_lock is not None:
+            with infer_lock:
+                b = cpu_b.to(device, non_blocking=use_amp)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    paths, _, _ = model.act_batch(b, deterministic=True)
+                return paths
+        b = cpu_b.to(device, non_blocking=use_amp)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            paths, _, _ = model.act_batch(b, deterministic=True)
+        return paths
+
+    try:
+        if opponent.is_rust_bot:
+            be = RustSimBackend(
+                num_envs=num_envs,
+                board_paths=board_paths,
+                mech_paths=mech_paths,
+                team_size=team_size,
+                team_sizes=team_sizes,
+                mode="vs_bot",
+                bot_profile=opponent.bot_profile,
+                bot_temperature=0.0,
+                bv_weight=0.0,
+                kill_weight=0.0,
+                psi_prob=0.0,
+                seed=seed,
+                max_rounds=max_rounds,
+            )
+            obs_list = be.reset()
+            while completed < num_matches:
+                wave_target = min(num_envs, num_matches - completed)
+                wave_done = [i >= wave_target for i in range(num_envs)]
+                while not all(wave_done):
+                    active_i = [i for i in range(wave_target) if not wave_done[i]]
+                    paths = (
+                        be.bot_action_paths(0.0, "princess")
+                        if len(active_i) < num_envs
+                        else [[] for _ in range(num_envs)]
+                    )
+                    if active_i:
+                        act_obs = [obs_list[i] for i in active_i]
+                        p_sub = _run_infer(agent_a, act_obs, be.collate_obs)
+                        tac.add_inplace(extract_tactical_telemetry(act_obs, p_sub))
+                        for k_i, ei in enumerate(active_i):
+                            paths[ei] = p_sub[k_i]
+                    res = be.step(paths)
+                    obs_list = res.obs_list
+                    for oc in res.outcomes:
+                        if oc.env_idx < wave_target and not wave_done[oc.env_idx]:
+                            wave_done[oc.env_idx] = True
+                            completed += 1
+                            if oc.won is True:
+                                wins += 1
+                            elif oc.won is False:
+                                losses += 1
+                            else:
+                                draws += 1
+                if completed < num_matches:
+                    obs_list = be.reset()
+            be.close()
+        else:
+            assert opponent.state_dict is not None, f"Opponent {opponent.name} missing state_dict"
+            local_opp: Optional[MegaMekAgent] = None
+            if snapshot_cache is None:
+                local_opp = copy.deepcopy(agent_a).to(device)
+                local_opp.load_state_dict({k: v.to(device) for k, v in opponent.state_dict.items()})
+                local_opp.eval()
+            be = RustSimBackend(
+                num_envs=num_envs,
+                board_paths=board_paths,
+                mech_paths=mech_paths,
+                team_size=team_size,
+                team_sizes=team_sizes,
+                mode="two_player",
+                bv_weight=0.0,
+                kill_weight=0.0,
+                psi_prob=0.0,
+                seed=seed,
+                max_rounds=max_rounds,
+            )
+            sides = [i % 2 for i in range(num_envs)]
+            obs_list = be.reset()
+            while completed < num_matches:
+                wave_target = min(num_envs, num_matches - completed)
+                wave_done = [i >= wave_target for i in range(num_envs)]
+                while not all(wave_done):
+                    players = be.active_players()
+                    a_idx = [i for i in range(wave_target) if not wave_done[i] and players[i] == sides[i]]
+                    b_idx = [i for i in range(wave_target) if not wave_done[i] and players[i] != sides[i]]
+                    paths = (
+                        be.bot_action_paths(0.0, "princess")
+                        if (len(a_idx) + len(b_idx)) < num_envs
+                        else [[] for _ in range(num_envs)]
+                    )
+                    if a_idx:
+                        a_obs = [obs_list[i] for i in a_idx]
+                        p_a = _run_infer(agent_a, a_obs, be.collate_obs)
+                        tac.add_inplace(extract_tactical_telemetry(a_obs, p_a))
+                        for k_i, ei in enumerate(a_idx):
+                            paths[ei] = p_a[k_i]
+                    if b_idx:
+                        b_obs = [obs_list[i] for i in b_idx]
+                        if snapshot_cache is not None:
+                            p_b = snapshot_cache.act_batch_obs(
+                                opponent.name,
+                                opponent.state_dict,
+                                b_obs,
+                                collate_fn=be.collate_obs,
+                                deterministic=True,
+                            )
+                        else:
+                            assert local_opp is not None
+                            p_b = _run_infer(local_opp, b_obs, be.collate_obs)
+                        for k_i, ei in enumerate(b_idx):
+                            paths[ei] = p_b[k_i]
+                    res = be.step_two_player(paths)
+                    obs_list = res.obs_list
+                    for i in range(wave_target):
+                        if not wave_done[i] and bool(res.dones[i]):
+                            wave_done[i] = True
+                            completed += 1
+                            w = res.winners[i]
+                            if w is None:
+                                draws += 1
+                            elif int(w) == sides[i]:
+                                wins += 1
+                            else:
+                                losses += 1
+                if completed < num_matches:
+                    obs_list = be.reset()
+            be.close()
+    finally:
+        agent_a.train(was_train)
+
+    return {
+        "matches": completed,
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "win_rate": wins / max(completed, 1),
+        "score_rate": (wins + 0.5 * draws) / max(completed, 1),
+        "tactical": tac,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -303,13 +722,15 @@ class EloLeague:
         include_legacy_anchor: bool = False,
         include_hard_tactical_anchor: bool = True,
         max_snapshots: int = 24,
+        online_decay: float = 0.98,
     ) -> None:
         self.k_factor = float(k_factor)
         self.max_snapshots = max(4, int(max_snapshots))
-        self.payoff = PayoffMatrix(k_factor=k_factor)
+        self.anchor_name = f"rust_{bot_profile}_bot"
+        self.payoff = PayoffMatrix(k_factor=k_factor, online_decay=online_decay)
         self.members: List[LeagueMember] = []
 
-        self._add_anchor(f"rust_{bot_profile}_bot", bot_profile, initial_elo=1200.0)
+        self._add_anchor(self.anchor_name, bot_profile, initial_elo=1200.0)
         if include_hard_tactical_anchor and bot_profile != "hard_tactical":
             self._add_anchor("rust_hard_tactical_bot", "hard_tactical", initial_elo=1220.0)
         if include_legacy_anchor and bot_profile != "legacy":
@@ -498,9 +919,13 @@ class NashLeagueCoordinator:
         snapshot_every: int = 12,
         min_exploiter_updates: int = 20,
         max_exploiter_updates: int = 60,
-        main_exploiter_win_threshold: float = 0.60,
-        league_exploiter_win_threshold: float = 0.65,
+        main_exploiter_win_threshold: float = 0.55,
+        league_exploiter_win_threshold: float = 0.60,
         max_snapshots: int = 24,
+        online_payoff_decay: float = 0.98,
+        tournament_matches: int = 16,
+        tournament_top_k: int = 4,
+        dashboard_path: Optional[Path] = None,
         league_dir: Optional[Path] = None,
         checkpoint_path: Optional[Path] = None,
         resume_opt_state: Optional[Dict[str, Any]] = None,
@@ -526,7 +951,7 @@ class NashLeagueCoordinator:
         self.unroll_length = int(unroll_length)
         self.max_lag = int(max_lag)
         self.lr = float(lr)
-        self.exploiter_lr = float(exploiter_lr if exploiter_lr is not None else max(lr * 1.5, 4.5e-5))
+        self.exploiter_lr = float(exploiter_lr if exploiter_lr is not None else max(lr * 1.5, 3.0e-5))
         self.entropy_coef = float(entropy_coef)
         self.entropy_coef_final = (
             float(entropy_coef) if entropy_coef_final is None else float(entropy_coef_final)
@@ -543,6 +968,10 @@ class NashLeagueCoordinator:
         self.max_exploiter_updates = max(self.min_exploiter_updates, int(max_exploiter_updates))
         self.main_exploiter_win_threshold = float(main_exploiter_win_threshold)
         self.league_exploiter_win_threshold = float(league_exploiter_win_threshold)
+        self.online_payoff_decay = float(online_payoff_decay)
+        self.tournament_matches = max(0, int(tournament_matches))
+        self.tournament_top_k = max(1, int(tournament_top_k))
+        self.dashboard_path = dashboard_path
         self.checkpoint_path = checkpoint_path
         self.const_lr = bool(const_lr)
         self.seed = int(seed)
@@ -563,6 +992,12 @@ class NashLeagueCoordinator:
         self._shaping_lock = threading.Lock()
         self._cur_shaping = (self.bv_weight_init, self.kill_weight_init)
         self.rng = random.Random(seed)
+        self.snapshot_cache = SnapshotGPUCache(
+            main_agent,
+            device=device,
+            max_cached=12,
+            shared_lock=self._shared_infer_lock,
+        )
 
         # Exploiter reset prior (CPU RAM copy of clean Stage 1 / initial Main weights)
         if exploiter_prior_state_dict is not None:
@@ -576,13 +1011,28 @@ class NashLeagueCoordinator:
             include_legacy_anchor=include_legacy_anchor,
             include_hard_tactical_anchor=True,
             max_snapshots=max_snapshots,
+            online_decay=self.online_payoff_decay,
         )
+        # Separate stationary deterministic tournament payoff matrix (zero discounting, exact BT MLE)
+        self.eval_payoff = PayoffMatrix(
+            k_factor=24.0,
+            online_decay=1.0,
+            non_stationary_entities=(),
+        )
+        for anc in self.league.anchors():
+            self.eval_payoff.register_entity(anc.name, initial_elo=anc.elo, fixed_elo=True)
 
         # Optional resume of existing league_state.json + snapshots
         self._main_snap_counter = 0
         self._resumed_role_meta: Dict[str, Dict[str, Any]] = {}
+        self._prev_pfsp_dist: Dict[str, float] = {}
+        self._non_active_role_steps: int = 0
+        self._eval_scratch_agent: Optional[MegaMekAgent] = None
         if self.league_dir is not None and (self.league_dir / "league_state.json").is_file():
             self._load_league_state()
+        for r_name, r_meta in self._resumed_role_meta.items():
+            if r_name not in self.roles:
+                self._non_active_role_steps += int(r_meta.get("total_env_steps", 0))
 
         # Seed initial Main snapshot if pool has no snapshots yet
         if not self.league.snapshots():
@@ -668,6 +1118,7 @@ class NashLeagueCoordinator:
                 opponent_selector=self._make_opponent_selector(role),
                 shaping_provider=self._get_shaping_weights,
                 opp_agent_template=main_agent,
+                snapshot_cache=self.snapshot_cache,
                 device=device,
             )
             self.trackers[role] = _RoleTracker(
@@ -692,6 +1143,22 @@ class NashLeagueCoordinator:
 
     def _make_opponent_selector(self, role: str):
         local_rng = random.Random(self.seed + hash(role) % 10000)
+        # Stratified PFSP snapshot palette (K=3 i.i.d. PFSP draws refreshed every 16 episode assignments):
+        # preserves exact marginal P(J = j) == p_PFSP(j) and strict episode-bound locking while keeping
+        # concurrent frozen-snapshot GPU batches fused (~6 envs/batch instead of 15 batch=1 launches).
+        palette_state: Dict[str, Any] = {"snaps": [], "draws_left": 0}
+
+        def _pick_snapshot(pool_snaps: List[LeagueMember]) -> LeagueMember:
+            if len(pool_snaps) <= 3:
+                return self.league.payoff.sample_pfsp(role, pool_snaps, local_rng)
+            cur_names = {m.name for m in pool_snaps}
+            if palette_state["draws_left"] <= 0 or not all(m.name in cur_names for m in palette_state["snaps"]):
+                palette_state["snaps"] = [
+                    self.league.payoff.sample_pfsp(role, pool_snaps, local_rng) for _ in range(3)
+                ]
+                palette_state["draws_left"] = 16
+            palette_state["draws_left"] -= 1
+            return local_rng.choice(palette_state["snaps"])
 
         def _select() -> OpponentAssignment:
             with self._league_lock:
@@ -709,7 +1176,7 @@ class NashLeagueCoordinator:
                         m = self.league.payoff.sample_pfsp("main", anchors, local_rng)
                         return OpponentAssignment(name=m.name, is_rust_bot=True, bot_profile=m.bot_profile)
                     if all_snaps:
-                        m = self.league.payoff.sample_pfsp("main", all_snaps, local_rng)
+                        m = _pick_snapshot(all_snaps)
                         return OpponentAssignment(name=m.name, frozen_state_dict=m.state_dict)
                     return OpponentAssignment(name="main_live", live_replica=main_replica)
 
@@ -718,16 +1185,20 @@ class NashLeagueCoordinator:
                     if local_rng.random() < 0.80 or not main_snaps:
                         return OpponentAssignment(name="main", live_replica=main_replica)
                     recent_main = main_snaps[-6:]
-                    m = self.league.payoff.sample_pfsp("main_exploiter", recent_main, local_rng)
+                    m = _pick_snapshot(recent_main)
                     return OpponentAssignment(name=m.name, frozen_state_dict=m.state_dict)
 
                 # league_exploiter: 100% PFSP over all frozen snapshots + bot anchors
                 pool = all_snaps + anchors
                 if not pool:
                     return OpponentAssignment(name="main", live_replica=main_replica)
-                m = self.league.payoff.sample_pfsp("league_exploiter", pool, local_rng)
-                if m.is_rust_bot:
+                # Partition anchor vs snapshot probability cleanly according to exact PFSP mass
+                anc_w = sum(self.league.payoff.pfsp_weights("league_exploiter", [a.name for a in anchors])) if anchors else 0.0
+                snp_w = sum(self.league.payoff.pfsp_weights("league_exploiter", [s.name for s in all_snaps])) if all_snaps else 0.0
+                if anchors and (not all_snaps or local_rng.random() < anc_w / max(anc_w + snp_w, 1e-12)):
+                    m = self.league.payoff.sample_pfsp("league_exploiter", anchors, local_rng)
                     return OpponentAssignment(name=m.name, is_rust_bot=True, bot_profile=m.bot_profile)
+                m = _pick_snapshot(all_snaps)
                 return OpponentAssignment(name=m.name, frozen_state_dict=m.state_dict)
 
         return _select
@@ -742,25 +1213,35 @@ class NashLeagueCoordinator:
         if self.league_dir is None:
             return
         with self._league_lock:
+            merged_roles: Dict[str, Any] = {
+                r: dict(v) for r, v in self._resumed_role_meta.items() if r not in self.trackers
+            }
+            for r, tr in self.trackers.items():
+                merged_roles[r] = {
+                    "updates_done": tr.updates_done,
+                    "total_env_steps": tr.engine.total_env_steps,
+                    "gen_idx": tr.gen_idx,
+                    "gen_updates": tr.gen_updates,
+                    "peak_rolling_wr": tr.peak_rolling_wr,
+                    "rolling_scores": list(tr.rolling_scores),
+                }
             state = {
+                "anchor_name": self.league.anchor_name,
                 "main_snap_counter": self._main_snap_counter,
+                "online_payoff_decay": self.online_payoff_decay,
                 "payoff": self.league.payoff.to_dict(),
-                "roles": {
-                    r: {
-                        "updates_done": tr.updates_done,
-                        "total_env_steps": tr.engine.total_env_steps,
-                        "gen_idx": tr.gen_idx,
-                        "gen_updates": tr.gen_updates,
-                        "peak_rolling_wr": tr.peak_rolling_wr,
-                        "rolling_scores": list(tr.rolling_scores),
-                    }
-                    for r, tr in self.trackers.items()
-                },
+                "eval_payoff": self.eval_payoff.to_dict(),
+                "prev_pfsp_dist": {k: round(float(v), 5) for k, v in self._prev_pfsp_dist.items()},
+                "roles": merged_roles,
                 "members": [
                     {
                         "name": m.name,
                         "kind": m.kind,
-                        "elo": m.elo,
+                        "elo": round(float(self.eval_payoff.elos.get(m.name, m.elo)), 3),
+                        "det_elo": round(float(self.eval_payoff.elos.get(m.name, m.elo)), 3),
+                        "det_elo_se": round(float(self.eval_payoff.elo_ses.get(m.name, 0.0)), 3),
+                        "online_elo": round(float(self.league.payoff.elos.get(m.name, m.elo)), 3),
+                        "online_elo_se": round(float(self.league.payoff.elo_ses.get(m.name, 0.0)), 3),
                         "is_rust_bot": m.is_rust_bot,
                         "bot_profile": m.bot_profile,
                         "games": m.games,
@@ -791,7 +1272,13 @@ class NashLeagueCoordinator:
         data = json.loads(path.read_text(encoding="utf-8"))
         self._main_snap_counter = int(data.get("main_snap_counter", 0))
         self._resumed_role_meta = dict(data.get("roles") or {})
+        self._prev_pfsp_dist = {str(k): float(v) for k, v in (data.get("prev_pfsp_dist") or {}).items()}
         self.league.payoff = PayoffMatrix.from_dict(data.get("payoff") or {})
+        self.league.payoff.online_decay = self.online_payoff_decay
+        if data.get("eval_payoff"):
+            self.eval_payoff = PayoffMatrix.from_dict(data["eval_payoff"])
+            self.eval_payoff.online_decay = 1.0
+            self.eval_payoff.non_stationary_entities = set()
 
         loaded_members: List[LeagueMember] = []
         for md in data.get("members") or []:
@@ -827,11 +1314,384 @@ class NashLeagueCoordinator:
                     )
         if loaded_members:
             self.league.members = loaded_members
+            det_main = self.eval_payoff.elos.get("main", self.league.main_elo)
             print(
                 f"[NashLeague] Resumed {len(self.league.members)} pool members from {path} "
-                f"(MainElo={self.league.main_elo:.1f})",
+                f"(DetElo={det_main:.1f}, OnlineElo={self.league.main_elo:.1f})",
                 flush=True,
             )
+
+    def evaluate_league_tournament(
+        self,
+        cum_main_upd: int,
+        seed: int = 19999,
+        precomputed_anchor_ev: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Run a clean, deterministic (`temp=0.0`), 50/50 mirrored round-robin tournament
+        for live `main` against anchors, graduated Exploiters, and top-K historical
+        `main_snap`s, updating the stationary `self.eval_payoff` matrix, solving exact
+        Anchored Bradley–Terry GLM + Fisher 95% CIs on both `eval_payoff` and online
+        `league.payoff`, and computing EWMA bias–variance diagnostics (`pfsp_lag_mae`,
+        `pfsp_weight_tv`) plus deterministic tactical behavior telemetry.
+        """
+        t0 = time.perf_counter()
+        main_agent = self.trackers["main"].engine.learner_agent
+        anchor_name = self.league.anchor_name
+
+        with self._league_lock:
+            all_members = list(self.league.members)
+            anchors = [m for m in all_members if m.is_rust_bot]
+            exploiters = [
+                m for m in all_members if not m.is_rust_bot and m.kind != "main_snap"
+            ]
+            main_snaps = [
+                m for m in all_members if not m.is_rust_bot and m.kind == "main_snap"
+            ]
+            # Always include anchors, up to 6 most recent graduated exploiters, main_snap_000,
+            # newest main_snap, and hardest/highest-Nash-weight main_snaps up to top_k.
+            selected_snaps: List[LeagueMember] = []
+            seen_names: set[str] = set()
+            for m in anchors + exploiters[-6:]:
+                if m.name not in seen_names:
+                    selected_snaps.append(m)
+                    seen_names.add(m.name)
+            if main_snaps:
+                for cand in (main_snaps[0], main_snaps[-1]):
+                    if cand.name not in seen_names:
+                        selected_snaps.append(cand)
+                        seen_names.add(cand.name)
+                ranked_rest = sorted(
+                    [m for m in main_snaps if m.name not in seen_names],
+                    key=lambda m: (
+                        self.league.payoff.win_prob("main", m.name),
+                        -m.created_update,
+                    ),
+                )
+                for cand in ranked_rest[: max(0, self.tournament_top_k - 2)]:
+                    selected_snaps.append(cand)
+                    seen_names.add(cand.name)
+            roster = selected_snaps
+            primary_anchor = next((a for a in anchors if a.name == anchor_name), anchors[0] if anchors else None)
+
+        det_tac = TacticalTelemetry()
+        det_wr_by_opp: Dict[str, float] = {}
+        det_wr_vs_exploiters: Dict[str, float] = {}
+
+        is_full_tournament = self.tournament_matches > 0
+        if is_full_tournament:
+            self.eval_payoff.clear_entity_records("main")
+            for idx, opp in enumerate(roster):
+                if opp.name == anchor_name and precomputed_anchor_ev is not None:
+                    w = float(precomputed_anchor_ev["wins"])
+                    l = float(precomputed_anchor_ev["losses"])
+                    d = float(precomputed_anchor_ev["draws"])
+                    score_rate = float(precomputed_anchor_ev["score_rate"])
+                    self.eval_payoff.set_pair_counts("main", opp.name, w, l, d)
+                    det_wr_by_opp[opp.name] = round(score_rate, 4)
+                    continue
+                h2h = evaluate_head_to_head_rust(
+                    main_agent,
+                    opp,
+                    self.board_paths,
+                    self.mech_paths,
+                    num_matches=self.tournament_matches,
+                    team_size=self.team_size,
+                    team_sizes=self.team_sizes,
+                    device=self.device,
+                    seed=seed + idx * 131,
+                    max_rounds=self.max_rounds,
+                    snapshot_cache=self.snapshot_cache,
+                    infer_lock=self._shared_infer_lock,
+                )
+                self.eval_payoff.set_pair_counts("main", opp.name, h2h["wins"], h2h["losses"], h2h["draws"])
+                det_tac.add_inplace(h2h["tactical"])
+                det_wr_by_opp[opp.name] = round(float(h2h["score_rate"]), 4)
+                if not opp.is_rust_bot and opp.kind != "main_snap":
+                    det_wr_vs_exploiters[opp.name] = round(float(h2h["score_rate"]), 4)
+
+            # Anchor every stationary frozen snapshot against primary_anchor ONCE using Common Random Numbers
+            # so the Bradley–Terry Graph Laplacian is well-connected across generations.
+            if primary_anchor is not None:
+                for idx, opp in enumerate(roster):
+                    if opp.is_rust_bot or opp.state_dict is None:
+                        continue
+                    if self.eval_payoff.games_between(opp.name, primary_anchor.name) >= self.tournament_matches:
+                        continue
+                    if self._eval_scratch_agent is None:
+                        self._eval_scratch_agent = copy.deepcopy(main_agent).to(self.device)
+                        self._eval_scratch_agent.eval()
+                    self._eval_scratch_agent.load_state_dict(
+                        {k: v.to(self.device) for k, v in opp.state_dict.items()}
+                    )
+                    base_h2h = evaluate_head_to_head_rust(
+                        self._eval_scratch_agent,
+                        primary_anchor,
+                        self.board_paths,
+                        self.mech_paths,
+                        num_matches=self.tournament_matches,
+                        team_size=self.team_size,
+                        team_sizes=self.team_sizes,
+                        device=self.device,
+                        seed=seed + 5000 + idx * 173,
+                        max_rounds=self.max_rounds,
+                        snapshot_cache=None,
+                        infer_lock=self._shared_infer_lock,
+                    )
+                    self.eval_payoff.set_pair_counts(
+                        opp.name,
+                        primary_anchor.name,
+                        base_h2h["wins"],
+                        base_h2h["losses"],
+                        base_h2h["draws"],
+                    )
+
+        with self._league_lock:
+            all_member_names = [m.name for m in self.league.members]
+            online_entities = ["main"] + [r for r in self.roles if r != "main"] + all_member_names
+            online_elos, online_ses = self.league.payoff.compute_bradley_terry(
+                online_entities,
+                anchor_name=anchor_name,
+                anchor_elo=1200.0,
+                prior_strength=0.25,
+            )
+
+            eval_entity_set = {"main"} | {m.name for m in roster} | set(self.eval_payoff.records.keys())
+            eval_entities = ["main"] + sorted(n for n in eval_entity_set if n != "main")
+            det_elos, det_ses = self.eval_payoff.compute_bradley_terry(
+                eval_entities,
+                anchor_name=anchor_name,
+                anchor_elo=1200.0,
+                prior_strength=0.25,
+            )
+
+            # Sync member display Elos to stationary deterministic BT when evaluated
+            for m in self.league.members:
+                if m.name in det_elos and self.eval_payoff.records.get(m.name):
+                    m.elo = det_elos[m.name]
+                elif m.name in online_elos:
+                    m.elo = online_elos[m.name]
+
+            # EWMA bias diagnostic: MAE between discounted online win_prob and deterministic ground truth
+            lag_diffs: List[float] = []
+            for opp in roster:
+                if (
+                    self.eval_payoff.games_between("main", opp.name) > 0
+                    and self.league.payoff.games_between("main", opp.name) > 0
+                ):
+                    p_online = self.league.payoff.win_prob("main", opp.name)
+                    p_det = self.eval_payoff.win_prob("main", opp.name)
+                    lag_diffs.append(abs(p_online - p_det))
+            pfsp_lag_mae = float(sum(lag_diffs) / len(lag_diffs)) if lag_diffs else 0.0
+
+            # EWMA variance / turnover diagnostic: TV distance of Main's PFSP distribution
+            cur_pfsp = self.league.payoff.pfsp_distribution("main", all_member_names)
+            if self._prev_pfsp_dist:
+                union_k = set(cur_pfsp.keys()) | set(self._prev_pfsp_dist.keys())
+                pfsp_weight_tv = 0.5 * sum(
+                    abs(cur_pfsp.get(k, 0.0) - self._prev_pfsp_dist.get(k, 0.0)) for k in union_k
+                )
+            else:
+                pfsp_weight_tv = 0.0
+            self._prev_pfsp_dist = cur_pfsp
+
+            roster_names = [m.name for m in roster]
+            det_nash_w, det_pool_eq_expl = self.eval_payoff.compute_pool_nash(
+                ["main"] + roster_names, iterations=2000
+            )
+            det_nash_expl, det_hardest_opp = self.eval_payoff.main_exploitability(
+                "main", roster_names, min_games=1
+            )
+            for m in self.league.members:
+                if m.name in det_nash_w:
+                    m.nash_weight = det_nash_w[m.name]
+
+        return {
+            "det_main_elo": float(det_elos.get("main", 1200.0)),
+            "det_main_elo_se": float(det_ses.get("main", 0.0)),
+            "online_main_elo": float(online_elos.get("main", 1200.0)),
+            "online_main_elo_se": float(online_ses.get("main", 0.0)),
+            "det_elos": det_elos,
+            "det_ses": det_ses,
+            "online_elos": online_elos,
+            "online_ses": online_ses,
+            "pfsp_lag_mae": pfsp_lag_mae,
+            "pfsp_weight_tv": float(pfsp_weight_tv),
+            "det_nash_expl": float(det_nash_expl),
+            "det_hardest_opp": det_hardest_opp,
+            "det_pool_eq_expl": float(det_pool_eq_expl),
+            "det_main_nash_weight": float(det_nash_w.get("main", 0.0)),
+            "det_nash_weights": det_nash_w,
+            "det_wr_by_opp": det_wr_by_opp,
+            "det_wr_vs_exploiters": det_wr_vs_exploiters,
+            "det_tactical": det_tac.to_metrics(),
+            "is_full_tournament": bool(is_full_tournament),
+            "roster_size": len(roster),
+            "tournament_s": round(time.perf_counter() - t0, 2),
+        }
+
+    def run_tournament_checkpoint(
+        self,
+        eval_matches: int = 64,
+        eval_zero_shot_4v4: bool = True,
+        eval_5v5: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Execute a standalone deterministic evaluation + round-robin Bradley–Terry tournament
+        pass using Common Random Numbers (CRN, fixed held-out benchmark seeds) without running
+        any training updates, updating `eval_payoff`, `league_state.json`, `league_history.jsonl`,
+        and optional `dashboard_path`.
+        """
+        t_start = time.perf_counter()
+        main_tr = self.trackers["main"]
+        cum_main_upd = main_tr.updates_done
+        tot_steps_all = self._non_active_role_steps + sum(
+            t.engine.total_env_steps for t in self.trackers.values()
+        )
+        try:
+            ev = evaluate_vs_rust_bot(
+                main_tr.engine.learner_agent,
+                self.board_paths,
+                self.mech_paths,
+                num_matches=eval_matches,
+                team_size=self.team_size,
+                team_sizes=self.team_sizes,
+                device=self.device,
+                deterministic=True,
+                bot_profile=self.bot_profile,
+                seed=9999,
+                max_rounds=self.max_rounds,
+            )
+            ev4_wr = -1.0
+            ev5_wr = -1.0
+            extra_str = ""
+            if eval_zero_shot_4v4:
+                ev4 = evaluate_vs_rust_bot(
+                    main_tr.engine.learner_agent,
+                    self.board_paths,
+                    self.mech_paths,
+                    num_matches=eval_matches,
+                    team_size=4,
+                    team_sizes=[4],
+                    device=self.device,
+                    deterministic=True,
+                    bot_profile="princess",
+                    seed=14444,
+                    max_rounds=self.max_rounds,
+                )
+                ev4_wr = float(ev4["win_rate"])
+                extra_str += f" | [4v4-DEF={ev4_wr:.1%}]"
+            if eval_5v5:
+                ev5 = evaluate_vs_rust_bot(
+                    main_tr.engine.learner_agent,
+                    self.board_paths,
+                    self.mech_paths,
+                    num_matches=eval_matches,
+                    team_size=5,
+                    team_sizes=[5],
+                    device=self.device,
+                    deterministic=True,
+                    bot_profile="hard_tactical",
+                    seed=15555,
+                    max_rounds=self.max_rounds,
+                )
+                ev5_wr = float(ev5["win_rate"])
+                extra_str += f" | [5v5-HARD={ev5_wr:.1%}]"
+
+            tourn = self.evaluate_league_tournament(
+                cum_main_upd=cum_main_upd,
+                seed=19999,
+                precomputed_anchor_ev=ev,
+            )
+            det_elo = tourn["det_main_elo"]
+            det_se = tourn["det_main_elo_se"]
+            onl_elo = tourn["online_main_elo"]
+            onl_se = tourn["online_main_elo_se"]
+            det_expl = tourn["det_nash_expl"]
+            det_hard = tourn["det_hardest_opp"]
+            det_tac = tourn["det_tactical"]
+            with self._league_lock:
+                nash_expl, hardest_opp = self.league.payoff.main_exploitability(
+                    "main", [m.name for m in self.league.members]
+                )
+                pool_size = len(self.league.members)
+
+            elapsed = time.perf_counter() - t_start
+            print(
+                f"  >>> STANDALONE TOURNAMENT (u={cum_main_upd}, {int(ev['matches'])}m vs {self.bot_profile}): "
+                f"W={int(ev['wins'])} L={int(ev['losses'])} D={int(ev['draws'])} "
+                f"WR={ev['win_rate']:.1%}{extra_str} | "
+                f"DetElo={det_elo:.1f}±{1.96 * det_se:.1f} (Onl={onl_elo:.1f}±{1.96 * onl_se:.1f}) | "
+                f"DetExpl={det_expl:+.2f}({det_hard}) MainNashW={tourn['det_main_nash_weight']:.2f} | "
+                f"LagMAE={tourn['pfsp_lag_mae']:.3f} TV={tourn['pfsp_weight_tv']:.3f} | "
+                f"cov={det_tac['cover_rate']:.0%} foc={det_tac['focus_fire_rate']:.0%} tmm={det_tac['mean_tmm']:.2f} "
+                f"hold={det_tac['hold_fire_rate']:.1%} wpn={det_tac['wpn_per_fire']:.2f} [{elapsed:.1f}s]",
+                flush=True,
+            )
+
+            self._append_history_event(
+                {
+                    "event": "eval_checkpoint",
+                    "main_update": cum_main_upd,
+                    "chunk_main_update": 0,
+                    "is_full_tournament": bool(tourn.get("is_full_tournament", False)),
+                    "env_steps": tot_steps_all,
+                    "main_elo": round(onl_elo, 1),
+                    "online_main_elo": round(onl_elo, 1),
+                    "online_main_elo_se": round(onl_se, 2),
+                    "det_main_elo": round(det_elo, 1),
+                    "det_main_elo_se": round(det_se, 2),
+                    "nash_exploitability": round(nash_expl, 4),
+                    "hardest_opponent": hardest_opp,
+                    "det_nash_exploitability": round(det_expl, 4),
+                    "det_hardest_opponent": det_hard,
+                    "pool_eq_expl": round(tourn["det_pool_eq_expl"], 5),
+                    "main_nash_weight": round(tourn["det_main_nash_weight"], 4),
+                    "pfsp_lag_mae": round(tourn["pfsp_lag_mae"], 4),
+                    "pfsp_weight_tv": round(tourn["pfsp_weight_tv"], 4),
+                    "det_wr_vs_exploiters": tourn["det_wr_vs_exploiters"],
+                    "eval_win_rate": round(float(ev["win_rate"]), 4),
+                    "eval_4v4_def": round(ev4_wr, 4),
+                    "eval_5v5_hard": round(ev5_wr, 4),
+                    "hold_fire_rate": round(float(det_tac["hold_fire_rate"]), 4),
+                    "wpn_per_fire": round(float(det_tac["wpn_per_fire"]), 3),
+                    "cover_rate": round(float(det_tac["cover_rate"]), 4),
+                    "woods_rate": round(float(det_tac["woods_rate"]), 4),
+                    "focus_fire_rate": round(float(det_tac["focus_fire_rate"]), 4),
+                    "mean_tmm": round(float(det_tac["mean_tmm"]), 3),
+                    "rho_p10": 0.98,
+                    "pool_size": pool_size,
+                    "elapsed_s": round(elapsed, 1),
+                }
+            )
+            self.save_league_state()
+            if self.dashboard_path is not None and self.league_dir is not None:
+                try:
+                    from render_league_dashboard import render_league_dashboard
+
+                    render_league_dashboard(self.league_dir, self.dashboard_path)
+                except Exception as dash_err:
+                    print(f"[NashLeague] Dashboard auto-render skipped: {dash_err}", flush=True)
+            return {
+                "main_elo": onl_elo,
+                "det_main_elo": det_elo,
+                "det_main_elo_se": det_se,
+                "best_win_rate": float(ev["win_rate"]),
+                "league_size": pool_size,
+                "nash_exploitability": nash_expl,
+                "hardest_opponent": hardest_opp,
+                "det_nash_exploitability": det_expl,
+                "det_hardest_opponent": det_hard,
+                "nash_weights": tourn["det_nash_weights"],
+                "graduations": [],
+                "members": [(m.name, m.kind, round(m.elo, 1), m.games, round(m.nash_weight, 3)) for m in self.league.members],
+                "history": [],
+            }
+        finally:
+            for tr in self.trackers.values():
+                tr.backend.close()
+            if self.writer is not None:
+                self.writer.close()
 
     def _record_chunk_outcomes(self, role: str, outcomes: Sequence[EpisodeOutcome]) -> None:
         if not outcomes:
@@ -903,6 +1763,7 @@ class NashLeagueCoordinator:
             "threshold": thresh,
             "pool_size": len(self.league.members),
             "main_elo": round(self.league.main_elo, 1),
+            "det_main_elo": round(float(self.eval_payoff.elos.get("main", self.league.main_elo)), 1),
             "nash_exploitability": round(expl, 4),
             "hardest_opponent": hardest,
             "elapsed_s": round(time.perf_counter() - t_start, 1),
@@ -915,7 +1776,9 @@ class NashLeagueCoordinator:
             flush=True,
         )
 
-        # Reset Exploiter back to clean prior with fresh AdamW + seed
+        # Reset Exploiter back to clean prior with fresh AdamW, seed, and online PFSP slate
+        with self._league_lock:
+            self.league.payoff.clear_entity_records(role)
         tr.gen_idx += 1
         tr.gen_updates = 0
         tr.gen_start_main_upd = main_upd
@@ -943,7 +1806,9 @@ class NashLeagueCoordinator:
         """
         t_start = time.perf_counter()
         main_tr = self.trackers["main"]
-        initial_steps_all = sum(t.engine.total_env_steps for t in self.trackers.values())
+        initial_steps_all = self._non_active_role_steps + sum(
+            t.engine.total_env_steps for t in self.trackers.values()
+        )
 
         # Build smoothly interleaved round-robin schedule (e.g. [main, main_exploiter, main, league_exploiter])
         # so every role's async actor thread overlaps with other roles' GPU backward passes.
@@ -1034,7 +1899,9 @@ class NashLeagueCoordinator:
                         )
 
                 elapsed = max(time.perf_counter() - t_start, 1e-6)
-                tot_steps_all = sum(t.engine.total_env_steps for t in self.trackers.values())
+                tot_steps_all = self._non_active_role_steps + sum(
+                    t.engine.total_env_steps for t in self.trackers.values()
+                )
                 sps = (tot_steps_all - initial_steps_all) / elapsed
                 with self._league_lock:
                     member_names = [m.name for m in self.league.members]
@@ -1065,23 +1932,31 @@ class NashLeagueCoordinator:
                     "weight_norm": float(res["weight_norm"]),
                     "hold_fire_rate": float(res["hold_fire_rate"]),
                     "wpn_per_fire": float(res["wpn_per_fire"]),
+                    "cover_rate": float(res.get("cover_rate", 0.0)),
+                    "woods_rate": float(res.get("woods_rate", 0.0)),
+                    "focus_fire_rate": float(res.get("focus_fire_rate", 0.0)),
+                    "mean_tmm": float(res.get("mean_tmm", 0.0)),
                     "collect_ms": float(res["collect_ms"]),
                     "learn_ms": float(res["learn_ms"]),
                     "roll_win_rate": float(res["roll_win_rate"]),
                 }
 
                 if self.writer is not None:
-                    self.writer.add_scalar("League/MainElo", main_elo, main_upd)
-                    self.writer.add_scalar("League/NashExploitability", nash_expl, main_upd)
-                    self.writer.add_scalar("League/PoolSize", pool_size, main_upd)
-                    self.writer.add_scalar("VTrace/Rho_Mean", metrics["rho_mean"], main_upd)
-                    self.writer.add_scalar("VTrace/Rho_P10", metrics["rho_p10"], main_upd)
-                    self.writer.add_scalar("VTrace/PolicyLag", metrics["policy_lag"], main_upd)
-                    self.writer.add_scalar("Policy/PrefixEntropy_Nats", metrics["entropy"], main_upd)
-                    self.writer.add_scalar("Policy/HoldFire_Rate", metrics["hold_fire_rate"], main_upd)
-                    self.writer.add_scalar("Policy/WpnPerFire", metrics["wpn_per_fire"], main_upd)
-                    self.writer.add_scalar("Model/WeightNorm", metrics["weight_norm"], main_upd)
-                    self.writer.add_scalar("Perf/EnvStepsPerSec", sps, main_upd)
+                    self.writer.add_scalar("League/MainElo", main_elo, cum_main_upd)
+                    self.writer.add_scalar("League/NashExploitability", nash_expl, cum_main_upd)
+                    self.writer.add_scalar("League/PoolSize", pool_size, cum_main_upd)
+                    self.writer.add_scalar("VTrace/Rho_Mean", metrics["rho_mean"], cum_main_upd)
+                    self.writer.add_scalar("VTrace/Rho_P10", metrics["rho_p10"], cum_main_upd)
+                    self.writer.add_scalar("VTrace/PolicyLag", metrics["policy_lag"], cum_main_upd)
+                    self.writer.add_scalar("Policy/PrefixEntropy_Nats", metrics["entropy"], cum_main_upd)
+                    self.writer.add_scalar("Policy/HoldFire_Rate", metrics["hold_fire_rate"], cum_main_upd)
+                    self.writer.add_scalar("Policy/WpnPerFire", metrics["wpn_per_fire"], cum_main_upd)
+                    self.writer.add_scalar("Tactics/CoverRate", metrics["cover_rate"], cum_main_upd)
+                    self.writer.add_scalar("Tactics/WoodsRate", metrics["woods_rate"], cum_main_upd)
+                    self.writer.add_scalar("Tactics/FocusFireRate", metrics["focus_fire_rate"], cum_main_upd)
+                    self.writer.add_scalar("Tactics/MeanTMM", metrics["mean_tmm"], cum_main_upd)
+                    self.writer.add_scalar("Model/WeightNorm", metrics["weight_norm"], cum_main_upd)
+                    self.writer.add_scalar("Perf/EnvStepsPerSec", sps, cum_main_upd)
 
                 if main_upd == 1 or main_upd % max(1, eval_every // 2) == 0 or main_upd == total_main_updates:
                     exp_info = ""
@@ -1097,12 +1972,20 @@ class NashLeagueCoordinator:
                         f"[NashLeague upd {main_upd:4d}/{total_main_updates}] steps={tot_steps_all:7d} ({sps:5.0f} sps) "
                         f"MainElo={main_elo:6.1f} expl={nash_expl:+.2f}({hardest_opp}) | "
                         f"H={metrics['entropy']:.2f} hold={metrics['hold_fire_rate']:.1%} wpn={metrics['wpn_per_fire']:.2f} "
+                        f"cov={metrics['cover_rate']:.0%} foc={metrics['focus_fire_rate']:.0%} tmm={metrics['mean_tmm']:.2f} "
                         f"rho={metrics['rho_mean']:.3f}(p10={metrics['rho_p10']:.3f},lag={int(metrics['policy_lag'])}) "
                         f"||w||={metrics['weight_norm']:.1f}{exp_info}",
                         flush=True,
                     )
 
                 if eval_every > 0 and (main_upd % eval_every == 0 or main_upd == total_main_updates):
+                    # On the final update of a chunk, stop async actor threads first so 100% of GPU
+                    # and CPU Rayon cores are freed for deterministic eval & tournaments with zero contention.
+                    if main_upd == total_main_updates:
+                        for tr_stop in self.trackers.values():
+                            if tr_stop.pool is not None:
+                                tr_stop.pool.stop(close_backends=True)
+                                tr_stop.pool = None
                     ev = evaluate_vs_rust_bot(
                         main_tr.engine.learner_agent,
                         self.board_paths,
@@ -1113,7 +1996,7 @@ class NashLeagueCoordinator:
                         device=self.device,
                         deterministic=True,
                         bot_profile=self.bot_profile,
-                        seed=9999 + main_upd,
+                        seed=9999,
                         max_rounds=self.max_rounds,
                     )
                     metrics["eval_win_rate"] = ev["win_rate"]
@@ -1130,7 +2013,7 @@ class NashLeagueCoordinator:
                             device=self.device,
                             deterministic=True,
                             bot_profile="princess",
-                            seed=14444 + main_upd,
+                            seed=14444,
                             max_rounds=self.max_rounds,
                         )
                         metrics["eval_4v4_def"] = ev4["win_rate"]
@@ -1146,21 +2029,49 @@ class NashLeagueCoordinator:
                             device=self.device,
                             deterministic=True,
                             bot_profile="hard_tactical",
-                            seed=15555 + main_upd,
+                            seed=15555,
                             max_rounds=self.max_rounds,
                         )
                         metrics["eval_5v5_hard"] = ev5["win_rate"]
                         extra_str += f" | [5v5-HARD={ev5['win_rate']:.1%}]"
 
-                    with self._league_lock:
-                        pool_names = ["main"] + [m.name for m in self.league.members]
-                        nash_w, pool_eq_expl = self.league.payoff.compute_pool_nash(pool_names, iterations=2000)
+                    tourn = self.evaluate_league_tournament(
+                        cum_main_upd=cum_main_upd,
+                        seed=19999,
+                        precomputed_anchor_ev=ev,
+                    )
+                    det_elo = tourn["det_main_elo"]
+                    det_se = tourn["det_main_elo_se"]
+                    onl_elo = tourn["online_main_elo"]
+                    onl_se = tourn["online_main_elo_se"]
+                    det_expl = tourn["det_nash_expl"]
+                    det_hard = tourn["det_hardest_opp"]
+                    det_tac = tourn["det_tactical"]
+                    metrics["det_main_elo"] = det_elo
+                    metrics["det_main_elo_se"] = det_se
+                    metrics["online_main_elo"] = onl_elo
+                    metrics["online_main_elo_se"] = onl_se
+                    metrics["pfsp_lag_mae"] = tourn["pfsp_lag_mae"]
+                    metrics["pfsp_weight_tv"] = tourn["pfsp_weight_tv"]
+                    metrics["det_nash_expl"] = det_expl
+
+                    if self.writer is not None:
+                        self.writer.add_scalar("League/DetMainElo", det_elo, cum_main_upd)
+                        self.writer.add_scalar("League/DetMainEloSE", det_se, cum_main_upd)
+                        self.writer.add_scalar("League/OnlineMainElo", onl_elo, cum_main_upd)
+                        self.writer.add_scalar("League/OnlineMainEloSE", onl_se, cum_main_upd)
+                        self.writer.add_scalar("League/DetNashExploitability", det_expl, cum_main_upd)
+                        self.writer.add_scalar("League/PFSPLagMAE", tourn["pfsp_lag_mae"], cum_main_upd)
+                        self.writer.add_scalar("League/PFSPWeightTV", tourn["pfsp_weight_tv"], cum_main_upd)
 
                     print(
                         f"  >>> NASH LEAGUE EVAL ({int(ev['matches'])}m vs {self.bot_profile}): "
                         f"W={int(ev['wins'])} L={int(ev['losses'])} D={int(ev['draws'])} "
                         f"WR={ev['win_rate']:.1%} (Score={ev['score_rate']:.1%}){extra_str} | "
-                        f"MainElo={main_elo:.1f} NashExpl={nash_expl:+.2f} (MainNashW={nash_w.get('main', 0.0):.2f})",
+                        f"DetElo={det_elo:.1f}±{1.96 * det_se:.1f} (Onl={onl_elo:.1f}±{1.96 * onl_se:.1f}) | "
+                        f"DetExpl={det_expl:+.2f}({det_hard}) MainNashW={tourn['det_main_nash_weight']:.2f} | "
+                        f"LagMAE={tourn['pfsp_lag_mae']:.3f} TV={tourn['pfsp_weight_tv']:.3f} "
+                        f"[{tourn['tournament_s']:.1f}s]",
                         flush=True,
                     )
 
@@ -1169,17 +2080,45 @@ class NashLeagueCoordinator:
                             "event": "eval_checkpoint",
                             "main_update": cum_main_upd,
                             "chunk_main_update": main_upd,
+                            "is_full_tournament": bool(tourn.get("is_full_tournament", False)),
                             "env_steps": tot_steps_all,
-                            "main_elo": round(main_elo, 1),
+                            "main_elo": round(onl_elo, 1),
+                            "online_main_elo": round(onl_elo, 1),
+                            "online_main_elo_se": round(onl_se, 2),
+                            "det_main_elo": round(det_elo, 1),
+                            "det_main_elo_se": round(det_se, 2),
                             "nash_exploitability": round(nash_expl, 4),
                             "hardest_opponent": hardest_opp,
-                            "pool_eq_expl": round(pool_eq_expl, 5),
-                            "main_nash_weight": round(nash_w.get("main", 0.0), 4),
+                            "det_nash_exploitability": round(det_expl, 4),
+                            "det_hardest_opponent": det_hard,
+                            "pool_eq_expl": round(tourn["det_pool_eq_expl"], 5),
+                            "main_nash_weight": round(tourn["det_main_nash_weight"], 4),
+                            "pfsp_lag_mae": round(tourn["pfsp_lag_mae"], 4),
+                            "pfsp_weight_tv": round(tourn["pfsp_weight_tv"], 4),
+                            "det_wr_vs_exploiters": tourn["det_wr_vs_exploiters"],
                             "eval_win_rate": round(ev["win_rate"], 4),
                             "eval_4v4_def": round(metrics.get("eval_4v4_def", -1.0), 4),
                             "eval_5v5_hard": round(metrics.get("eval_5v5_hard", -1.0), 4),
                             "hold_fire_rate": round(metrics["hold_fire_rate"], 4),
                             "wpn_per_fire": round(metrics["wpn_per_fire"], 3),
+                            "cover_rate": round(
+                                det_tac["cover_rate"] if det_tac["cover_avail"] > 0 else metrics["cover_rate"], 4
+                            ),
+                            "woods_rate": round(
+                                det_tac["woods_rate"] if det_tac["woods_avail"] > 0 else metrics["woods_rate"], 4
+                            ),
+                            "focus_fire_rate": round(
+                                det_tac["focus_fire_rate"]
+                                if det_tac["focus_elig"] > 0
+                                else metrics["focus_fire_rate"],
+                                4,
+                            ),
+                            "mean_tmm": round(
+                                det_tac["mean_tmm"] if det_tac["move_turns"] > 0 else metrics["mean_tmm"], 3
+                            ),
+                            "roll_cover_rate": round(metrics["cover_rate"], 4),
+                            "roll_focus_fire_rate": round(metrics["focus_fire_rate"], 4),
+                            "roll_mean_tmm": round(metrics["mean_tmm"], 3),
                             "rho_p10": round(metrics["rho_p10"], 4),
                             "pool_size": pool_size,
                             "elapsed_s": round(elapsed, 1),
@@ -1199,6 +2138,13 @@ class NashLeagueCoordinator:
                                 self.checkpoint_path, main_tr.engine.learner_agent, main_tr.engine.optimizer, meta=metrics
                             )
                     self.save_league_state()
+                    if self.dashboard_path is not None and self.league_dir is not None:
+                        try:
+                            from render_league_dashboard import render_league_dashboard
+
+                            render_league_dashboard(self.league_dir, self.dashboard_path)
+                        except Exception as dash_err:
+                            print(f"[NashLeague] Dashboard auto-render skipped: {dash_err}", flush=True)
 
                 history.append(metrics)
         finally:
@@ -1216,14 +2162,26 @@ class NashLeagueCoordinator:
             final_expl, final_hardest = self.league.payoff.main_exploitability(
                 "main", [m.name for m in self.league.members]
             )
-            members_summary = [(m.name, m.kind, round(m.elo, 1), m.games, round(final_nash.get(m.name, 0.0), 3)) for m in self.league.members]
+            det_main_elo = float(self.eval_payoff.elos.get("main", self.league.main_elo))
+            det_main_se = float(self.eval_payoff.elo_ses.get("main", 0.0))
+            det_expl, det_hardest = self.eval_payoff.main_exploitability(
+                "main", [m.name for m in self.league.members], min_games=1
+            )
+            members_summary = [
+                (m.name, m.kind, round(m.elo, 1), m.games, round(final_nash.get(m.name, 0.0), 3))
+                for m in self.league.members
+            ]
 
         return {
             "main_elo": self.league.main_elo,
+            "det_main_elo": det_main_elo,
+            "det_main_elo_se": det_main_se,
             "best_win_rate": best_win_rate,
             "league_size": len(self.league.members),
             "nash_exploitability": final_expl,
             "hardest_opponent": final_hardest,
+            "det_nash_exploitability": det_expl,
+            "det_hardest_opponent": det_hardest,
             "nash_weights": final_nash,
             "graduations": graduations,
             "members": members_summary,

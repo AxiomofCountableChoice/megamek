@@ -47,8 +47,21 @@ from training.common import (
 )
 from training.distill import distill_poe_student
 from training.ensemble import EnsembleMegaMekAgent, act_batch_poe
-from training.impala_engine import AsyncActorPool, ImpalaActorWorker, ImpalaEngine
-from training.league import NashLeagueCoordinator, PayoffMatrix, solve_symmetric_nash
+from render_league_dashboard import render_league_dashboard
+from training.impala_engine import (
+    AsyncActorPool,
+    ImpalaActorWorker,
+    ImpalaEngine,
+    OpponentAssignment,
+    SnapshotGPUCache,
+    extract_tactical_telemetry,
+)
+from training.league import (
+    NashLeagueCoordinator,
+    PayoffMatrix,
+    compute_bradley_terry_elos,
+    solve_symmetric_nash,
+)
 from training.rl_loops import train_stage1_vs_bot, train_stage2_league
 from training.vtrace import compute_macro_vtrace
 
@@ -614,6 +627,9 @@ def test_training_pipeline_bc_rl_league_distill_and_clis_smoke(fast_assets, tmp_
         kill_weight_init=0.4,
         kill_weight_final=0.0,
         snapshot_every=2,
+        tournament_matches=2,
+        eval_every=4,
+        eval_matches=4,
         seed=78,
     )
     assert s2["league_size"] >= 3
@@ -796,6 +812,7 @@ def test_nash_league_3role_smoke_and_exploiter_reset(fast_assets, tmp_path: Path
         snapshot_every=2,
         min_exploiter_updates=1,
         max_exploiter_updates=2,
+        tournament_matches=2,
         league_dir=league_dir,
         checkpoint_path=ckpt,
         seed=202,
@@ -824,6 +841,7 @@ def test_nash_league_3role_smoke_and_exploiter_reset(fast_assets, tmp_path: Path
         snapshot_every=2,
         min_exploiter_updates=1,
         max_exploiter_updates=2,
+        tournament_matches=2,
         league_dir=league_dir,
         checkpoint_path=ckpt,
         seed=203,
@@ -881,3 +899,203 @@ def test_backends_protocol_rust_and_megamek_smoke(fast_assets):
                 break
     finally:
         mm_be.close()
+
+
+def test_bradley_terry_mle_exact_recovery_and_fisher_ci():
+    """Verify Anchored Bradley–Terry Logistic Fixed-Effects GLM recovers planted Elos & Fisher SEs."""
+    import math
+
+    # 1. Exact recovery of planted true Elos (large N -> negligible prior shrinkage)
+    true_elos = {"anchor": 1200.0, "main": 1360.0, "exp_a": 1280.0, "weak": 1080.0}
+    names = list(true_elos.keys())
+    pm1 = PayoffMatrix(online_decay=1.0, non_stationary_entities=())
+    pm2 = PayoffMatrix(online_decay=1.0, non_stationary_entities=())
+    N = 1000.0
+    pairs = [(a, b) for i, a in enumerate(names) for b in names[i + 1 :]]
+    for a, b in pairs:
+        p = 1.0 / (1.0 + 10.0 ** ((true_elos[b] - true_elos[a]) / 400.0))
+        pm1.set_pair_counts(a, b, N * p, N * (1.0 - p), 0.0)
+    # Reverse insertion order to prove strict permutation / order invariance
+    for a, b in reversed(pairs):
+        p = 1.0 / (1.0 + 10.0 ** ((true_elos[b] - true_elos[a]) / 400.0))
+        pm2.set_pair_counts(b, a, N * (1.0 - p), N * p, 0.0)
+
+    elos1, ses1 = compute_bradley_terry_elos(pm1, names, anchor_name="anchor", anchor_elo=1200.0, prior_strength=0.05)
+    elos2, ses2 = compute_bradley_terry_elos(pm2, list(reversed(names)), anchor_name="anchor", anchor_elo=1200.0, prior_strength=0.05)
+    assert abs(elos1["anchor"] - 1200.0) < 1e-9 and ses1["anchor"] == 0.0
+    for k in names:
+        assert abs(elos1[k] - true_elos[k]) < 1.0, f"{k}: got {elos1[k]} vs {true_elos[k]}"
+        assert abs(elos1[k] - elos2[k]) < 1e-6, f"Order invariance violated on {k}"
+        assert abs(ses1[k] - ses2[k]) < 1e-6, f"SE order invariance violated on {k}"
+
+    # 2. Fisher SE scales as 1 / sqrt(N)
+    pm_4x = PayoffMatrix(online_decay=1.0, non_stationary_entities=())
+    for a, b in pairs:
+        p = 1.0 / (1.0 + 10.0 ** ((true_elos[b] - true_elos[a]) / 400.0))
+        pm_4x.set_pair_counts(a, b, 4.0 * N * p, 4.0 * N * (1.0 - p), 0.0)
+    _, ses_4x = compute_bradley_terry_elos(pm_4x, names, anchor_name="anchor", anchor_elo=1200.0, prior_strength=0.0)
+    _, ses_1x = compute_bradley_terry_elos(pm1, names, anchor_name="anchor", anchor_elo=1200.0, prior_strength=0.0)
+    for k in ("main", "exp_a", "weak"):
+        ratio = ses_1x[k] / max(ses_4x[k], 1e-12)
+        assert abs(ratio - 2.0) < 1e-3, f"Expected 2.0x SE shrinkage for 4x N on {k}, got {ratio}"
+
+    # 3. Online EWMA discounting strictly applies to non-stationary active learners, never stationary pairs
+    pm_ewma = PayoffMatrix(online_decay=0.90, non_stationary_entities=("main",))
+    for _ in range(30):
+        pm_ewma.record_outcome("main", "anchor", 1.0)
+        pm_ewma.record_outcome("snap_0", "anchor", 1.0)
+    # Discounted geometric series 1 + 0.9 + ... -> converges to 1/(1-0.9) = 10.0
+    assert pm_ewma.eff_games_between("main", "anchor") < 10.1
+    assert pm_ewma.games_between("main", "anchor") == 30
+    # Stationary snap_0 vs anchor stays exact (undiscounted)
+    assert math.isclose(pm_ewma.eff_games_between("snap_0", "anchor"), 30.0, abs_tol=1e-6)
+
+
+def test_episode_bound_opponent_mixture_and_attribution(fast_assets):
+    """Verify per-env episode-bound opponent locking, multi-opponent mixing, and clean attribution."""
+    boards, mechs = fast_assets
+    torch.manual_seed(404)
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2)).to(DEVICE)
+    frozen_sd = {k: v.detach().cpu().clone() for k, v in agent.state_dict().items()}
+    engine = ImpalaEngine(agent=agent, device=DEVICE, lr=1e-4, max_lag=0, seed=404)
+    cache = SnapshotGPUCache(agent, device=DEVICE, max_cached=4)
+
+    # Deterministic round-robin opponent selector cycling through 3 distinct opponent types
+    opp_cycle = [
+        OpponentAssignment(name="rust_princess_bot", is_rust_bot=True, bot_profile="princess"),
+        OpponentAssignment(name="main_live", live_replica=engine.replica),
+        OpponentAssignment(name="snap_frozen_0", frozen_state_dict=frozen_sd),
+    ]
+    call_counter = {"n": 0}
+
+    def _select_opp() -> OpponentAssignment:
+        idx = call_counter["n"] % len(opp_cycle)
+        call_counter["n"] += 1
+        return opp_cycle[idx]
+
+    be = RustSimBackend(
+        num_envs=9,
+        board_paths=boards,
+        mech_paths=mechs,
+        team_size=1,
+        mode="two_player",
+        max_rounds=8,
+        seed=404,
+    )
+    worker = ImpalaActorWorker(
+        worker_id=0,
+        role_name="main",
+        backend=be,
+        replica=engine.replica,
+        unroll_length=3,
+        two_player=True,
+        opponent_selector=_select_opp,
+        opp_agent_template=agent,
+        snapshot_cache=cache,
+        device=DEVICE,
+    )
+    try:
+        chunk1 = worker.collect_chunk()
+        # All 9 envs assigned at reset -> 3 of each opponent kind mixed inside a single chunk!
+        assert len(chunk1.opponent_mix) == 3
+        assert set(chunk1.opponent_mix.keys()) == {"rust_princess_bot", "main_live", "snap_frozen_0"}
+        assigned_after_c1 = [opp.name for opp in worker._env_opponents]
+        # Track which envs did NOT finish during chunk 1
+        finished_c1 = {oc.env_idx for oc in chunk1.outcomes}
+        # Collect chunk 2 and verify every unfinished env kept its exact same opponent!
+        calls_before_c2 = call_counter["n"]
+        chunk2 = worker.collect_chunk()
+        finished_c2 = {oc.env_idx for oc in chunk2.outcomes}
+        assert call_counter["n"] - calls_before_c2 == len(chunk2.outcomes), (
+            "Opponents must ONLY be resampled when an episode terminates (is_done == True)!"
+        )
+        for ei in range(9):
+            if ei not in finished_c1 and ei not in finished_c2:
+                assert worker._env_opponents[ei].name == assigned_after_c1[ei]
+        # Every outcome must carry one of our 3 valid opponent labels
+        for oc in chunk1.outcomes + chunk2.outcomes:
+            assert oc.opponent_name in {"rust_princess_bot", "main_live", "snap_frozen_0"}
+        # Tactical telemetry populated with zero errors
+        tac = chunk1.tactical.to_metrics()
+        assert 0.0 <= tac["cover_rate"] <= 1.0
+        assert 0.0 <= tac["focus_fire_rate"] <= 1.0
+        assert tac["mean_tmm"] >= 0.0
+    finally:
+        be.close()
+
+
+def test_deterministic_league_tournament_tactical_telemetry_and_dashboard(fast_assets, tmp_path: Path):
+    """Verify deterministic tournament BT Elo + Fisher CI, EWMA diagnostics, telemetry, and HTML dashboard."""
+    import json
+
+    boards, mechs = fast_assets
+    torch.manual_seed(505)
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2)).to(DEVICE)
+    league_dir = tmp_path / "c15_league"
+    dash_html = tmp_path / "c15_dashboard.html"
+    ckpt = tmp_path / "c15_main.pt"
+
+    coord = NashLeagueCoordinator(
+        main_agent=agent,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=DEVICE,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        role_weights={"main": 2, "main_exploiter": 1, "league_exploiter": 1},
+        team_size=1,
+        num_envs=8,
+        unroll_length=4,
+        envs_per_step=4,
+        microbatch_size=32,
+        max_lag=1,
+        snapshot_every=2,
+        min_exploiter_updates=1,
+        max_exploiter_updates=2,
+        online_payoff_decay=0.98,
+        tournament_matches=4,
+        tournament_top_k=3,
+        dashboard_path=dash_html,
+        league_dir=league_dir,
+        checkpoint_path=ckpt,
+        seed=505,
+    )
+    res = coord.run(total_main_updates=4, eval_every=2, eval_matches=4)
+    assert res["det_main_elo"] > 0.0
+    assert res["det_main_elo_se"] >= 0.0
+    assert dash_html.is_file()
+    html_text = dash_html.read_text(encoding="utf-8")
+    assert "Anchored Bradley" in html_text
+    assert "eval_payoff" in html_text
+
+    # Inspect persisted league_state.json + league_history.jsonl
+    state = json.loads((league_dir / "league_state.json").read_text(encoding="utf-8"))
+    assert "eval_payoff" in state and "payoff" in state
+    assert "main" in state["eval_payoff"]["elos"]
+    assert state["online_payoff_decay"] == 0.98
+
+    hist_lines = [
+        json.loads(line)
+        for line in (league_dir / "league_history.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    eval_evs = [e for e in hist_lines if e.get("event") == "eval_checkpoint"]
+    assert len(eval_evs) == 2
+    for ev in eval_evs:
+        assert ev.get("is_full_tournament") is True
+        for req_k in (
+            "det_main_elo",
+            "det_main_elo_se",
+            "online_main_elo",
+            "pfsp_lag_mae",
+            "pfsp_weight_tv",
+            "cover_rate",
+            "focus_fire_rate",
+            "mean_tmm",
+        ):
+            assert req_k in ev, f"Missing {req_k} in eval_checkpoint event"
+    assert eval_evs[1]["env_steps"] > eval_evs[0]["env_steps"]
+
+    # Standalone re-render CLI smoke
+    dash2 = tmp_path / "c15_dashboard_manual.html"
+    render_league_dashboard(league_dir, dash2)
+    assert dash2.is_file() and dash2.stat().st_size > 4000

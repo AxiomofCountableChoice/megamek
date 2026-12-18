@@ -128,8 +128,37 @@ def main() -> None:
     parser.add_argument("--snapshot-every", type=int, default=12)
     parser.add_argument("--min-exploiter-updates", type=int, default=20)
     parser.add_argument("--max-exploiter-updates", type=int, default=60)
-    parser.add_argument("--main-exploiter-threshold", type=float, default=0.60)
-    parser.add_argument("--league-exploiter-threshold", type=float, default=0.65)
+    parser.add_argument("--main-exploiter-threshold", type=float, default=0.55)
+    parser.add_argument("--league-exploiter-threshold", type=float, default=0.60)
+    parser.add_argument(
+        "--online-payoff-decay",
+        type=float,
+        default=0.98,
+        help="EWMA discount lambda in (0, 1] for non-stationary active learners' online PayoffMatrix",
+    )
+    parser.add_argument(
+        "--tournament-matches",
+        type=int,
+        default=16,
+        help="Deterministic (temp=0) mirrored H2H matches per opponent in periodic League tournaments (0=skip)",
+    )
+    parser.add_argument(
+        "--tournament-top-k",
+        type=int,
+        default=4,
+        help="Max historical main_snap opponents included in each periodic deterministic tournament",
+    )
+    parser.add_argument(
+        "--tournament-only",
+        action="store_true",
+        help="Run a standalone deterministic round-robin tournament + eval checkpoint without training updates",
+    )
+    parser.add_argument(
+        "--render-dashboard",
+        type=Path,
+        default=None,
+        help="Optional HTML output path auto-rendered after every League evaluation checkpoint",
+    )
 
     parser.add_argument("--eval-every", type=int, default=40)
     parser.add_argument("--eval-matches", type=int, default=64)
@@ -296,6 +325,11 @@ def main() -> None:
             max_exploiter_updates=args.max_exploiter_updates,
             main_exploiter_win_threshold=args.main_exploiter_threshold,
             league_exploiter_win_threshold=args.league_exploiter_threshold,
+            online_payoff_decay=args.online_payoff_decay,
+            tournament_matches=args.tournament_matches,
+            tournament_top_k=args.tournament_top_k,
+            tournament_only=args.tournament_only,
+            dashboard_path=args.render_dashboard,
             league_dir=args.league_dir,
             eval_every=args.eval_every,
             eval_matches=args.eval_matches,
@@ -309,8 +343,9 @@ def main() -> None:
             max_rounds=args.max_rounds,
         )
         print(
-            f"Stage 2 League complete: MainElo={res_l['main_elo']:.1f}, "
-            f"NashExpl={res_l['nash_exploitability']:+.3f} ({res_l['hardest_opponent']}), "
+            f"Stage 2 League complete: DetElo={res_l['det_main_elo']:.1f}±{1.96 * res_l['det_main_elo_se']:.1f} "
+            f"(OnlineElo={res_l['main_elo']:.1f}), "
+            f"DetExpl={res_l['det_nash_exploitability']:+.3f} ({res_l['det_hardest_opponent']}), "
             f"bestWR={res_l['best_win_rate']:.1%}, graduations={len(res_l['graduations'])}, "
             f"pool={res_l['members']}",
             flush=True,

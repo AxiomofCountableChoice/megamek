@@ -18,6 +18,7 @@ import queue
 import random
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -48,6 +49,75 @@ def _to_pinned_cpu(tensor: torch.Tensor, pin: bool) -> torch.Tensor:
 
 
 @dataclass
+class TacticalTelemetry:
+    """Zero-overhead tactical behavior counters accumulated directly from obs + chosen paths."""
+
+    firing_turns: int = 0
+    hold_fire_turns: int = 0
+    weapons_fired: int = 0
+    move_turns: int = 0
+    tmm_sum: float = 0.0
+    cover_avail: int = 0
+    cover_taken: int = 0
+    woods_avail: int = 0
+    woods_taken: int = 0
+    focus_elig: int = 0
+    focus_hits: int = 0
+
+    def add_inplace(self, other: "TacticalTelemetry") -> None:
+        self.firing_turns += other.firing_turns
+        self.hold_fire_turns += other.hold_fire_turns
+        self.weapons_fired += other.weapons_fired
+        self.move_turns += other.move_turns
+        self.tmm_sum += other.tmm_sum
+        self.cover_avail += other.cover_avail
+        self.cover_taken += other.cover_taken
+        self.woods_avail += other.woods_avail
+        self.woods_taken += other.woods_taken
+        self.focus_elig += other.focus_elig
+        self.focus_hits += other.focus_hits
+
+    @property
+    def hold_fire_rate(self) -> float:
+        return self.hold_fire_turns / max(self.firing_turns, 1)
+
+    @property
+    def wpn_per_fire(self) -> float:
+        return self.weapons_fired / max(self.firing_turns - self.hold_fire_turns, 1)
+
+    @property
+    def mean_tmm(self) -> float:
+        return self.tmm_sum / max(self.move_turns, 1)
+
+    @property
+    def cover_rate(self) -> float:
+        return self.cover_taken / max(self.cover_avail, 1)
+
+    @property
+    def woods_rate(self) -> float:
+        return self.woods_taken / max(self.woods_avail, 1)
+
+    @property
+    def focus_fire_rate(self) -> float:
+        return self.focus_hits / max(self.focus_elig, 1)
+
+    def to_metrics(self) -> Dict[str, float]:
+        return {
+            "hold_fire_rate": self.hold_fire_rate,
+            "wpn_per_fire": self.wpn_per_fire,
+            "mean_tmm": self.mean_tmm,
+            "cover_rate": self.cover_rate,
+            "woods_rate": self.woods_rate,
+            "focus_fire_rate": self.focus_fire_rate,
+            "cover_avail": float(self.cover_avail),
+            "woods_avail": float(self.woods_avail),
+            "focus_elig": float(self.focus_elig),
+            "move_turns": float(self.move_turns),
+            "firing_turns": float(self.firing_turns),
+        }
+
+
+@dataclass
 class RolloutChunk:
     """
     In-memory version-tagged macro-unroll chunk staged in pinned host RAM (zero disk I/O,
@@ -72,10 +142,12 @@ class RolloutChunk:
     collate_fn: Callable[..., Any]
     outcomes: List[EpisodeOutcome] = field(default_factory=list)
     opponent_name: str = ""
+    opponent_mix: Dict[str, int] = field(default_factory=dict)
     collect_ms: float = 0.0
     firing_turns: int = 0
     hold_fire_turns: int = 0
     weapons_fired: int = 0
+    tactical: TacticalTelemetry = field(default_factory=TacticalTelemetry)
 
 
 # ---------------------------------------------------------------------------
@@ -165,50 +237,219 @@ class ModelReplicaSync:
 
 
 # ---------------------------------------------------------------------------
-# Firing-Phase Action Telemetry Helper (Zero Extra Forward Passes)
+# Zero-Overhead Tactical Behavior Telemetry Helper (No Extra Forward Passes)
 # ---------------------------------------------------------------------------
 
 
-def _count_firing_telemetry(obs_list: Sequence[Any], paths: Sequence[Sequence[int]]) -> Tuple[int, int, int]:
-    """Count voluntary `(firing_turns_with_declare, voluntary_hold_turns, weapons_fired)`."""
-    firing = 0
-    holds = 0
-    wpns = 0
+def extract_tactical_telemetry(
+    obs_list: Sequence[Any], paths: Sequence[Sequence[int]]
+) -> TacticalTelemetry:
+    """
+    Extract exact tactical telemetry directly from existing obs dicts / HeteroData and chosen paths:
+      - Voluntary Firing Hold-Fire % (conditioned on `ACTION_DECLARE_FIRE` legal) & Weapons/Fire
+      - Movement Mean TMM (`MOVE_PATH` `action_x[:, 15] * 5.0`)
+      - Conditioned Cover & Woods Usage (`MOVE_HEX` `has_woods = action_x[:, 13]`,
+        `cover_flag = action_x[:, 15]`, conditioned on >=1 reachable cover/woods hex for the chosen unit)
+      - Focus-Fire Concentration (on `SELECT_PRIMARY_TARGET` turns with >=2 legal enemy targets,
+        whether the chosen target is already declared on by a friendly weapon this round OR tied
+        within 0.02 for lowest remaining `armor_ratio + internal_ratio`).
+    """
+    tel = TacticalTelemetry()
+    mv_hex_id = StateParser.ACTION_MOVE_HEX
+    mv_path_id = StateParser.ACTION_MOVE_PATH
+    pri_tgt_id = StateParser.ACTION_SELECT_PRIMARY_TARGET
     dec_id = StateParser.ACTION_DECLARE_FIRE
     wpn_id = StateParser.ACTION_WEAPON_ASSIGN_TARGET
+
     for obs, path in zip(obs_list, paths):
         if not path:
             continue
         if isinstance(obs, dict):
-            if int(obs.get("phase", -1)) != 1:
-                continue
+            phase = int(obs.get("phase", -1))
             atypes = obs.get("action_type")
-            if atypes is None or not bool(np.any(atypes == dec_id)):
+            if atypes is None or len(atypes) == 0:
                 continue
-            firing += 1
-            fired_any = False
-            for idx in path:
-                if int(atypes[idx]) == wpn_id:
-                    wpns += 1
-                    fired_any = True
-            if not fired_any:
-                holds += 1
+            act_x = obs.get("action_x")
+            parents = obs.get("parent_idx")
+
+            if phase == 0:
+                # Movement phase: TMM + conditioned Cover/Woods utilization
+                chosen_hex_node = -1
+                chosen_path_node = -1
+                for idx in path:
+                    at = int(atypes[idx])
+                    if at == mv_hex_id:
+                        chosen_hex_node = int(idx)
+                    elif at == mv_path_id:
+                        chosen_path_node = int(idx)
+                if chosen_path_node >= 0 and act_x is not None:
+                    tel.move_turns += 1
+                    tel.tmm_sum += float(act_x[chosen_path_node, 15]) * 5.0
+                if chosen_hex_node >= 0 and act_x is not None and parents is not None:
+                    p_u = int(parents[chosen_hex_node])
+                    sib_mask = (atypes == mv_hex_id) & (parents == p_u)
+                    if bool(np.any(sib_mask)):
+                        sib_woods = act_x[sib_mask, 13] > 0.5
+                        sib_cover = sib_woods | (act_x[sib_mask, 15] > 0.5)
+                        if bool(np.any(sib_woods)):
+                            tel.woods_avail += 1
+                            if float(act_x[chosen_hex_node, 13]) > 0.5:
+                                tel.woods_taken += 1
+                        if bool(np.any(sib_cover)):
+                            tel.cover_avail += 1
+                            if (float(act_x[chosen_hex_node, 13]) > 0.5) or (
+                                float(act_x[chosen_hex_node, 15]) > 0.5
+                            ):
+                                tel.cover_taken += 1
+
+            elif phase == 1:
+                if not bool(np.any(atypes == dec_id)):
+                    continue
+                tel.firing_turns += 1
+                fired_any = False
+                chosen_pt_node = -1
+                for idx in path:
+                    at = int(atypes[idx])
+                    if at == wpn_id:
+                        tel.weapons_fired += 1
+                        fired_any = True
+                    elif at == pri_tgt_id:
+                        chosen_pt_node = int(idx)
+                if not fired_any:
+                    tel.hold_fire_turns += 1
+                elif chosen_pt_node >= 0 and parents is not None:
+                    tgt_nodes = obs.get("target_node_idx")
+                    unit_x = obs.get("unit_x")
+                    if tgt_nodes is not None and unit_x is not None:
+                        p_tw = int(parents[chosen_pt_node])
+                        sib_idx = np.flatnonzero((atypes == pri_tgt_id) & (parents == p_tw))
+                        if sib_idx.size >= 2:
+                            chosen_u = int(tgt_nodes[chosen_pt_node])
+                            sib_units = [int(tgt_nodes[s]) for s in sib_idx]
+                            n_u = int(unit_x.shape[0])
+                            valid_sibs = [u for u in sib_units if 0 <= u < n_u]
+                            if len(valid_sibs) >= 2 and 0 <= chosen_u < n_u:
+                                tel.focus_elig += 1
+                                # Already targeted by an earlier friendly declaration this round
+                                already_tgts = set()
+                                edges = obs.get("edges") or {}
+                                wt_edge = edges.get("weapon__targeted__unit")
+                                if wt_edge is not None and getattr(wt_edge, "size", 0) > 0:
+                                    for tu in wt_edge[1]:
+                                        tu_i = int(tu)
+                                        if 0 <= tu_i < n_u and float(unit_x[tu_i, 0]) < 0.5:
+                                            already_tgts.add(tu_i)
+                                if chosen_u in already_tgts:
+                                    tel.focus_hits += 1
+                                else:
+                                    # Otherwise check whether chosen target is most-damaged legal target
+                                    hp_vals = [
+                                        float(unit_x[u, 9]) + float(unit_x[u, 10])
+                                        for u in valid_sibs
+                                    ]
+                                    min_hp = min(hp_vals)
+                                    chosen_hp = float(unit_x[chosen_u, 9]) + float(unit_x[chosen_u, 10])
+                                    if chosen_hp <= min_hp + 0.02:
+                                        tel.focus_hits += 1
         else:
             gc = getattr(obs, "global_context", None)
-            if gc is None or int(round(float(gc[0, 2].item()) * 2.0)) != 1:
+            if gc is None:
                 continue
+            phase = int(round(float(gc[0, 2].item()) * 2.0))
             atypes = obs["action"].action_type_id
-            if not bool((atypes == dec_id).any().item()):
-                continue
-            firing += 1
-            fired_any = False
-            for idx in path:
-                if int(atypes[idx].item()) == wpn_id:
-                    wpns += 1
-                    fired_any = True
-            if not fired_any:
-                holds += 1
-    return firing, holds, wpns
+            if phase == 1 and bool((atypes == dec_id).any().item()):
+                tel.firing_turns += 1
+                fired_any = False
+                for idx in path:
+                    if int(atypes[idx].item()) == wpn_id:
+                        tel.weapons_fired += 1
+                        fired_any = True
+                if not fired_any:
+                    tel.hold_fire_turns += 1
+    return tel
+
+
+def _count_firing_telemetry(obs_list: Sequence[Any], paths: Sequence[Sequence[int]]) -> Tuple[int, int, int]:
+    """Count voluntary `(firing_turns_with_declare, voluntary_hold_turns, weapons_fired)`."""
+    tel = extract_tactical_telemetry(obs_list, paths)
+    return tel.firing_turns, tel.hold_fire_turns, tel.weapons_fired
+
+
+# ---------------------------------------------------------------------------
+# Thread-Safe LRU GPU Cache for Frozen League Opponents
+# ---------------------------------------------------------------------------
+
+
+class SnapshotGPUCache:
+    """
+    Holds up to `max_cached` read-only `.eval()` frozen opponent models in GPU VRAM
+    (`~60 MB` each at `d=256`, `~720 MB` for 12 models), enabling per-env episode-bound
+    opponent mixtures across 48 parallel games without CPU->GPU weight thrashing.
+    """
+
+    def __init__(
+        self,
+        template_agent: MegaMekAgent,
+        device: torch.device,
+        max_cached: int = 12,
+        shared_lock: Optional[threading.Lock] = None,
+    ) -> None:
+        self._template_kwargs = {
+            "hidden_dim": template_agent.hidden_dim,
+            "action_feature_dim": template_agent.action_feature_dim,
+            "num_latent_queries": template_agent.encoder.num_latent_queries,
+            "hgt_stages": tuple(int(s) for s in template_agent.encoder.hgt_stages),
+            "num_heads": int(getattr(template_agent.encoder, "num_heads", 4)),
+            "num_val_queries": template_agent.num_val_queries,
+            "feature_dims": dict(template_agent.encoder.feature_dims),
+            "context_dim": template_agent.encoder.context_dim,
+            "schema_version": template_agent.schema_version,
+        }
+        self.device = device
+        self.use_amp = device.type == "cuda"
+        self.max_cached = max(1, int(max_cached))
+        self._lock = shared_lock if shared_lock is not None else threading.Lock()
+        self._cache: "OrderedDict[str, MegaMekAgent]" = OrderedDict()
+
+    def _new_slot(self) -> MegaMekAgent:
+        m = MegaMekAgent(**self._template_kwargs).to(self.device)
+        m.eval()
+        for p in m.parameters():
+            p.requires_grad_(False)
+        return m
+
+    @torch.no_grad()
+    def act_batch_obs(
+        self,
+        name: str,
+        frozen_state_dict: Dict[str, torch.Tensor],
+        obs_sub: Sequence[Any],
+        collate_fn: Callable[..., Any],
+        deterministic: bool = False,
+        temperature: float = 1.0,
+    ) -> List[List[int]]:
+        cpu_batch = collate_fn(obs_sub, device=None)
+        non_blocking = self.device.type == "cuda"
+        with self._lock:
+            model = self._cache.get(name)
+            if model is not None:
+                self._cache.move_to_end(name)
+            else:
+                if len(self._cache) >= self.max_cached:
+                    _, model = self._cache.popitem(last=False)
+                else:
+                    model = self._new_slot()
+                model.load_state_dict(
+                    {k: v.to(self.device, non_blocking=non_blocking) for k, v in frozen_state_dict.items()}
+                )
+                model.eval()
+                self._cache[name] = model
+            batch = cpu_batch.to(self.device, non_blocking=non_blocking)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                paths, _, _ = model.act_batch(
+                    batch, deterministic=deterministic, temperature=temperature
+                )
+            return paths
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +490,7 @@ class ImpalaActorWorker:
         opponent_selector: Optional[Callable[[], OpponentAssignment]] = None,
         shaping_provider: Optional[Callable[[], Tuple[float, float]]] = None,
         opp_agent_template: Optional[MegaMekAgent] = None,
+        snapshot_cache: Optional[SnapshotGPUCache] = None,
         device: Optional[torch.device] = None,
     ) -> None:
         self.worker_id = int(worker_id)
@@ -266,16 +508,21 @@ class ImpalaActorWorker:
         self._stop_event: Optional[threading.Event] = None
         self._obs_list: Optional[List[Any]] = None
         self._main_sides = [i % 2 for i in range(backend.num_envs)]
-        self._loaded_opp_name: Optional[str] = None
-        self._opp_agent: Optional[MegaMekAgent] = None
-        if two_player and opp_agent_template is not None:
-            self._opp_agent = copy.deepcopy(opp_agent_template).to(self.device)
-            self._opp_agent.eval()
-            for p in self._opp_agent.parameters():
-                p.requires_grad_(False)
+        # Per-env episode-bound opponent assignments (fixed for entire episode duration)
+        self._env_opponents: List[Optional[OpponentAssignment]] = [None] * backend.num_envs
+        self._snapshot_cache: Optional[SnapshotGPUCache] = snapshot_cache
+        if two_player and self._snapshot_cache is None and opp_agent_template is not None:
+            self._snapshot_cache = SnapshotGPUCache(
+                opp_agent_template,
+                device=self.device,
+                max_cached=8,
+                shared_lock=replica._lock,
+            )
 
     def reset_backend(self) -> None:
         self._obs_list = self.backend.reset()
+        if self.two_player and self.opponent_selector is not None:
+            self._env_opponents = [self.opponent_selector() for _ in range(self.backend.num_envs)]
 
     def _apply_shaping_if_needed(self) -> None:
         if self.shaping_provider is not None:
@@ -310,7 +557,7 @@ class ImpalaActorWorker:
         traj_rewards: List[torch.Tensor] = []
         traj_dones: List[torch.Tensor] = []
         outcomes: List[EpisodeOutcome] = []
-        firing_tot = holds_tot = wpns_tot = 0
+        tac_tot = TacticalTelemetry()
 
         # Snapshot version at unroll start (all steps in this chunk share exact k_beh)
         chunk_version = self.replica.actor_version
@@ -327,10 +574,7 @@ class ImpalaActorWorker:
             )
             if t_idx == 0:
                 chunk_version = step_ver
-            f_c, h_c, w_c = _count_firing_telemetry(obs_list, paths)
-            firing_tot += f_c
-            holds_tot += h_c
-            wpns_tot += w_c
+            tac_tot.add_inplace(extract_tactical_telemetry(obs_list, paths))
 
             step_res = self.backend.step(paths)
             traj_obs.append(obs_list)
@@ -364,41 +608,31 @@ class ImpalaActorWorker:
             collate_fn=self.backend.collate_obs,
             outcomes=outcomes,
             opponent_name=getattr(self.backend, "bot_profile", self.backend.backend_name),
-            firing_turns=firing_tot,
-            hold_fire_turns=holds_tot,
-            weapons_fired=wpns_tot,
+            firing_turns=tac_tot.firing_turns,
+            hold_fire_turns=tac_tot.hold_fire_turns,
+            weapons_fired=tac_tot.weapons_fired,
+            tactical=tac_tot,
         )
 
-    @torch.no_grad()
-    def _act_frozen_opp(self, obs_sub: Sequence[Any]) -> List[List[int]]:
-        assert self._opp_agent is not None
-        with self.replica._lock:
-            b_opp = self.backend.collate_obs(obs_sub, device=self.device)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.replica.use_amp):
-                p_o, _, _ = self._opp_agent.act_batch(b_opp, deterministic=False)
-            return p_o
-
-    def _collect_two_player(self) -> RolloutChunk:
+    def _collect_two_player(self) -> Optional[RolloutChunk]:
         assert isinstance(self.backend, RustSimBackend)
         assert self.opponent_selector is not None
         assert self._obs_list is not None
-
-        opp = self.opponent_selector()
-        if not opp.is_rust_bot and opp.live_replica is None:
-            assert self._opp_agent is not None and opp.frozen_state_dict is not None
-            if self._loaded_opp_name != opp.name:
-                with self.replica._lock:
-                    self._opp_agent.load_state_dict(
-                        {k: v.to(self.device, non_blocking=True) for k, v in opp.frozen_state_dict.items()}
-                    )
-                    if self.device.type == "cuda":
-                        torch.cuda.synchronize(self.device)
-                self._loaded_opp_name = opp.name
 
         obs_list = self._obs_list
         num_envs = self.backend.num_envs
         T = self.unroll_length
         main_sides = self._main_sides
+
+        # Ensure every env has an episode-bound opponent (assigned strictly on reset/done)
+        for i in range(num_envs):
+            if self._env_opponents[i] is None:
+                self._env_opponents[i] = self.opponent_selector()
+
+        opp_mix: Dict[str, int] = {}
+        for o in self._env_opponents:
+            assert o is not None
+            opp_mix[o.name] = opp_mix.get(o.name, 0) + 1
 
         per_env_obs: List[List[Any]] = [[] for _ in range(num_envs)]
         per_env_paths: List[List[List[int]]] = [[] for _ in range(num_envs)]
@@ -410,7 +644,7 @@ class ImpalaActorWorker:
         boot_obs: List[Optional[Any]] = [None for _ in range(num_envs)]
         frozen: List[bool] = [False for _ in range(num_envs)]
         outcomes: List[EpisodeOutcome] = []
-        firing_tot = holds_tot = wpns_tot = 0
+        tac_tot = TacticalTelemetry()
 
         chunk_version = self.replica.actor_version
         captured_version = False
@@ -448,10 +682,7 @@ class ImpalaActorWorker:
                 if not captured_version:
                     chunk_version = ver
                     captured_version = True
-                f_c, h_c, w_c = _count_firing_telemetry(main_obs_sub, p_m)
-                firing_tot += f_c
-                holds_tot += h_c
-                wpns_tot += w_c
+                tac_tot.add_inplace(extract_tactical_telemetry(main_obs_sub, p_m))
                 for k_i, ei in enumerate(main_idx):
                     chosen_paths[ei] = p_m[k_i]
                     chosen_lps[ei] = float(lp_m[k_i].item())
@@ -459,23 +690,54 @@ class ImpalaActorWorker:
                     chosen_vps[ei] = float(vp_m[k_i].item())
 
             if opp_idx:
-                if opp.is_rust_bot:
-                    bot_all = self.backend.bot_action_paths(opp.bot_temperature, opp.bot_profile)
-                    for ei in opp_idx:
+                # Group active opponent envs by episode-bound opponent identity for fused batching
+                bot_groups: Dict[Tuple[str, float], List[int]] = {}
+                replica_groups: Dict[int, Tuple[ModelReplicaSync, List[int]]] = {}
+                frozen_groups: Dict[str, Tuple[Dict[str, torch.Tensor], List[int]]] = {}
+
+                for ei in opp_idx:
+                    env_opp = self._env_opponents[ei]
+                    assert env_opp is not None
+                    if env_opp.is_rust_bot:
+                        bot_groups.setdefault((env_opp.bot_profile, env_opp.bot_temperature), []).append(ei)
+                    elif env_opp.live_replica is not None:
+                        rid = id(env_opp.live_replica)
+                        if rid not in replica_groups:
+                            replica_groups[rid] = (env_opp.live_replica, [])
+                        replica_groups[rid][1].append(ei)
+                    else:
+                        assert env_opp.frozen_state_dict is not None
+                        if env_opp.name not in frozen_groups:
+                            frozen_groups[env_opp.name] = (env_opp.frozen_state_dict, [])
+                        frozen_groups[env_opp.name][1].append(ei)
+
+                for (prof, temp), e_list in bot_groups.items():
+                    bot_all = self.backend.bot_action_paths(temp, prof)
+                    for ei in e_list:
                         chosen_paths[ei] = bot_all[ei]
-                elif opp.live_replica is not None:
-                    p_o, _, _, _, _ = opp.live_replica.act_batch_obs(
-                        [obs_list[i] for i in opp_idx],
+
+                for rep, e_list in replica_groups.values():
+                    p_o, _, _, _, _ = rep.act_batch_obs(
+                        [obs_list[i] for i in e_list],
                         collate_fn=self.backend.collate_obs,
                         deterministic=False,
                         temperature=1.0,
                         return_step_log_probs=False,
                     )
-                    for k_i, ei in enumerate(opp_idx):
+                    for k_i, ei in enumerate(e_list):
                         chosen_paths[ei] = p_o[k_i]
-                else:
-                    p_o = self._act_frozen_opp([obs_list[i] for i in opp_idx])
-                    for k_i, ei in enumerate(opp_idx):
+
+                for snap_name, (sd, e_list) in frozen_groups.items():
+                    assert self._snapshot_cache is not None
+                    p_o = self._snapshot_cache.act_batch_obs(
+                        snap_name,
+                        sd,
+                        [obs_list[i] for i in e_list],
+                        collate_fn=self.backend.collate_obs,
+                        deterministic=False,
+                        temperature=1.0,
+                    )
+                    for k_i, ei in enumerate(e_list):
                         chosen_paths[ei] = p_o[k_i]
 
             for ei in frozen_idx:
@@ -516,14 +778,18 @@ class ImpalaActorWorker:
                 if is_done:
                     w = winners[i]
                     won = None if w is None else (int(w) == ms)
+                    ep_opp = self._env_opponents[i]
+                    assert ep_opp is not None
                     outcomes.append(
                         EpisodeOutcome(
                             env_idx=i,
                             won=won,
                             policy_side=ms,
-                            opponent_name=opp.name,
+                            opponent_name=ep_opp.name,
                         )
                     )
+                    # Draw a fresh episode-bound opponent ONLY for the new reset episode
+                    self._env_opponents[i] = self.opponent_selector()
             obs_list = next_obs
 
         self._obs_list = obs_list
@@ -554,6 +820,9 @@ class ImpalaActorWorker:
             dtype=torch.float32,
         )
 
+        dom_opp = max(opp_mix.items(), key=lambda kv: kv[1])[0] if opp_mix else "mixed"
+        opp_summary = dom_opp if len(opp_mix) == 1 else f"mix({len(opp_mix)}:{dom_opp})"
+
         return RolloutChunk(
             worker_id=self.worker_id,
             role_name=self.role_name,
@@ -571,10 +840,12 @@ class ImpalaActorWorker:
             dones=_to_pinned_cpu(done_tn, self.pin_memory),
             collate_fn=self.backend.collate_obs,
             outcomes=outcomes,
-            opponent_name=opp.name,
-            firing_turns=firing_tot,
-            hold_fire_turns=holds_tot,
-            weapons_fired=wpns_tot,
+            opponent_name=opp_summary,
+            opponent_mix=opp_mix,
+            firing_turns=tac_tot.firing_turns,
+            hold_fire_turns=tac_tot.hold_fire_turns,
+            weapons_fired=tac_tot.weapons_fired,
+            tactical=tac_tot,
         )
 
 
@@ -998,6 +1269,7 @@ class ImpalaEngine:
         roll_draws = sum(1 for oc in chunk.outcomes if oc.won is None)
         hold_rate = chunk.hold_fire_turns / max(chunk.firing_turns, 1)
         wpn_per_fire = chunk.weapons_fired / max(chunk.firing_turns - chunk.hold_fire_turns, 1)
+        tac_m = chunk.tactical.to_metrics()
 
         return {
             "dropped": False,
@@ -1019,8 +1291,13 @@ class ImpalaEngine:
             "roll_eps": float(roll_eps),
             "hold_fire_rate": hold_rate,
             "wpn_per_fire": wpn_per_fire,
+            "cover_rate": tac_m["cover_rate"],
+            "woods_rate": tac_m["woods_rate"],
+            "focus_fire_rate": tac_m["focus_fire_rate"],
+            "mean_tmm": tac_m["mean_tmm"],
             "collect_ms": chunk.collect_ms,
             "learn_ms": learn_ms,
             "outcomes": chunk.outcomes,
             "opponent_name": chunk.opponent_name,
+            "opponent_mix": dict(chunk.opponent_mix),
         }

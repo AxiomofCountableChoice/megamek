@@ -404,8 +404,13 @@ def train_stage2_league(
     exploiter_prior_state_dict: Optional[Dict[str, torch.Tensor]] = None,
     min_exploiter_updates: int = 20,
     max_exploiter_updates: int = 60,
-    main_exploiter_win_threshold: float = 0.60,
-    league_exploiter_win_threshold: float = 0.65,
+    main_exploiter_win_threshold: float = 0.55,
+    league_exploiter_win_threshold: float = 0.60,
+    online_payoff_decay: float = 0.98,
+    tournament_matches: int = 16,
+    tournament_top_k: int = 4,
+    tournament_only: bool = False,
+    dashboard_path: Optional[Path] = None,
     league_dir: Optional[Path] = None,
     eval_every: int = 25,
     eval_matches: int = 32,
@@ -466,6 +471,10 @@ def train_stage2_league(
         max_exploiter_updates=max_exploiter_updates,
         main_exploiter_win_threshold=main_exploiter_win_threshold,
         league_exploiter_win_threshold=league_exploiter_win_threshold,
+        online_payoff_decay=online_payoff_decay,
+        tournament_matches=tournament_matches,
+        tournament_top_k=tournament_top_k,
+        dashboard_path=dashboard_path,
         league_dir=league_dir,
         checkpoint_path=checkpoint_path,
         resume_opt_state=resume_opt_state,
@@ -474,6 +483,12 @@ def train_stage2_league(
         seed=seed,
         max_rounds=max_rounds,
     )
+    if tournament_only:
+        return coord.run_tournament_checkpoint(
+            eval_matches=eval_matches,
+            eval_zero_shot_4v4=eval_zero_shot_4v4,
+            eval_5v5=eval_5v5,
+        )
     return coord.run(
         total_main_updates=total_updates,
         critic_warmup_updates=critic_warmup_updates,
