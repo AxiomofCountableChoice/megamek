@@ -27,8 +27,8 @@ class StateParser:
 
     SCHEMA_VERSION = "1.0"
     HEX_FEAT_DIM = 16
-    UNIT_FEAT_DIM = 89
-    WEAPON_FEAT_DIM = 21
+    UNIT_FEAT_DIM = 99
+    WEAPON_FEAT_DIM = 23
     GLOBAL_CTX_DIM = 12
     ACTION_FEAT_DIM = 18
     LOS_TARGET_ATTR_DIM = 7
@@ -84,6 +84,16 @@ class StateParser:
         (6, 6, 8, 11, 11, 11, 11, 14, 14, 18, 18),  # 18
         (6, 6, 8, 11, 11, 11, 11, 15, 15, 19, 19),  # 19
         (6, 6, 9, 12, 12, 12, 12, 16, 16, 20, 20),  # 20
+        (7, 7, 9, 13, 13, 13, 13, 17, 17, 21, 21),  # 21
+        (7, 7, 9, 14, 14, 14, 14, 18, 18, 22, 22),  # 22
+        (7, 7, 10, 15, 15, 15, 15, 19, 19, 23, 23), # 23
+        (8, 8, 10, 16, 16, 16, 16, 20, 20, 24, 24), # 24
+        (8, 8, 10, 16, 16, 16, 16, 21, 21, 25, 25), # 25
+        (9, 9, 11, 17, 17, 17, 17, 21, 21, 26, 26), # 26
+        (9, 9, 11, 17, 17, 17, 17, 22, 22, 27, 27), # 27
+        (9, 9, 11, 17, 17, 17, 17, 23, 23, 28, 28), # 28
+        (10, 10, 12, 18, 18, 18, 18, 23, 23, 29, 29), # 29
+        (10, 10, 12, 18, 18, 18, 18, 24, 24, 30, 30), # 30
     )
     _TWO_D6_WEIGHTS = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0)
 
@@ -115,7 +125,7 @@ class StateParser:
         r = int(rack_size)
         if r <= 0:
             return 0.0
-        if r > 20:
+        if r > 30:
             return float(r)
         row = cls._CLUSTER_TABLE[r - 1]
         return sum(w * h for w, h in zip(cls._TWO_D6_WEIGHTS, row)) / 36.0
@@ -123,6 +133,12 @@ class StateParser:
     @classmethod
     def expected_weapon_damage(cls, w_mask: Dict[str, Any], to_hit: int) -> float:
         p = cls.to_hit_probability(to_hit)
+        if bool(w_mask.get("is_infantry_weapon", False)):
+            shooters = int(w_mask.get("infantry_shooters", 0))
+            if shooters <= 0:
+                return 0.0
+            dpt = float(w_mask.get("infantry_dmg_per_trooper", 0.0))
+            return p * cls.expected_cluster_hits(shooters) * dpt
         if bool(w_mask.get("is_cluster", False)):
             rack = int(w_mask.get("rack_size", 1))
             exp_hits = cls.expected_cluster_hits(rack)
@@ -261,15 +277,17 @@ class StateParser:
         data = HeteroData()
         data.context = context
 
-        if context.startswith("MOVEMENT") or context.startswith("DEPLOYMENT"):
+        if context.startswith("DEPLOYMENT"):
             phase_id = 0
-        elif context.startswith("WEAPON"):
+        elif context.startswith("MOVEMENT"):
             phase_id = 1
+        elif context.startswith("WEAPON"):
+            phase_id = 2
         elif context.startswith("PHYSICAL"):
-            phase_id = 2
+            phase_id = 3
         else:
-            phase_id = 2
-        phase_norm = phase_id / 2.0
+            phase_id = 3
+        phase_norm = phase_id / 3.0
 
         # 1. Global context (12 dims) + raw rewards metadata
         rewards_dict = (payload.get("rewards") or {}) if payload else {}
@@ -534,7 +552,8 @@ class StateParser:
         h_denom = max(h - 1, 1)
         next_group_id = 1_000_000
 
-        if context.startswith("MOVEMENT"):
+        if context.startswith("MOVEMENT") or context.startswith("DEPLOYMENT"):
+            is_deploy = context.startswith("DEPLOYMENT")
             valid_paths = mask.get("valid_paths") or []
             paths_by_src: Dict[int, List[Dict[str, Any]]] = {}
             for pm in valid_paths:
@@ -595,7 +614,7 @@ class StateParser:
                 for hidx in sorted(by_hex.keys()):
                     dx = hidx % w
                     dy = hidx // w
-                    dist = self.coords_distance(ux, uy, dx, dy) / 15.0
+                    dist = 0.0 if is_deploy else (self.coords_distance(ux, uy, dx, dy) / 15.0)
                     hmvs = sorted(
                         by_hex[hidx],
                         key=lambda m: (
@@ -791,9 +810,10 @@ class StateParser:
                     tw_weapon_lookup,
                     target_by_idx,
                 ) in prepared_twists:
+                    tw_rad = float(tw) * math.pi / 3.0
                     tw_node = push_node(
                         self.ACTION_TORSO_TWIST,
-                        (float(tw), 0.0, 0.0, 0.0, 0.0, 0.0),
+                        (math.sin(tw_rad), math.cos(tw_rad), float(tw) / 3.0, 0.0, 0.0, 0.0, 0.0),
                         declare_node,
                         -999,
                         ui,

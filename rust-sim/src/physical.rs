@@ -6,13 +6,14 @@ use crate::board::{
     coords_distance, coords_direction, coords_translate, hit_side, is_in_arc, Board, FiringArc,
 };
 use crate::combat::{
-    apply_fall, apply_single_weapon_hit, apply_single_weapon_hit_with_psrs,
+    apply_fall, apply_infantry_damage, apply_single_weapon_hit, apply_single_weapon_hit_with_psrs,
     attacker_movement_modifier, displace_unit_one_hex, resolve_phase_psrs, roll_psr,
     target_woods_modifier, PendingPsr, ToHitModifier, ToHitResult,
 };
 use crate::rng::RngSource;
 use crate::types::{
-    target_movement_modifier, Coords, Facing, HitTable, Location, MoveMode, PhysicalKind, SystemCrit,
+    target_movement_modifier, Coords, Facing, HitTable, Location, MoveMode, PhysicalKind,
+    SystemCrit, UnitClass,
 };
 use crate::unit::Unit;
 
@@ -115,6 +116,9 @@ pub fn calc_physical_to_hit(
     if !attacker.is_alive() {
         return ToHitResult::impossible("Attacker destroyed");
     }
+    if !attacker.unit_class.is_mek() {
+        return ToHitResult::impossible("Only BattleMechs perform physical attacks");
+    }
     if !target.is_alive() {
         return ToHitResult::impossible("Target destroyed");
     }
@@ -140,6 +144,12 @@ pub fn calc_physical_to_hit(
 
     match kind {
         PhysicalKind::PunchLeft | PhysicalKind::PunchRight => {
+            if attacker.unit_class == UnitClass::QuadMek {
+                return ToHitResult::impossible("Quad Meks cannot punch");
+            }
+            if target.unit_class == UnitClass::Infantry {
+                return ToHitResult::impossible("Cannot punch infantry");
+            }
             let is_right = kind == PhysicalKind::PunchRight;
             let arm_loc = if is_right {
                 Location::RightArm
@@ -219,22 +229,37 @@ pub fn calc_physical_to_hit(
 
         PhysicalKind::KickLeft | PhysicalKind::KickRight => {
             let is_right = kind == PhysicalKind::KickRight;
-            let leg_loc = if is_right {
+            let leg_loc = if attacker.unit_class == UnitClass::QuadMek {
+                if is_right {
+                    Location::RightArm // Front Right Leg
+                } else {
+                    Location::LeftArm // Front Left Leg
+                }
+            } else if is_right {
                 Location::RightLeg
             } else {
                 Location::LeftLeg
             };
             let leg_idx = if is_right { 1 } else { 0 };
 
-            if attacker.location_destroyed[Location::LeftLeg.idx()]
-                || attacker.location_destroyed[Location::RightLeg.idx()]
-            {
-                return ToHitResult::impossible("Leg missing");
-            }
-            if !attacker.has_working_system(SystemCrit::Hip, Location::LeftLeg)
-                || !attacker.has_working_system(SystemCrit::Hip, Location::RightLeg)
-            {
-                return ToHitResult::impossible("Hip destroyed");
+            if attacker.unit_class == UnitClass::QuadMek {
+                if attacker.destroyed_leg_count() > 0 {
+                    return ToHitResult::impossible("Quad missing a leg cannot kick");
+                }
+                if !attacker.has_working_system(SystemCrit::Hip, leg_loc) {
+                    return ToHitResult::impossible("Hip destroyed");
+                }
+            } else {
+                if attacker.location_destroyed[Location::LeftLeg.idx()]
+                    || attacker.location_destroyed[Location::RightLeg.idx()]
+                {
+                    return ToHitResult::impossible("Leg missing");
+                }
+                if !attacker.has_working_system(SystemCrit::Hip, Location::LeftLeg)
+                    || !attacker.has_working_system(SystemCrit::Hip, Location::RightLeg)
+                {
+                    return ToHitResult::impossible("Hip destroyed");
+                }
             }
             if attacker.leg_fired_this_round[leg_idx] {
                 return ToHitResult::impossible("Weapons fired from leg this turn");
@@ -291,6 +316,12 @@ pub fn calc_physical_to_hit(
         }
 
         PhysicalKind::Push => {
+            if attacker.unit_class == UnitClass::QuadMek {
+                return ToHitResult::impossible("Quad Meks cannot push");
+            }
+            if !target.unit_class.is_mek() {
+                return ToHitResult::impossible("Can only push BattleMechs");
+            }
             if attacker.arms_flipped {
                 return ToHitResult::impossible("Arms flipped to rear");
             }
@@ -389,16 +420,26 @@ pub fn resolve_physical_attack(
         }
         PhysicalKind::KickLeft | PhysicalKind::KickRight => {
             if hit {
-                let leg_loc = if kind == PhysicalKind::KickRight {
+                let leg_loc = if attacker.unit_class == UnitClass::QuadMek {
+                    if kind == PhysicalKind::KickRight {
+                        Location::RightArm
+                    } else {
+                        Location::LeftArm
+                    }
+                } else if kind == PhysicalKind::KickRight {
                     Location::RightLeg
                 } else {
                     Location::LeftLeg
                 };
                 let dmg = kick_damage(board, attacker, leg_loc);
                 if dmg > 0 {
-                    apply_single_weapon_hit(target, &to_hit, dmg, rng, reports);
+                    if target.unit_class == UnitClass::Infantry {
+                        apply_infantry_damage(board, target, dmg, None, false, rng, reports);
+                    } else {
+                        apply_single_weapon_hit(target, &to_hit, dmg, rng, reports);
+                    }
                 }
-                if target.is_alive() {
+                if target.is_alive() && target.unit_class.is_mek() {
                     roll_psr(board, target, 0, "kicked", rng, reports);
                 }
             } else {
@@ -479,8 +520,22 @@ pub fn resolve_physical_batch(
         let damage = match atk.kind {
             PhysicalKind::PunchLeft => punch_damage(board, &units[ai], Location::LeftArm),
             PhysicalKind::PunchRight => punch_damage(board, &units[ai], Location::RightArm),
-            PhysicalKind::KickLeft => kick_damage(board, &units[ai], Location::LeftLeg),
-            PhysicalKind::KickRight => kick_damage(board, &units[ai], Location::RightLeg),
+            PhysicalKind::KickLeft => {
+                let leg = if units[ai].unit_class == UnitClass::QuadMek {
+                    Location::LeftArm
+                } else {
+                    Location::LeftLeg
+                };
+                kick_damage(board, &units[ai], leg)
+            }
+            PhysicalKind::KickRight => {
+                let leg = if units[ai].unit_class == UnitClass::QuadMek {
+                    Location::RightArm
+                } else {
+                    Location::RightLeg
+                };
+                kick_damage(board, &units[ai], leg)
+            }
             PhysicalKind::Push => 0,
         };
         prepared.push(PreparedPhysical {
@@ -532,16 +587,31 @@ pub fn resolve_physical_batch(
             PhysicalKind::KickLeft | PhysicalKind::KickRight => {
                 if hit {
                     if act.damage > 0 {
-                        apply_single_weapon_hit_with_psrs(
-                            &mut units[act.ti],
-                            &act.to_hit,
-                            act.damage,
-                            Some(&mut pending_psrs),
-                            rng,
-                            reports,
-                        );
+                        if units[act.ti].unit_class == UnitClass::Infantry {
+                            apply_infantry_damage(
+                                board,
+                                &mut units[act.ti],
+                                act.damage,
+                                None,
+                                false,
+                                rng,
+                                reports,
+                            );
+                        } else {
+                            apply_single_weapon_hit_with_psrs(
+                                &mut units[act.ti],
+                                &act.to_hit,
+                                act.damage,
+                                Some(&mut pending_psrs),
+                                rng,
+                                reports,
+                            );
+                        }
                     }
-                    if units[act.ti].is_alive() && !units[act.ti].prone {
+                    if units[act.ti].is_alive()
+                        && !units[act.ti].prone
+                        && units[act.ti].unit_class.is_mek()
+                    {
                         pending_psrs.push(PendingPsr {
                             unit_id: act.target_id,
                             extra_mod: 0,

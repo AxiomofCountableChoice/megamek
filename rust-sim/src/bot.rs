@@ -30,7 +30,8 @@ use crate::physical::calc_physical_to_hit;
 use crate::rng::RngSource;
 use crate::state::GameState;
 use crate::types::{
-    cluster_hits, prob_2d6_gte, Coords, Facing, MoveMode, Phase, PhysicalKind, WeaponKind,
+    cluster_hits, prob_2d6_gte, Coords, Facing, GroundMoveMode, MoveMode, Phase, PhysicalKind,
+    UnitClass, WeaponKind,
 };
 use crate::unit::Unit;
 
@@ -389,6 +390,9 @@ fn select_team_focus_target(allies: &[&Unit], enemies: &[&Unit]) -> Option<u32> 
 
 /// Preferred combat distance (in hexes) weighted by operable weapon damage & range brackets.
 fn optimal_engagement_range(u: &Unit) -> f32 {
+    if u.unit_class == UnitClass::Infantry {
+        return (u.infantry_range as f32 * 1.5).clamp(1.0, 5.0);
+    }
     let mut num = 0.0f32;
     let mut den = 0.0f32;
     for (wi, wm) in u.weapons.iter().enumerate() {
@@ -407,8 +411,7 @@ fn optimal_engagement_range(u: &Unit) -> f32 {
         den += dmg;
     }
     if den <= 0.0 {
-        // Unarmed / out of ammo: close to physical kick/punch range
-        1.0
+        if u.unit_class.is_mek() { 1.0 } else { 6.0 }
     } else {
         (num / den).clamp(1.0, 14.0)
     }
@@ -418,9 +421,23 @@ fn optimal_engagement_range(u: &Unit) -> f32 {
 #[inline]
 fn estimate_enemy_damage_at_range(enemy: &Unit, range: u16, target_tmm: f32, cover_mod: i32) -> f32 {
     let mut sum = 0.0f32;
-    let base_tn = enemy.gunnery as i32 + 2 + target_tmm.round() as i32 + cover_mod;
+    let base_tn = enemy.gunnery as i32
+        + if enemy.unit_class == UnitClass::Infantry { 0 } else { 2 }
+        + target_tmm.round() as i32
+        + cover_mod;
     for (wi, wm) in enemy.weapons.iter().enumerate() {
         if !enemy.weapon_ready(wi) {
+            continue;
+        }
+        if let Some(iw) = wm.infantry_weapon {
+            if let Some(rmod) = crate::types::infantry_range_mod(range as u32, iw.spec().infantry_range) {
+                let tn = base_tn + rmod;
+                if tn <= 12 {
+                    let sh = enemy.infantry_shooting_strength();
+                    let edmg = cluster_hits(sh, 7) as f32 * enemy.infantry_damage_per_trooper as f32;
+                    sum += prob_2d6_gte(tn) * edmg;
+                }
+            }
             continue;
         }
         let spec = wm.kind.spec();
@@ -487,6 +504,9 @@ pub fn choose_bot_action_path_with_personality(
         return Vec::new();
     }
     let path = match (profile, state.phase) {
+        (_, Phase::Deployment) => {
+            choose_deployment_path_princess(state, tree, rng, temperature, personality)
+        }
         (BotProfile::Princess | BotProfile::HardTactical | BotProfile::PrincessVaried, Phase::Movement) => {
             choose_movement_path_princess(state, tree, rng, temperature, personality)
         }
@@ -511,6 +531,183 @@ pub fn choose_bot_action_path_with_personality(
         return path;
     }
     fallback_valid_path(tree)
+}
+
+/// Principled Princess-inspired Deployment heuristic for `Phase::Deployment`:
+/// - Infantry seek forward woods/rough cover (avoiding open 2x damage).
+/// - Wheeled Vehicles prefer roads/clear forward lanes with open maneuver corridors.
+/// - Hover Tanks prefer flank approaches (top/bottom lanes or water corridors).
+/// - BattleMechs & Tracked Tanks prefer high ground, light cover, lance spacing, and facing center/enemies.
+fn choose_deployment_path_princess(
+    state: &GameState,
+    tree: &ActionTree,
+    rng: &mut impl RngSource,
+    temperature: f32,
+    p: PrincessPersonality,
+) -> Vec<usize> {
+    let unit_nodes = tree.valid_children(-1, 0);
+    if unit_nodes.is_empty() {
+        return Vec::new();
+    }
+    let me = state.active_player;
+    let w = state.board.width as i16;
+    let h = state.board.height as i16;
+    let center = Coords::new(w / 2, h / 2);
+
+    let deployed_allies: Vec<&Unit> = state
+        .units
+        .iter()
+        .filter(|u| u.player == me && u.is_alive() && u.deployed)
+        .collect();
+    let deployed_enemies: Vec<&Unit> = state
+        .units
+        .iter()
+        .filter(|u| u.player != me && u.is_alive() && u.deployed)
+        .collect();
+
+    // Deploy slower / Infantry / Support units first so agile Mechs & Hover Tanks counter-deploy last
+    let best_su = unit_nodes
+        .iter()
+        .copied()
+        .max_by(|&a, &b| {
+            let score_su = |su: usize| -> f32 {
+                let ui = tree.source_unit_idx[su] as usize;
+                let u = &state.units[ui];
+                let mut s = 0.0f32;
+                if u.unit_class == UnitClass::Infantry {
+                    s += 6.0;
+                } else if u.move_mode == GroundMoveMode::Hover {
+                    s -= 4.0;
+                }
+                s -= 0.5 * (u.effective_run_mp() as f32 + u.effective_jump_mp() as f32);
+                s += 0.3 * optimal_engagement_range(u);
+                s
+            };
+            score_su(a).total_cmp(&score_su(b))
+        })
+        .unwrap_or(unit_nodes[0]);
+
+    let ui = tree.source_unit_idx[best_su] as usize;
+    let u = &state.units[ui];
+    let mut cands: Vec<(f32, Vec<usize>)> = Vec::new();
+
+    for &mh_idx in &tree.valid_children(tree.next_parent[best_su], 0) {
+        if tree.action_type[mh_idx] != SubActionType::MoveHex as u8 {
+            continue;
+        }
+        for &mp_idx in &tree.valid_children(tree.next_parent[mh_idx], 0) {
+            let ActionPayload::MovePath {
+                dest, final_facing, ..
+            } = tree.payloads[mp_idx]
+            else {
+                continue;
+            };
+            let Some(hx) = state.board.get(dest) else {
+                continue;
+            };
+            let mut s = 0.0f32;
+
+            // Forward deployment within the 3-hex zone (closer to board center)
+            let fwd_progress = if me == 0 {
+                dest.x as f32
+            } else {
+                (w - 1 - dest.x) as f32
+            };
+            s += 1.2 * fwd_progress;
+
+            // Central lane preference (avoid top/bottom corners unless Hover flanker)
+            let y_center_dist = ((dest.y as f32) - (h as f32 - 1.0) * 0.5).abs();
+            if u.move_mode == GroundMoveMode::Hover {
+                // Hover flankers like mid-flanks & water access
+                s += 0.25 * y_center_dist.min(5.0);
+                if hx.water > 0 {
+                    s += 2.2;
+                }
+            } else {
+                s -= 0.30 * y_center_dist;
+            }
+
+            // Unit-class terrain preferences
+            match u.unit_class {
+                UnitClass::Infantry => {
+                    if hx.woods >= 2 {
+                        s += 9.0 * p.cover_weight;
+                    } else if hx.woods == 1 {
+                        s += 7.0 * p.cover_weight;
+                    } else if hx.rough {
+                        s += 4.5 * p.cover_weight;
+                    }
+                    s += 0.6 * (hx.elev as f32);
+                }
+                UnitClass::Vehicle => {
+                    if u.move_mode == GroundMoveMode::Wheeled {
+                        if hx.road || hx.pavement {
+                            s += 4.0;
+                        }
+                    } else if u.move_mode == GroundMoveMode::Tracked && hx.woods == 1 {
+                        s += 3.5 * p.cover_weight;
+                    }
+                    s += 0.8 * (hx.elev as f32);
+                    // Penalize dead-end starting spots with few legal adjacent hexes
+                    let mut open_nbs = 0;
+                    for dir in 0..6u8 {
+                        let nb = crate::board::coords_translate(dest, dir, 1);
+                        if !crate::movement::is_hex_prohibited(&state.board, u.move_mode, nb) {
+                            open_nbs += 1;
+                        }
+                    }
+                    s += 0.8 * (open_nbs as f32);
+                }
+                UnitClass::BipedMek | UnitClass::QuadMek => {
+                    if hx.woods == 1 {
+                        s += 3.2 * p.cover_weight;
+                    } else if hx.woods >= 2 {
+                        s += 4.2 * p.cover_weight;
+                    }
+                    if hx.water >= 2 {
+                        s -= 4.0;
+                    }
+                    s += 1.2 * (hx.elev as f32);
+                }
+            }
+
+            // Anti-crowding & formation cohesion against already deployed allies
+            if !deployed_allies.is_empty() {
+                let mut min_d = f32::INFINITY;
+                for a in &deployed_allies {
+                    let d = coords_distance(dest, a.pos) as f32;
+                    min_d = min_d.min(d);
+                }
+                if min_d <= 1.0 {
+                    s -= 3.5 * p.anti_crowd_weight;
+                } else if (2.0..=5.0).contains(&min_d) {
+                    s += 1.2 * p.herd_weight;
+                }
+            }
+
+            // Facing toward deployed enemies (or board center)
+            if u.unit_class != UnitClass::Infantry {
+                let aim_target = if !deployed_enemies.is_empty() {
+                    let sx: i32 = deployed_enemies.iter().map(|e| e.pos.x as i32).sum();
+                    let sy: i32 = deployed_enemies.iter().map(|e| e.pos.y as i32).sum();
+                    Coords::new(
+                        (sx / deployed_enemies.len() as i32) as i16,
+                        (sy / deployed_enemies.len() as i32) as i16,
+                    )
+                } else {
+                    center
+                };
+                if is_in_arc(dest, final_facing, aim_target, FiringArc::Forward) {
+                    s += 5.0;
+                } else if is_in_arc(dest, final_facing, aim_target, FiringArc::Rear) {
+                    s -= 5.0;
+                }
+            }
+
+            cands.push((s, vec![best_su, mh_idx, mp_idx]));
+        }
+    }
+    pick_candidate(cands, temperature, rng).unwrap_or_default()
 }
 
 fn fallback_valid_path(tree: &ActionTree) -> Vec<usize> {
@@ -686,15 +883,25 @@ fn choose_movement_path_princess(
 
                 let mut score = 0.0f32;
                 // Modest Pass-1 mobility signal (not double-counting TMM heavily since Pass 2 runs exact GATOR)
-                score += (p.tmm_weight + 0.75 * wounded) * tmm;
-                if woods == 1 {
+                let hover_tmm_bonus = if u.move_mode == GroundMoveMode::Hover { 1.4 } else { 0.0 };
+                score += (p.tmm_weight + hover_tmm_bonus + 0.75 * wounded) * tmm;
+                if u.unit_class == UnitClass::Infantry {
+                    // Infantry get 2x damage in clear open hexes — strongly prize woods/rough cover!
+                    if woods >= 2 {
+                        score += 8.5 * p.cover_weight;
+                    } else if woods == 1 {
+                        score += 6.5 * p.cover_weight;
+                    } else if hex.map(|h| h.rough).unwrap_or(false) {
+                        score += 4.5 * p.cover_weight;
+                    }
+                } else if woods == 1 {
                     score += (2.6 + 1.4 * wounded) * p.cover_weight;
                 } else if woods >= 2 {
                     score += (4.3 + 2.0 * wounded) * p.cover_weight;
                 }
-                if water == 1 && u.heat >= 5 {
+                if water == 1 && u.unit_class.is_mek() && u.heat >= 5 {
                     score += 2.0; // Cool down in depth-1 water when warm
-                } else if water >= 2 {
+                } else if water >= 2 && u.unit_class.is_mek() {
                     score -= 4.5; // Avoid submerging torso weapons
                 }
                 if psr_risk {
@@ -706,10 +913,12 @@ fn choose_movement_path_princess(
                     score -= 11.0;
                 }
 
-                // Jump / run heat discipline
-                let mv_heat = movement_heat(mode, hexes_moved);
-                if u.heat + mv_heat > heat_cap + 3 {
-                    score -= 0.85 * p.heat_tolerance * (u.heat + mv_heat - heat_cap) as f32;
+                // Jump / run heat discipline (Meks only)
+                if u.unit_class.is_mek() {
+                    let mv_heat = movement_heat(mode, hexes_moved);
+                    if u.heat + mv_heat > heat_cap + 3 {
+                        score -= 0.85 * p.heat_tolerance * (u.heat + mv_heat - heat_cap) as f32;
+                    }
                 }
                 // Avoid map edges/corners so we aren't trapped without flanking space
                 let edge_x = dest.x.min(w_i16 - 1 - dest.x) as f32;
@@ -788,12 +997,20 @@ fn choose_movement_path_princess(
                     score += best_range_term;
                     score += elev_bonus / (enemies.len() as f32);
                     score += flank_bonus;
-                    if any_fwd {
-                        score += 3.8;
-                    } else {
-                        score -= 3.5;
+                    if u.unit_class != UnitClass::Infantry {
+                        let turretless_mult =
+                            if u.unit_class == UnitClass::Vehicle && !u.has_turret {
+                                1.65
+                            } else {
+                                1.0
+                            };
+                        if any_fwd {
+                            score += 3.8 * turretless_mult;
+                        } else {
+                            score -= 3.5 * turretless_mult;
+                        }
+                        score -= (6.0 + 3.0 * wounded) * (rear_exposed as f32);
                     }
-                    score -= (6.0 + 3.0 * wounded) * (rear_exposed as f32);
                 }
 
                 unit_leaves.push(MoveLeaf {
@@ -1258,16 +1475,25 @@ fn choose_firing_path_princess(
                             if is_rear {
                                 prio *= 1.30;
                             }
-                            // Cluster crit-seeking bonus against armor-breached targets
+                            // Cluster crit-seeking bonus against armor-breached targets & anti-infantry burst priority
                             let mut crit_mult = 1.0f32;
-                            if exposed {
-                                if let ActionPayload::WeaponAssignTarget { weapon_idx, .. } =
-                                    tree.payloads[nid]
-                                {
-                                    if weapon_idx < u.weapons.len()
-                                        && u.weapons[weapon_idx].kind.spec().is_cluster
-                                    {
+                            if let ActionPayload::WeaponAssignTarget { weapon_idx, .. } =
+                                tree.payloads[nid]
+                            {
+                                if weapon_idx < u.weapons.len() {
+                                    let wm = &u.weapons[weapon_idx];
+                                    if exposed && wm.infantry_weapon.is_none() && wm.kind.spec().is_cluster {
                                         crit_mult = 1.25;
+                                    }
+                                    if ti >= 0
+                                        && (ti as usize) < state.units.len()
+                                        && state.units[ti as usize].unit_class == UnitClass::Infantry
+                                    {
+                                        if wm.infantry_weapon.is_some()
+                                            || wm.kind.is_anti_infantry_burst()
+                                        {
+                                            crit_mult *= 1.80;
+                                        }
                                     }
                                 }
                             }
@@ -1320,6 +1546,9 @@ fn choose_firing_path_princess(
                 });
 
                 let heat_penalty = |proj_end_heat: f32| -> f32 {
+                    if !u.unit_class.is_mek() {
+                        return 0.0;
+                    }
                     let mut pen = 0.0f32;
                     if proj_end_heat >= 5.0 {
                         pen += 0.35 * (proj_end_heat - 4.0);
@@ -1843,6 +2072,9 @@ fn choose_firing_path_legacy(
                 });
 
                 let heat_penalty = |proj_end_heat: f32| -> f32 {
+                    if !u.unit_class.is_mek() {
+                        return 0.0;
+                    }
                     let mut pen = 0.0f32;
                     if proj_end_heat >= 5.0 {
                         pen += 0.35 * (proj_end_heat - 4.0);

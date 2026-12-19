@@ -37,6 +37,8 @@ public class RLActionMask {
         public Integer source_entity_index;
         public Integer path_index;
         public Integer dest_index;
+        public Integer dest_x;
+        public Integer dest_y;
         public Integer dest_facing;
         public Integer mp_used;
         public Integer hexes_moved;
@@ -77,6 +79,9 @@ public class RLActionMask {
         public Boolean is_lrm;
         public Boolean is_srm;
         public Integer rack_size;
+        public Boolean is_infantry_weapon;
+        public Integer infantry_shooters;
+        public Float infantry_dmg_per_trooper;
     }
 
     public static class RLPhysicalMask {

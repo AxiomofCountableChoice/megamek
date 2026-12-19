@@ -4,14 +4,20 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::blk::UnitTemplate;
 use crate::board::{coords_distance, Board};
 use crate::combat::{calc_weapon_to_hit, resolve_firing_batch, roll_psr, WeaponAttackRequest};
 use crate::heat::resolve_heat_phase;
-use crate::movement::{compute_legal_moves, LegalMove};
+use crate::movement::{
+    compute_deployment_options, compute_legal_moves_for_mode, is_hex_prohibited, stacking_allowed,
+    LegalMove,
+};
 use crate::mtf::MechTemplate;
 use crate::physical::{calc_physical_to_hit, resolve_physical_batch, PhysicalAttackRequest};
 use crate::rng::RngSource;
-use crate::types::{Coords, Facing, Location, MoveMode, Phase, PhysicalKind};
+use crate::types::{
+    Coords, Facing, GroundMoveMode, Location, MoveMode, Phase, PhysicalKind, UnitClass,
+};
 use crate::unit::Unit;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +38,11 @@ pub struct PendingPhysicalAttack {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MacroAction {
+    Deploy {
+        unit_id: u32,
+        dest: Coords,
+        final_facing: Facing,
+    },
     Move {
         unit_id: u32,
         dest: Coords,
@@ -147,7 +158,9 @@ pub struct GameState {
 }
 
 impl GameState {
-    /// Create a new match from a `Board` and explicit unit roster, then roll Round 1 initiative.
+    /// Create a new match from a `Board` and explicit unit roster.
+    /// If any unit has `deployed == false`, starts in authentic TW `Phase::Deployment` (`round = 0`);
+    /// otherwise starts immediately in Round 1 Initiative -> `Phase::Movement`.
     pub fn new(
         board: Board,
         board_path: String,
@@ -158,19 +171,27 @@ impl GameState {
     ) -> Self {
         units.sort_by_key(|u| u.id);
         let mut init_bv = [0.0f32; 2];
+        let mut needs_deploy = false;
         for u in &units {
             if u.player < 2 {
                 init_bv[u.player as usize] += u.initial_bv as f32;
+            }
+            if !u.deployed {
+                needs_deploy = true;
             }
         }
         let mut gs = Self {
             board,
             board_path,
             units,
-            round: 1,
+            round: if needs_deploy { 0 } else { 1 },
             max_rounds: max_rounds.max(1),
             turn_counter: 0,
-            phase: Phase::Movement,
+            phase: if needs_deploy {
+                Phase::Deployment
+            } else {
+                Phase::Movement
+            },
             initiative_winner: 0,
             initiative_rolls: [0, 0],
             turn_queue: Vec::new(),
@@ -190,11 +211,99 @@ impl GameState {
             last_step_attacks: Vec::new(),
         };
         let mut boot_reports = Vec::new();
-        gs.start_round(rng, &mut boot_reports);
+        if needs_deploy {
+            gs.start_deployment(rng, &mut boot_reports);
+        } else {
+            gs.start_round(rng, &mut boot_reports);
+        }
         if gs.record_replay {
             gs.push_replay_frame("Game Start".to_string(), boot_reports);
         }
         gs
+    }
+
+    /// Build a Combined-Arms skirmish from generic `UnitTemplate` rosters.
+    /// When `use_deployment_phase == true`, units start undeployed in authentic TW `Phase::Deployment`
+    /// (`START_W` vs `START_E`, 3-hex depth); otherwise pre-places units on legal edge hexes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_combined_skirmish(
+        board: Board,
+        board_path: String,
+        team0: &[(UnitTemplate, String)],
+        team1: &[(UnitTemplate, String)],
+        max_rounds: u16,
+        record_replay: bool,
+        use_deployment_phase: bool,
+        rng: &mut impl RngSource,
+    ) -> Self {
+        let mut units = Vec::with_capacity(team0.len() + team1.len());
+        let w = board.width as i16;
+        let h = board.height as i16;
+        let mut next_id = 1u32;
+
+        for (i, (tpl, path)) in team0.iter().enumerate() {
+            let y = ((h as usize * (i + 1)) / (team0.len() + 1)).min((h - 1) as usize) as i16;
+            let mut u = Unit::from_unit_template(
+                next_id,
+                0,
+                1,
+                tpl,
+                path.clone(),
+                Coords::new(0, y),
+                Facing::new(1),
+                Some(&board),
+            );
+            u.gunnery = 4;
+            u.piloting = 5;
+            if use_deployment_phase {
+                u.deployed = false;
+                u.pos = Coords::new(0, 0);
+                u.elevation = 0;
+            } else {
+                let pos = find_deploy_hex_for_unit(&board, Coords::new(1.min(w - 1), y), &u, &units);
+                u.pos = pos;
+                u.elevation = deploy_elevation(&board, &u, pos);
+                if u.unit_class == UnitClass::Infantry {
+                    u.facing = Facing::new(0);
+                    u.secondary_facing = Facing::new(0);
+                }
+            }
+            units.push(u);
+            next_id += 1;
+        }
+        for (i, (tpl, path)) in team1.iter().enumerate() {
+            let y = ((h as usize * (i + 1)) / (team1.len() + 1)).min((h - 1) as usize) as i16;
+            let mut u = Unit::from_unit_template(
+                next_id,
+                1,
+                2,
+                tpl,
+                path.clone(),
+                Coords::new((w - 1).max(0), y),
+                Facing::new(4),
+                Some(&board),
+            );
+            u.gunnery = 4;
+            u.piloting = 5;
+            if use_deployment_phase {
+                u.deployed = false;
+                u.pos = Coords::new(0, 0);
+                u.elevation = 0;
+            } else {
+                let pos =
+                    find_deploy_hex_for_unit(&board, Coords::new((w - 2).max(0), y), &u, &units);
+                u.pos = pos;
+                u.elevation = deploy_elevation(&board, &u, pos);
+                if u.unit_class == UnitClass::Infantry {
+                    u.facing = Facing::new(0);
+                    u.secondary_facing = Facing::new(0);
+                }
+            }
+            units.push(u);
+            next_id += 1;
+        }
+
+        Self::new(board, board_path, units, max_rounds, record_replay, rng)
     }
 
     /// Convenience builder deploying two lists of `(MechTemplate, mtf_path)` on opposite edges
@@ -296,18 +405,33 @@ impl GameState {
                 continue;
             }
             match self.phase {
+                Phase::Deployment => {
+                    if !u.deployed {
+                        out.push(idx);
+                    }
+                }
                 Phase::Movement => {
-                    if !u.has_moved_phase && !u.is_immobile() {
+                    if u.deployed && !u.has_moved_phase && !u.is_immobile() && u.stunned_turns == 0
+                    {
                         out.push(idx);
                     }
                 }
                 Phase::Firing => {
-                    if !u.has_fired_phase && !u.is_immobile() {
+                    let can_fire = match u.unit_class {
+                        UnitClass::Vehicle => u.stunned_turns == 0 && u.sensor_hits() < 4,
+                        UnitClass::Infantry => u.infantry_shooting_strength() > 0,
+                        UnitClass::BipedMek | UnitClass::QuadMek => !u.is_immobile(),
+                    };
+                    if u.deployed && !u.has_fired_phase && can_fire {
                         out.push(idx);
                     }
                 }
                 Phase::Physical => {
-                    if !u.has_physical_phase && !u.is_immobile() && self.unit_has_any_physical(idx)
+                    if u.deployed
+                        && u.unit_class.is_mek()
+                        && !u.has_physical_phase
+                        && !u.is_immobile()
+                        && self.unit_has_any_physical(idx)
                     {
                         out.push(idx);
                     }
@@ -320,11 +444,11 @@ impl GameState {
 
     pub fn unit_has_any_physical(&self, attacker_idx: usize) -> bool {
         let a = &self.units[attacker_idx];
-        if !a.is_alive() || a.is_immobile() || a.prone {
+        if !a.is_alive() || !a.deployed || !a.unit_class.is_mek() || a.is_immobile() || a.prone {
             return false;
         }
         for t in &self.units {
-            if !t.is_alive() || t.team == a.team {
+            if !t.is_alive() || !t.deployed || t.team == a.team {
                 continue;
             }
             if coords_distance(a.pos, t.pos) != 1 {
@@ -345,26 +469,46 @@ impl GameState {
         false
     }
 
-    /// Legal moves for `units[unit_idx]` in the current board occupancy state.
+    /// Legal moves (or deployment placements during `Phase::Deployment`) for `units[unit_idx]`.
     pub fn legal_moves_for_unit(&self, unit_idx: usize) -> Vec<LegalMove> {
         let u = &self.units[unit_idx];
-        if !u.is_alive() || u.is_immobile() {
+        if !u.is_alive() {
             return Vec::new();
         }
-        let mut enemies = Vec::new();
-        let mut friendlies = Vec::new();
+        let mut enemies_deploy = Vec::new();
+        let mut enemies_move: Vec<(Coords, UnitClass)> = Vec::new();
+        let mut friendlies: Vec<(Coords, UnitClass)> = Vec::new();
         for other in &self.units {
-            if other.id == u.id || !other.is_alive() {
+            if other.id == u.id || !other.is_alive() || !other.deployed {
                 continue;
             }
             if other.team == u.team {
-                friendlies.push(other.pos);
+                friendlies.push((other.pos, other.unit_class));
             } else {
-                enemies.push(other.pos);
+                enemies_deploy.push(other.pos);
+                enemies_move.push((other.pos, other.unit_class));
             }
         }
-        compute_legal_moves(
+        if self.phase == Phase::Deployment {
+            if u.deployed {
+                return Vec::new();
+            }
+            return compute_deployment_options(
+                &self.board,
+                u.unit_class,
+                u.move_mode,
+                u.player,
+                &friendlies,
+                &enemies_deploy,
+            );
+        }
+        if !u.deployed || u.is_immobile() || u.stunned_turns > 0 {
+            return Vec::new();
+        }
+        compute_legal_moves_for_mode(
             &self.board,
+            u.unit_class,
+            u.move_mode,
             u.pos,
             u.facing,
             u.prone,
@@ -372,9 +516,9 @@ impl GameState {
             u.effective_run_mp(),
             u.effective_jump_mp(),
             u.effective_torso_jump_mp(),
-            &enemies,
+            &enemies_move,
             &friendlies,
-            false,
+            true,
         )
     }
 
@@ -417,6 +561,26 @@ impl GameState {
         queue
     }
 
+    fn start_deployment(&mut self, rng: &mut impl RngSource, reports: &mut Vec<String>) {
+        if self.check_victory(reports) {
+            return;
+        }
+        loop {
+            let r0 = rng.d6_2();
+            let r1 = rng.d6_2();
+            if r0 != r1 {
+                self.initiative_rolls = [r0, r1];
+                self.initiative_winner = if r0 > r1 { 0 } else { 1 };
+                break;
+            }
+        }
+        reports.push(format!(
+            "=== Deployment Phase === Initiative: P0 rolled {}, P1 rolled {} -> Player {} deploys second.",
+            self.initiative_rolls[0], self.initiative_rolls[1], self.initiative_winner
+        ));
+        self.enter_phase(Phase::Deployment, rng, reports);
+    }
+
     fn start_round(&mut self, rng: &mut impl RngSource, reports: &mut Vec<String>) {
         // Check if victory already triggered before rolling initiative
         if self.check_victory(reports) {
@@ -449,7 +613,7 @@ impl GameState {
         }
 
         match phase {
-            Phase::Movement | Phase::Firing | Phase::Physical => {
+            Phase::Deployment | Phase::Movement | Phase::Firing | Phase::Physical => {
                 let c0 = self.eligible_unit_indices(0).len();
                 let c1 = self.eligible_unit_indices(1).len();
                 self.turn_queue = self.build_turn_queue([c0, c1]);
@@ -487,6 +651,10 @@ impl GameState {
 
     fn finish_current_phase(&mut self, rng: &mut impl RngSource, reports: &mut Vec<String>) {
         match self.phase {
+            Phase::Deployment => {
+                self.round = 1;
+                self.start_round(rng, reports);
+            }
             Phase::Movement => {
                 self.enter_phase(Phase::Firing, rng, reports);
             }
@@ -618,6 +786,49 @@ impl GameState {
         let action_summary: String;
 
         match action {
+            MacroAction::Deploy {
+                unit_id,
+                dest,
+                final_facing,
+            } => {
+                if self.phase != Phase::Deployment {
+                    return Err("Deploy action outside Deployment phase".to_string());
+                }
+                let ui = self
+                    .unit_index(unit_id)
+                    .ok_or_else(|| format!("Unknown unit_id {unit_id}"))?;
+                if self.units[ui].player != self.active_player {
+                    return Err("Unit does not belong to active player".to_string());
+                }
+                if self.units[ui].deployed {
+                    return Err("Unit already deployed".to_string());
+                }
+                if self.board.get(dest).is_none() {
+                    return Err(format!("Deploy hex ({},{}) off board", dest.x, dest.y));
+                }
+                let elev = deploy_elevation(&self.board, &self.units[ui], dest);
+                let unit = &mut self.units[ui];
+                let eff_facing = if unit.unit_class == UnitClass::Infantry {
+                    Facing::new(0)
+                } else {
+                    final_facing
+                };
+                unit.pos = dest;
+                unit.facing = eff_facing;
+                unit.secondary_facing = eff_facing;
+                unit.elevation = elev;
+                unit.deployed = true;
+
+                action_summary = format!(
+                    "{} DEPLOY -> ({},{}) f={}",
+                    unit.short_name,
+                    dest.x,
+                    dest.y,
+                    eff_facing.as_u8()
+                );
+                reports.push(action_summary.clone());
+            }
+
             MacroAction::Move {
                 unit_id,
                 dest,
@@ -648,43 +859,77 @@ impl GameState {
                     .ok_or_else(|| format!("Destination hex ({},{}) off board", dest.x, dest.y))?;
                 let dest_water = dest_hex.water;
                 let dest_woods = dest_hex.woods;
+                let dest_elev = deploy_elevation(&self.board, &self.units[ui], dest);
 
                 let unit = &mut self.units[ui];
                 unit.has_moved_phase = true;
                 unit.moved_this_round = mode;
                 unit.mp_used = mp_used;
 
-                // If standing up from prone, roll stand-up PSR first!
+                // If standing up from prone, roll stand-up PSR (Quad with all 4 legs stands free!)
                 let mut fell_standing = false;
-                if was_prone && !ends_prone {
+                if was_prone && !ends_prone && unit.unit_class.is_mek() {
                     unit.prone = false;
-                    let stood = roll_psr(&self.board, unit, 0, "standing up", rng, &mut reports);
-                    if !stood {
-                        fell_standing = true;
-                        unit.hexes_moved = 0;
+                    let needs_roll = unit.unit_class != UnitClass::QuadMek
+                        || unit.destroyed_leg_count() > 0;
+                    if needs_roll {
+                        let stood =
+                            roll_psr(&self.board, unit, 0, "standing up", rng, &mut reports);
+                        if !stood {
+                            fell_standing = true;
+                            unit.hexes_moved = 0;
+                        }
                     }
                 }
 
                 if !fell_standing {
-                    unit.pos = dest;
-                    unit.facing = final_facing;
-                    unit.secondary_facing = final_facing;
-                    unit.elevation = if dest_water > 0 {
-                        -(dest_water as i32)
+                    let eff_facing = if unit.unit_class == UnitClass::Infantry {
+                        Facing::new(0)
                     } else {
-                        0
+                        final_facing
                     };
-                    unit.prone = ends_prone;
+                    let facing_delta = unit.facing.signed_diff(eff_facing);
+                    unit.pos = dest;
+                    unit.facing = eff_facing;
+                    if unit.unit_class == UnitClass::Vehicle && unit.turret_locked {
+                        // Locked turret rotates rigidly with the hull!
+                        unit.secondary_facing = unit.secondary_facing.rotate(facing_delta);
+                    } else {
+                        unit.secondary_facing = eff_facing;
+                    }
+                    unit.elevation = dest_elev;
+                    unit.prone = ends_prone && unit.unit_class.is_mek();
                     unit.hexes_moved = hexes_moved;
 
-                    // Terrain PSR checks (entering water or jumping into heavy woods)
-                    if psr_risk && !unit.prone && unit.is_alive() {
+                    // Terrain PSR checks (Meks entering water or jumping into heavy woods)
+                    if psr_risk && !unit.prone && unit.is_alive() && unit.unit_class.is_mek() {
                         if dest_water == 1 {
-                            roll_psr(&self.board, unit, -1, "entering depth-1 water", rng, &mut reports);
+                            roll_psr(
+                                &self.board,
+                                unit,
+                                -1,
+                                "entering depth-1 water",
+                                rng,
+                                &mut reports,
+                            );
                         } else if dest_water >= 2 {
-                            roll_psr(&self.board, unit, 0, "entering depth-2 water", rng, &mut reports);
+                            roll_psr(
+                                &self.board,
+                                unit,
+                                0,
+                                "entering depth-2 water",
+                                rng,
+                                &mut reports,
+                            );
                         } else if mode == MoveMode::Jump && dest_woods >= 2 {
-                            roll_psr(&self.board, unit, 0, "jumping into heavy woods", rng, &mut reports);
+                            roll_psr(
+                                &self.board,
+                                unit,
+                                0,
+                                "jumping into heavy woods",
+                                rng,
+                                &mut reports,
+                            );
                         }
                     }
                 }
@@ -721,12 +966,27 @@ impl GameState {
                     return Err("Unit already declared firing this phase".to_string());
                 }
 
-                let clamped_twist = if self.units[ui].prone {
-                    0
-                } else {
-                    torso_twist.clamp(-1, 1)
+                let clamped_twist = match self.units[ui].unit_class {
+                    UnitClass::BipedMek => {
+                        if self.units[ui].prone {
+                            0
+                        } else {
+                            torso_twist.clamp(-1, 1)
+                        }
+                    }
+                    UnitClass::Vehicle => {
+                        if self.units[ui].can_change_secondary_facing() {
+                            torso_twist.clamp(-2, 3)
+                        } else {
+                            0
+                        }
+                    }
+                    UnitClass::QuadMek | UnitClass::Infantry => 0,
                 };
-                self.units[ui].secondary_facing = self.units[ui].facing.rotate(clamped_twist);
+                if self.units[ui].can_change_secondary_facing() {
+                    self.units[ui].secondary_facing =
+                        self.units[ui].facing.rotate(clamped_twist);
+                }
                 if flip_arms && self.units[ui].can_flip_arms() {
                     self.units[ui].arms_flipped = true;
                 }
@@ -830,6 +1090,16 @@ impl GameState {
                     return Err("Unit does not belong to active player".to_string());
                 }
                 match self.phase {
+                    Phase::Deployment => {
+                        let fallback = self.legal_moves_for_unit(ui).into_iter().next();
+                        if let Some(m) = fallback {
+                            self.units[ui].pos = m.dest;
+                            self.units[ui].facing = m.final_facing;
+                            self.units[ui].secondary_facing = m.final_facing;
+                            self.units[ui].elevation = deploy_elevation(&self.board, &self.units[ui], m.dest);
+                        }
+                        self.units[ui].deployed = true;
+                    }
                     Phase::Movement => self.units[ui].has_moved_phase = true,
                     Phase::Firing => self.units[ui].has_fired_phase = true,
                     Phase::Physical => self.units[ui].has_physical_phase = true,
@@ -935,6 +1205,55 @@ impl GameState {
             reports,
         });
     }
+}
+
+fn deploy_elevation(board: &Board, unit: &Unit, pos: Coords) -> i32 {
+    if unit.move_mode == GroundMoveMode::Hover || unit.unit_class == UnitClass::Infantry {
+        return 0;
+    }
+    board
+        .get(pos)
+        .map(|h| if h.water > 0 { -(h.water as i32) } else { 0 })
+        .unwrap_or(0)
+}
+
+fn find_deploy_hex_for_unit(board: &Board, desired: Coords, unit: &Unit, existing: &[Unit]) -> Coords {
+    let friendlies: Vec<(Coords, UnitClass)> = existing
+        .iter()
+        .filter(|u| u.team == unit.team && u.deployed)
+        .map(|u| (u.pos, u.unit_class))
+        .collect();
+    let enemies: Vec<Coords> = existing
+        .iter()
+        .filter(|u| u.team != unit.team && u.deployed)
+        .map(|u| u.pos)
+        .collect();
+    let is_ok = |c: Coords| {
+        board.get(c).is_some()
+            && !is_hex_prohibited(board, unit.move_mode, c)
+            && stacking_allowed(unit.unit_class, c, &friendlies, &enemies)
+            && (unit.move_mode == GroundMoveMode::Hover
+                || board.get(c).map(|h| h.water < 2).unwrap_or(false))
+    };
+    if is_ok(desired) {
+        return desired;
+    }
+    let w = board.width as i16;
+    let h = board.height as i16;
+    for r in 1..=8i16 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let c = Coords::new(
+                    (desired.x + dx).clamp(0, w - 1),
+                    (desired.y + dy).clamp(0, h - 1),
+                );
+                if is_ok(c) {
+                    return c;
+                }
+            }
+        }
+    }
+    desired
 }
 
 fn find_deploy_hex(board: &Board, desired: Coords, existing: &[Unit]) -> Coords {

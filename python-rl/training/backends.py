@@ -133,6 +133,7 @@ class MatchSpec:
     p2_mechs: List[str]
     princess_profile: str = "DEFAULT"
     princess_skill: Optional[str] = None
+    use_deployment: bool = False
 
 
 @dataclass
@@ -166,13 +167,55 @@ def build_match_schedule(
     princess_suite: Optional[str] = None,
     princess_skill: Optional[str] = None,
     start_match: int = 0,
+    use_deployment: bool = False,
 ) -> List[MatchSpec]:
-    """Build mirrored, BV-balanced official `16x17` board match schedules for `1v1..5v5`."""
+    """Build mirrored, BV-balanced official `16x17` board match schedules for `1v1..6v6` (pure-Mech or Combined Arms)."""
     boards, mechs = default_training_assets(preset)
-    assert len(mechs) >= 2 * team_size, f"Preset '{preset}' needs >= {2 * team_size} mechs, has {len(mechs)}"
+    assert len(mechs) >= 2 * team_size, f"Preset '{preset}' needs >= {2 * team_size} units, has {len(mechs)}"
 
     pairs: List[Tuple[List[str], List[str]]] = []
-    if team_size == 1:
+    if preset == "combined_arms" and len(mechs) >= 32:
+        # Indices: 0..11 Biped, 12..13 Quad (Goliath, Scorpion), 14..25 Vehicles, 26..31 Infantry
+        if team_size == 2:
+            pairs = [
+                ([mechs[0], mechs[14]], [mechs[1], mechs[15]]),       # HBK+Manticore vs CN9+Demolisher
+                ([mechs[12], mechs[16]], [mechs[5], mechs[21]]),      # Goliath+Bulldog vs CPLT+Hetzer
+                ([mechs[13], mechs[24]], [mechs[2], mechs[25]]),      # ScorpionQuad+Pegasus vs WVR+Saladin
+                ([mechs[7], mechs[26]], [mechs[9], mechs[27]]),       # WHM+FootRifle vs TDR+FootLaser
+            ]
+        elif team_size == 3:
+            pairs = [
+                ([mechs[7], mechs[14], mechs[30]], [mechs[5], mechs[15], mechs[29]]),
+                ([mechs[12], mechs[16], mechs[26]], [mechs[9], mechs[21], mechs[27]]),
+                ([mechs[13], mechs[24], mechs[28]], [mechs[2], mechs[25], mechs[31]]),
+                ([mechs[4], mechs[19], mechs[22]], [mechs[8], mechs[20], mechs[23]]),
+            ]
+        elif team_size == 4:
+            pairs = [
+                ([mechs[7], mechs[10], mechs[14], mechs[30]], [mechs[5], mechs[2], mechs[15], mechs[29]]),
+                ([mechs[12], mechs[1], mechs[16], mechs[26]], [mechs[9], mechs[13], mechs[21], mechs[27]]),
+                ([mechs[4], mechs[19], mechs[25], mechs[6]], [mechs[8], mechs[20], mechs[24], mechs[11]]),
+                ([mechs[9], mechs[18], mechs[22], mechs[28]], [mechs[5], mechs[14], mechs[23], mechs[31]]),
+                ([mechs[12], mechs[0], mechs[15], mechs[17]], [mechs[4], mechs[3], mechs[18], mechs[17]]),
+                ([mechs[13], mechs[2], mechs[25], mechs[30]], [mechs[0], mechs[3], mechs[16], mechs[28]]),
+            ]
+        elif team_size == 5:
+            pairs = [
+                ([mechs[7], mechs[10], mechs[14], mechs[24], mechs[30]], [mechs[5], mechs[2], mechs[15], mechs[25], mechs[29]]),
+                ([mechs[12], mechs[1], mechs[18], mechs[16], mechs[26]], [mechs[9], mechs[13], mechs[19], mechs[21], mechs[27]]),
+                ([mechs[8], mechs[0], mechs[20], mechs[22], mechs[28]], [mechs[4], mechs[3], mechs[14], mechs[23], mechs[31]]),
+                ([mechs[12], mechs[6], mechs[15], mechs[24], mechs[27]], [mechs[5], mechs[11], mechs[18], mechs[25], mechs[26]]),
+                ([mechs[9], mechs[13], mechs[19], mechs[16], mechs[31]], [mechs[7], mechs[1], mechs[20], mechs[21], mechs[28]]),
+                ([mechs[4], mechs[2], mechs[16], mechs[23], mechs[29]], [mechs[8], mechs[11], mechs[21], mechs[22], mechs[30]]),
+            ]
+        else:  # 6v6 Combined Arms
+            pairs = [
+                ([mechs[7], mechs[10], mechs[14], mechs[24], mechs[28], mechs[30]], [mechs[5], mechs[2], mechs[15], mechs[25], mechs[29], mechs[31]]),
+                ([mechs[12], mechs[1], mechs[18], mechs[16], mechs[26], mechs[30]], [mechs[9], mechs[13], mechs[19], mechs[21], mechs[27], mechs[28]]),
+                ([mechs[8], mechs[0], mechs[20], mechs[22], mechs[17], mechs[26]], [mechs[4], mechs[3], mechs[14], mechs[23], mechs[17], mechs[27]]),
+                ([mechs[12], mechs[6], mechs[15], mechs[19], mechs[24], mechs[31]], [mechs[5], mechs[11], mechs[18], mechs[20], mechs[25], mechs[29]]),
+            ]
+    elif team_size == 1:
         pairs = [
             ([mechs[0]], [mechs[1]]),
             ([mechs[2]], [mechs[3]]),
@@ -255,6 +298,7 @@ def build_match_schedule(
                 p2_mechs=p2,
                 princess_profile=profile,
                 princess_skill=princess_skill,
+                use_deployment=bool(use_deployment),
             )
         )
     return schedule
@@ -317,6 +361,8 @@ class RustSimBackend:
         psi_max_pool: int = 64,
         seed: int = 42,
         max_rounds: int = 30,
+        use_deployment: bool = False,
+        force_mix: str = "uniform",
     ) -> None:
         import rust_sim  # type: ignore
 
@@ -336,6 +382,8 @@ class RustSimBackend:
             seed=int(seed),
             max_rounds=int(max_rounds),
             team_sizes=list(team_sizes) if team_sizes else None,
+            use_deployment=bool(use_deployment),
+            force_mix=str(force_mix),
         )
         self.vec.set_bot_profile(bot_profile)
         self.vec.set_shaping_weights(float(bv_weight), float(kill_weight))
@@ -545,6 +593,8 @@ class MegaMekSocketBackend:
         ]
         if spec.princess_skill:
             cmd.extend(["-p2Skill", spec.princess_skill])
+        if spec.use_deployment:
+            cmd.append("-useDeployment")
         if spec.board_path:
             cmd.extend(["-board", spec.board_path])
         else:

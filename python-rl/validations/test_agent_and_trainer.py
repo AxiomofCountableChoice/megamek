@@ -74,25 +74,25 @@ def fast_assets():
 
 
 def _collect_multiphase_rust_obs(board_paths, mech_paths, target_count=24):
-    """Collect real Movement, Firing (with DECLARE_FIRE + multi-weapon slots), and Physical obs from rust_sim."""
+    """Collect real Movement (1), Firing (2, with DECLARE_FIRE + multi-weapon slots), and Physical (3) obs."""
     vec = rust_sim.VecBattleTechEnv(
         8, board_paths, mech_paths, team_size=2, seed=314, max_rounds=15
     )
     obs_list = vec.reset_all()
-    by_phase = {0: [], 1: [], 2: []}
+    by_phase = {1: [], 2: [], 3: []}
     for _ in range(120):
         paths = vec.bot_action_paths(0.05)
         for o, p in zip(obs_list, paths):
             ph = int(o["phase"])
             if ph in by_phase and len(by_phase[ph]) < target_count:
-                if ph == 1 and len(p) <= 3 and len(by_phase[1]) >= 4:
+                if ph == 2 and len(p) <= 3 and len(by_phase[2]) >= 4:
                     continue
                 by_phase[ph].append((o, list(p)))
         obs_list, _, _, _ = vec.step_batch(paths)
-        if len(by_phase[0]) >= 8 and len(by_phase[1]) >= 8:
+        if len(by_phase[1]) >= 8 and len(by_phase[2]) >= 8:
             break
-    samples = by_phase[0][:8] + by_phase[1][:8] + by_phase[2][:4]
-    assert len(by_phase[0]) >= 4 and len(by_phase[1]) >= 4
+    samples = by_phase[1][:8] + by_phase[2][:8] + by_phase[3][:4]
+    assert len(by_phase[1]) >= 4 and len(by_phase[2]) >= 4
     return samples
 
 
@@ -112,8 +112,8 @@ def test_collate_rust_obs_batch_matches_pyg_batch(fast_assets):
         assert torch.equal(fast_batch[nt].batch, pyg_batch[nt].batch), f"{nt}.batch mismatch"
         assert torch.equal(fast_batch[nt].ptr, pyg_batch[nt].ptr), f"{nt}.ptr mismatch"
     assert fast_batch["hex"].x.shape[1] == 16
-    assert fast_batch["unit"].x.shape[1] == 89
-    assert fast_batch["weapon"].x.shape[1] == 21
+    assert fast_batch["unit"].x.shape[1] == 99
+    assert fast_batch["weapon"].x.shape[1] == 23
     assert fast_batch.global_context.shape[1] == 12
     assert fast_batch["action"].x.shape[1] == 18
     for et, exp_d in (
@@ -142,7 +142,7 @@ def test_declare_fire_action_tree_structure(fast_assets):
     """Verify Firing Phase tree branches cleanly: SELECT_UNIT -> {HOLD_FIRE, DECLARE_FIRE} -> TORSO_TWIST."""
     boards, mechs = fast_assets
     samples = _collect_multiphase_rust_obs(boards, mechs)
-    firing_samples = [(o, p) for o, p in samples if int(o["phase"]) == 1]
+    firing_samples = [(o, p) for o, p in samples if int(o["phase"]) == 2]
     assert firing_samples
 
     found_declare = False
@@ -229,7 +229,7 @@ def test_3slot_action_mlp_binds_unit_target_and_weapon_jointly(fast_assets):
     boards, mechs = fast_assets
     samples = _collect_multiphase_rust_obs(boards, mechs)
     fire_obs = next(
-        o for o, _ in samples if int(o["phase"]) == 1 and (o["action_type"] == 5).any()
+        o for o, _ in samples if int(o["phase"]) == 2 and (o["action_type"] == 5).any()
     )
     g = obs_to_heterodata(fire_obs, device=DEVICE)
 
@@ -364,7 +364,7 @@ def test_prefix_radon_nikodym_macro_entropy_exact_gradient(fast_assets):
     all_paths = None
     for _ in range(150):
         for o in obs_list:
-            if int(o["phase"]) == 1 and (o["action_type"] == StateParser.ACTION_DECLARE_FIRE).any():
+            if int(o["phase"]) == 2 and (o["action_type"] == StateParser.ACTION_DECLARE_FIRE).any():
                 enum_p = _enumerate_terminal_paths(o, limit=256)
                 if enum_p is not None and 4 <= len(enum_p) <= 256:
                     lens = [len(p) for p in enum_p]
@@ -555,7 +555,7 @@ def test_rust_bot_beats_random_zero_sum_kill_and_psi(fast_assets):
     vec5 = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=5, seed=999, max_rounds=10)
     vec5.set_bot_profile("hard_tactical")
     obs5 = vec5.reset_all()
-    assert len(obs5) == 4 and obs5[0]["unit_x"].shape == (10, 89)
+    assert len(obs5) == 4 and obs5[0]["unit_x"].shape == (10, 99)
     assert float(obs5[0]["hex_x"][:, :2].min()) >= -1.0001 and float(obs5[0]["hex_x"][:, :2].max()) <= 1.0001
     vec5.step_batch(vec5.bot_action_paths(0.05))
 

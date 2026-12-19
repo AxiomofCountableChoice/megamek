@@ -1,6 +1,7 @@
 //! rust_sim: Verified 3025 IntroTech Classic BattleTech Simulator (`schema/state_schema.json`).
 
 pub mod action_tree;
+pub mod blk;
 pub mod board;
 pub mod bot;
 pub mod bv;

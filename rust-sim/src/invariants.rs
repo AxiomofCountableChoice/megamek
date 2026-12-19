@@ -1,20 +1,22 @@
 //! Layer 1 Runtime State & ActionTree Invariant Checker + 10,000-step Property-Based Fuzz Suite.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::action_tree::{
     build_graph_and_action_tree, ActionTree, CachedBoardGraph, StateGraph, ACTION_FEAT_DIM,
     HEX_FEAT_DIM, UNIT_FEAT_DIM, WEAPON_FEAT_DIM,
 };
 use crate::state::GameState;
-use crate::types::{Coords, Location};
+use crate::types::{Coords, Location, UnitClass};
 
 /// Exhaustively verify every physical, numerical, and ActionTree invariant on `state`.
 pub fn verify_game_invariants(
     state: &GameState,
     cached_board: &CachedBoardGraph,
 ) -> Result<(StateGraph, ActionTree), String> {
-    let mut occupied: HashSet<Coords> = HashSet::new();
+    // Track per-hex occupancy by (player, unit_class) for exact MegaMek combined-arms stacking rules:
+    // max 2 friendly units per hex, max 1 Mek per hex, zero enemy co-occupancy.
+    let mut occupied: HashMap<Coords, Vec<(u8, UnitClass)>> = HashMap::new();
 
     for u in &state.units {
         if u.heat < 0 {
@@ -56,23 +58,47 @@ pub fn verify_game_invariants(
                 ));
             }
         }
-        if u.is_alive() {
+        if u.is_alive() && u.deployed {
             if state.board.get(u.pos).is_none() {
                 return Err(format!(
                     "Alive unit {} off board at ({},{})",
                     u.id, u.pos.x, u.pos.y
                 ));
             }
-            if !occupied.insert(u.pos) {
+            // Exact TW p. 57 / Compute.java:683-720 stacking invariant:
+            // max 1 Mek total per hex, max 2 units per player per hex, max 4 units total per hex.
+            let entry = occupied.entry(u.pos).or_default();
+            let mut same_player_cnt = 0usize;
+            for &(other_p, other_cls) in entry.iter() {
+                if u.unit_class.is_mek() && other_cls.is_mek() {
+                    return Err(format!(
+                        "Stacking violation: two Meks at ({},{})",
+                        u.pos.x, u.pos.y
+                    ));
+                }
+                if other_p == u.player {
+                    same_player_cnt += 1;
+                }
+            }
+            if same_player_cnt >= 2 {
                 return Err(format!(
-                    "Stacking violation: two alive units at ({},{})",
+                    "Stacking violation: >2 friendly units at ({},{})",
                     u.pos.x, u.pos.y
                 ));
             }
-            if u.location_destroyed[Location::CenterTorso.idx()]
-                || u.location_destroyed[Location::Head.idx()]
-                || u.engine_hits() >= 3
-                || u.pilot_hits >= 6
+            if entry.len() >= 4 {
+                return Err(format!(
+                    "Stacking violation: >4 total units at ({},{})",
+                    u.pos.x, u.pos.y
+                ));
+            }
+            entry.push((u.player, u.unit_class));
+
+            if u.unit_class.is_mek()
+                && (u.location_destroyed[Location::CenterTorso.idx()]
+                    || u.location_destroyed[Location::Head.idx()]
+                    || u.engine_hits() >= 3
+                    || u.pilot_hits >= 6)
             {
                 return Err(format!("Unit {} should be destroyed but is_alive()", u.id));
             }
@@ -254,6 +280,98 @@ mod tests {
             }
             ep += 1;
         }
+    }
+
+    #[test]
+    fn test_combined_arms_deployment_and_combat_invariants() {
+        use crate::blk::{parse_blk_str, UnitTemplate};
+
+        let m_biped = UnitTemplate::Mek(synthetic_mech("Wolverine", 5, 5));
+        let quad_mtf = "\
+chassis:Scorpion\nmodel:SCP-1N\nConfig:Quad\ntechbase:Inner Sphere\nrules level:1\n\
+mass:55\nengine:330 Fusion Engine\nstructure:IS Standard\nheat sinks:10 Single\n\
+walk mp:6\njump mp:0\narmor:Standard\n\
+FLL armor:14\nFRL armor:14\nLT armor:16\nRT armor:16\nCT armor:18\nHD armor:9\n\
+RLL armor:14\nRRL armor:14\nRTL armor:5\nRTR armor:5\nRTC armor:7\n\
+Front Left Leg:\nHip\nUpper Leg Actuator\nLower Leg Actuator\nFoot Actuator\n-Empty-\n-Empty-\n\
+Front Right Leg:\nHip\nUpper Leg Actuator\nLower Leg Actuator\nFoot Actuator\n-Empty-\n-Empty-\n\
+Left Torso:\nSRM 6\nSRM 6\nIS Ammo SRM-6\n-Empty-\n\
+Right Torso:\nPPC\nPPC\nPPC\n-Empty-\n\
+Center Torso:\nFusion Engine\nFusion Engine\nFusion Engine\nGyro\nGyro\nGyro\nGyro\nFusion Engine\nFusion Engine\nFusion Engine\n-Empty-\n-Empty-\n\
+Head:\nLife Support\nSensors\nCockpit\n-Empty-\nSensors\nLife Support\n\
+Rear Left Leg:\nHip\nUpper Leg Actuator\nLower Leg Actuator\nFoot Actuator\n-Empty-\n-Empty-\n\
+Rear Right Leg:\nHip\nUpper Leg Actuator\nLower Leg Actuator\nFoot Actuator\n-Empty-\n-Empty-\n";
+        let m_quad = UnitTemplate::Mek(MechTemplate::parse_str(quad_mtf).expect("quad mtf"));
+
+        let tank_blk = "\
+<UnitType>\nTank\n</UnitType>\n<Name>\nManticore\n</Name>\n<type>\nIS Level 1\n</type>\n\
+<motion_type>\nTracked\n</motion_type>\n<cruiseMP>\n4\n</cruiseMP>\n<tonnage>\n60.0\n</tonnage>\n\
+<armor>\n42\n33\n33\n26\n42\n</armor>\n\
+<Body Equipment>\nIS Ammo LRM-10\nIS Ammo SRM-6\n</Body Equipment>\n\
+<Front Equipment>\nMedium Laser\n</Front Equipment>\n\
+<Turret Equipment>\nPPC\nLRM 10\nSRM 6\n</Turret Equipment>\n";
+        let m_tank = parse_blk_str(tank_blk).expect("tank blk");
+
+        let hover_blk = "\
+<UnitType>\nTank\n</UnitType>\n<Name>\nSaladin\n</Name>\n<type>\nIS Level 1\n</type>\n\
+<motion_type>\nHover\n</motion_type>\n<cruiseMP>\n8\n</cruiseMP>\n<engine_type>\n1\n</engine_type>\n\
+<tonnage>\n35.0\n</tonnage>\n<armor>\n17\n5\n5\n5\n</armor>\n\
+<Body Equipment>\nIS Ammo AC/20\n</Body Equipment>\n\
+<Front Equipment>\nAutocannon/20\n</Front Equipment>\n";
+        let m_hover = parse_blk_str(hover_blk).expect("hover blk");
+
+        let inf_blk = "\
+<UnitType>\nInfantry\n</UnitType>\n<Name>\nMotorized Platoon\n</Name>\n<Model>\n(SRM)\n</Model>\n\
+<motion_type>\nMotorized\n</motion_type>\n<squad_size>\n6\n</squad_size>\n<squadn>\n4\n</squadn>\n\
+<secondn>\n2\n</secondn>\n<Primary>\nInfantryAssaultRifle\n</Primary>\n<Secondary>\nInfantryHeavySRM\n</Secondary>\n";
+        let m_inf = parse_blk_str(inf_blk).expect("inf blk");
+
+        let board = make_varied_board(777);
+        let cached = CachedBoardGraph::from_board(&board);
+        let mut rng = FastRng::from_seed(999);
+        let t0 = vec![
+            (m_biped.clone(), "biped.mtf".into()),
+            (m_quad.clone(), "quad.mtf".into()),
+            (m_tank.clone(), "tank.blk".into()),
+            (m_inf.clone(), "inf.blk".into()),
+        ];
+        let t1 = vec![
+            (m_biped, "biped.mtf".into()),
+            (m_hover, "hover.blk".into()),
+            (m_tank, "tank.blk".into()),
+            (m_inf, "inf.blk".into()),
+        ];
+        let mut state = GameState::new_combined_skirmish(
+            board,
+            "ca_test".into(),
+            &t0,
+            &t1,
+            20,
+            false,
+            true, // Start in real Phase::Deployment!
+            &mut rng,
+        );
+        assert_eq!(state.phase, crate::types::Phase::Deployment);
+        let mut saw_deployment = false;
+        let mut saw_movement = false;
+        for step in 0..400 {
+            if state.done {
+                break;
+            }
+            if state.phase == crate::types::Phase::Deployment {
+                saw_deployment = true;
+            }
+            if state.phase == crate::types::Phase::Movement {
+                saw_movement = true;
+            }
+            let (_g, tree) = verify_game_invariants(&state, &cached)
+                .unwrap_or_else(|e| panic!("Combined-arms invariant failed at step {step}: {e}"));
+            let path = crate::bot::choose_bot_action_path(&state, &tree, &mut rng, 0.0);
+            let act = tree.decode_path(&path).unwrap();
+            let out = state.apply_macro_action(act, &mut rng).unwrap();
+            assert!((out.rewards[0] + out.rewards[1]).abs() < 1e-6);
+        }
+        assert!(saw_deployment && saw_movement);
     }
 
     proptest! {

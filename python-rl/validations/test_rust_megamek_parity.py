@@ -1330,3 +1330,188 @@ def test_env_schema_contract_and_replay_export(assets, tmp_path: Path):
         assert rews.shape == (8, 2)
         assert np.all(np.abs(rews[:, 0] + rews[:, 1]) < 1e-5)
 
+
+# ---------------------------------------------------------------------------
+# Track B Combined-Arms Layer 2 Oracle & Layer 3 Deployment/Combat Parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.oracle
+@pytest.mark.skipif(not _has_rust_sim_rules(), reason="rust_sim not compiled")
+def test_oracle_combined_arms_all_32_units_bv_weight_and_mp_parity(oracle: OracleClient):
+    """Layer 2: Exact BV (Δ=0), weight, and MP parity across all 32 TRO 3025 Combined-Arms units."""
+    import rust_sim  # type: ignore
+    from training.common import default_training_assets
+
+    _, units = default_training_assets("combined_arms")
+    assert len(units) == 32
+    for u in units:
+        jo = oracle.request({"cmd": "parse_unit", "path": str(Path(u).resolve())})
+        assert jo.get("ok"), f"Oracle parse_unit failed for {u}: {jo}"
+        ro_wrap = json.loads(rust_sim.parse_unit_json(u))
+        kind, ro = next(iter(ro_wrap.items()))
+        assert ro["initial_bv"] == jo["bv"], (
+            f"BV mismatch on {Path(u).name}: rust={ro['initial_bv']} vs java={jo['bv']}"
+        )
+        rw = float(ro.get("weight_tons", ro.get("weight")))
+        jw = float(jo["weight"])
+        assert abs(rw - jw) < 1e-4, f"Weight mismatch on {Path(u).name}: rust={rw} vs java={jw}"
+        if kind == "Vehicle":
+            assert ro["cruise_mp"] == jo["eff_walk_mp"], f"Cruise MP mismatch on {Path(u).name}"
+            assert ro["flank_mp"] == jo["eff_run_mp"], f"Flank MP mismatch on {Path(u).name}"
+        else:
+            assert ro["walk_mp"] == jo["eff_walk_mp"], f"Walk MP mismatch on {Path(u).name}"
+            assert ro["jump_mp"] == jo["eff_jump_mp"], f"Jump MP mismatch on {Path(u).name}"
+
+
+@pytest.mark.oracle
+@pytest.mark.skipif(not _has_rust_sim_rules(), reason="rust_sim not compiled")
+def test_oracle_combined_arms_combat_and_deployment_parity(oracle: OracleClient, assets):
+    """Layer 2: Exact Tank stabilizer/turret-lock/sensor & Infantry GATOR + Deployment parity."""
+    import rust_sim  # type: ignore
+    from training.common import default_training_assets
+
+    _, units = default_training_assets("combined_arms")
+    by_sub = lambda s: next(u for u in units if s in u)
+    bpath = str(assets["grassland_3"])
+
+    # 1. Tank moving + stabilizer hit (doubles attacker movement mod) + sensor hit (+1) vs Tank & Infantry
+    manticore = by_sub("Manticore")
+    infantry = by_sub("Foot Platoon (Rifle)")
+    jump_srm = by_sub("Jump Platoon (SRM)")
+    hetzer = by_sub("Hetzer")
+    goliath = by_sub("Goliath")
+
+    manticore_spec = oracle.request({"cmd": "parse_unit", "path": str(Path(manticore).resolve())})
+    manticore_eqs = [w["eq_num"] for w in manticore_spec["weapons"]]
+
+    for moved_str, stab_hit in [("MOVE_NONE", True), ("MOVE_WALK", True), ("MOVE_RUN", True)]:
+        req_units = [
+            {
+                "id": 0, "mtf": manticore, "player": 0, "x": 5, "y": 9, "facing": 1,
+                "moved": moved_str, "delta_distance": 3 if moved_str != "MOVE_NONE" else 0,
+                "tank_sensor_hits": 1,
+                "tank_stabilizer_hit": [False, False, False, False, False, stab_hit, False, False],
+            },
+            {"id": 1, "mtf": hetzer, "player": 1, "x": 9, "y": 7, "facing": 4},
+            {"id": 2, "mtf": infantry, "player": 1, "x": 8, "y": 9, "facing": 0},
+        ]
+        for tid in (1, 2):
+            t_unit = req_units[tid]
+            for widx, eq_num in enumerate(manticore_eqs):
+                jo = oracle.request({
+                    "cmd": "calc_weapon_to_hit",
+                    "board_path": bpath,
+                    "units": req_units,
+                    "attacker_id": 0,
+                    "target_id": tid,
+                    "weapon_eq_num": eq_num,
+                    "torso_twist": 0,
+                })
+                ro = json.loads(rust_sim.calc_weapon_to_hit_json(
+                    bpath, json.dumps(req_units[0]), json.dumps(t_unit), widx, 0, False
+                ))
+                mm_th = jo["to_hit"]
+                mm_unshoot = bool(mm_th["is_impossible"] or mm_th["is_auto_fail"])
+                rs_unshoot = bool(ro["impossible"] or ro["auto_fail"])
+                assert mm_unshoot == rs_unshoot, f"Moved={moved_str} w={widx} t={tid}: {mm_th} vs {ro}"
+                if not mm_unshoot:
+                    assert mm_th["value"] == ro["value"], (
+                        f"Tank GATOR mismatch moved={moved_str} w={widx} t={tid}: java={mm_th['value']} vs rust={ro['value']}"
+                    )
+
+    # 2. Infantry 360-degree firing & range mods (Foot Rifle & Jump SRM vs Goliath)
+    inf_spec = oracle.request({"cmd": "parse_unit", "path": str(Path(infantry).resolve())})
+    jsrm_spec = oracle.request({"cmd": "parse_unit", "path": str(Path(jump_srm).resolve())})
+    inf_units = [
+        {"id": 0, "mtf": infantry, "player": 0, "x": 6, "y": 9, "facing": 0},
+        {"id": 1, "mtf": jump_srm, "player": 0, "x": 7, "y": 9, "facing": 0},
+        {"id": 2, "mtf": goliath, "player": 1, "x": 8, "y": 9, "facing": 4},
+    ]
+    for aid, spec in [(0, inf_spec), (1, jsrm_spec)]:
+        eq_num = spec["weapons"][0]["eq_num"]
+        jo = oracle.request({
+            "cmd": "calc_weapon_to_hit",
+            "board_path": bpath,
+            "units": inf_units,
+            "attacker_id": aid,
+            "target_id": 2,
+            "weapon_eq_num": eq_num,
+            "torso_twist": 0,
+        })
+        ro = json.loads(rust_sim.calc_weapon_to_hit_json(
+            bpath, json.dumps(inf_units[aid]), json.dumps(inf_units[2]), 0, 0, False
+        ))
+        mm_th = jo["to_hit"]
+        mm_unshoot = bool(mm_th["is_impossible"] or mm_th["is_auto_fail"])
+        rs_unshoot = bool(ro["impossible"] or ro["auto_fail"])
+        assert mm_unshoot == rs_unshoot
+        if not mm_unshoot:
+            assert mm_th["value"] == ro["value"], f"Infantry GATOR mismatch aid={aid}: {mm_th} vs {ro}"
+
+    # 3. Exact Java vs Rust Deployment edge-zone placement parity (Goliath, Hetzer, Foot Rifle on START_W)
+    for upath, cls_str, mm_str in [
+        (goliath, "QuadMek", "Quad"),
+        (hetzer, "Vehicle", "Wheeled"),
+        (infantry, "Infantry", "INF_LEG"),
+    ]:
+        jdep = oracle.request({
+            "cmd": "calc_deployment",
+            "board_path": bpath,
+            "unit_id": 0,
+            "units": [
+                {"id": 0, "mtf": upath, "player": 0, "deployed": False, "facing": 0},
+                {"id": 1, "mtf": str(assets["hbk_4g"]), "player": 0, "deployed": True, "x": 1, "y": 8, "facing": 1},
+                {"id": 2, "mtf": str(assets["cn9_a"]), "player": 1, "deployed": True, "x": 14, "y": 8, "facing": 4},
+            ],
+        })
+        rdep = json.loads(rust_sim.calc_deployment_json(
+            bpath, cls_str, mm_str, 0, [(1, 8, "BipedMek")], [(14, 8)]
+        ))
+        j_set = {(o["dest_x"], o["dest_y"], o["final_facing"]) for o in jdep["options"]}
+        r_set = {(o["dest"]["x"], o["dest"]["y"], o["final_facing"]) for o in rdep}
+        assert j_set == r_set, f"Deployment set diff for {cls_str}/{mm_str}: only_j={j_set-r_set} only_r={r_set-j_set}"
+        assert len(r_set) > 10
+
+
+@pytest.mark.bisimulation
+@pytest.mark.skipif(not _has_rust_sim_rules(), reason="rust_sim not compiled")
+def test_combined_arms_vec_env_deployment_and_zero_sum():
+    """Layer 3: Verify VecBattleTechEnv Combined-Arms 2..6v2..6 with Deployment & Princess bot."""
+    import rust_sim  # type: ignore
+    from training.common import default_training_assets
+
+    boards, units = default_training_assets("combined_arms")
+    vec = rust_sim.VecBattleTechEnv(
+        8,
+        boards,
+        units,
+        team_size=4,
+        team_sizes=[2, 3, 4, 5, 6],
+        seed=123,
+        max_rounds=20,
+        use_deployment=True,
+        force_mix="combined_arms",
+    )
+    vec.set_bot_profile("princess_varied")
+    obs_list = vec.reset_all()
+    assert len(obs_list) == 8
+    # Every env starts in Phase::Deployment (global_context[2] == 0.0)
+    for ob in obs_list:
+        assert abs(float(ob["global_context"][2]) - 0.0) < 1e-6
+        assert ob["unit_x"].shape[1] == 99
+        assert ob["weapon_x"].shape[1] == 23
+
+    # Step 60 bot turns — verify clean transition Deployment -> Movement -> Firing and strict zero-sum rewards
+    seen_phases = set()
+    for _ in range(60):
+        paths = vec.bot_action_paths(0.0)
+        obs_list, rews, dones, winners = vec.step_batch(paths)
+        assert rews.shape == (8, 2)
+        assert np.all(np.isfinite(rews))
+        assert np.all(np.abs(rews[:, 0] + rews[:, 1]) < 1e-5)
+        for ob in obs_list:
+            seen_phases.add(int(round(float(ob["global_context"][2]) * 3.0)))
+    assert 0 in seen_phases or 1 in seen_phases, f"Expected Deployment/Movement transitions, got {seen_phases}"
+    assert 1 in seen_phases and 2 in seen_phases, f"Expected Movement & Firing phases, got {seen_phases}"
+

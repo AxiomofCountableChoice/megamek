@@ -903,12 +903,12 @@ class MegaMekAgent(nn.Module):
         if not hasattr(act_store, "raw_meta") or act_store.raw_meta is None:
             return {"action_path": list(chosen_seq_indices)}
 
-        # global_context[0, 2] is normalized phase_id / 2.0 -> {0.0, 0.5, 1.0}
-        phase_type = int(round(float(hetero_data.global_context[0, 2].item()) * 2.0))
+        # global_context[0, 2] is normalized phase_id / 3.0 -> {0.0=Deploy, 1/3=Move, 2/3=Fire, 1.0=Phys}
+        phase_type = int(round(float(hetero_data.global_context[0, 2].item()) * 3.0))
         if not chosen_seq_indices or act_store.x.size(0) == 0:
-            if phase_type == 1:
-                return {"selected_entity_id": -1, "twist": 0, "attacks": []}
             if phase_type == 2:
+                return {"selected_entity_id": -1, "twist": 0, "attacks": []}
+            if phase_type == 3:
                 return {"selected_entity_id": -1, "attack": None}
             return {"selected_entity_id": -1, "selected_path_index": -1}
 
@@ -925,7 +925,7 @@ class MegaMekAgent(nn.Module):
             else None
         )
 
-        if phase_type == 0:
+        if phase_type in (0, 1):
             selected_path_index = -1
             for idx in chosen_seq_indices:
                 if int(action_types[idx].item()) == StateParser.ACTION_MOVE_PATH:
@@ -939,7 +939,7 @@ class MegaMekAgent(nn.Module):
                 resp["selected_entity_game_id"] = selected_entity_game_id
             return resp
 
-        if phase_type == 1:
+        if phase_type == 2:
             twist = 0
             primary_attacks = []
             secondary_attacks = []
@@ -968,7 +968,7 @@ class MegaMekAgent(nn.Module):
                 resp["selected_entity_game_id"] = selected_entity_game_id
             return resp
 
-        if phase_type == 2:
+        if phase_type == 3:
             attack = None
             for idx in chosen_seq_indices:
                 act_type = int(action_types[idx].item())

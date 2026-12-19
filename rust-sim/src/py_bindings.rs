@@ -13,10 +13,11 @@ use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
 
 use crate::action_tree::{
-    build_graph_and_action_tree, ActionTree, CachedBoardGraph, StateGraph, ACTION_FEAT_DIM,
-    EDGE_TYPE_NAMES, HEX_FEAT_DIM, LOS_TARGET_ATTR_DIM, LOS_THREAT_ATTR_DIM, UNIT_FEAT_DIM,
-    WEAPON_FEAT_DIM,
+    build_graph_and_action_tree, build_graph_and_action_tree_with_selectable, ActionTree,
+    CachedBoardGraph, StateGraph, ACTION_FEAT_DIM, EDGE_TYPE_NAMES, HEX_FEAT_DIM,
+    LOS_TARGET_ATTR_DIM, LOS_THREAT_ATTR_DIM, UNIT_FEAT_DIM, WEAPON_FEAT_DIM,
 };
+use crate::blk::{load_unit_template, UnitTemplate};
 use crate::board::{Board, Hex};
 use crate::bot::{
     choose_bot_action_path_with_personality, choose_bot_action_path_with_profile, BotProfile,
@@ -27,14 +28,18 @@ use crate::combat::{
 };
 use crate::heat::resolve_heat_phase;
 use crate::los::calculate_los;
-use crate::movement::compute_legal_moves;
+use crate::movement::{
+    compute_deployment_options, compute_legal_moves, compute_legal_moves_for_mode,
+};
 use crate::mtf::MechTemplate;
 use crate::physical::{
     calc_physical_to_hit, resolve_physical_batch, PhysicalAttackRequest,
 };
 use crate::rng::{FastRng, RngSource, TapeRng};
 use crate::state::{GameState, MacroAction, PendingWeaponAttack};
-use crate::types::{Coords, Facing, Location, MoveMode, Phase, PhysicalKind};
+use crate::types::{
+    Coords, Facing, GroundMoveMode, Location, MoveMode, Phase, PhysicalKind, UnitClass,
+};
 use crate::unit::Unit;
 
 /// Sample a valid terminal path through `tree` uniformly at random (enforcing bijection guard).
@@ -164,16 +169,17 @@ fn pack_observation<'py>(
     Ok(d)
 }
 
-/// Single BattleTech RL environment with optional HTML replay recording.
+/// Single BattleTech RL environment with optional HTML replay recording & Deployment phase.
 #[pyclass]
 pub struct BattleTechEnv {
     board: Board,
     board_path: String,
     cached_board: CachedBoardGraph,
-    team0: Vec<(MechTemplate, String)>,
-    team1: Vec<(MechTemplate, String)>,
+    team0: Vec<(UnitTemplate, String)>,
+    team1: Vec<(UnitTemplate, String)>,
     max_rounds: u16,
     record_replay: bool,
+    use_deployment: bool,
     rng: FastRng,
     state: GameState,
     cur_graph: StateGraph,
@@ -183,7 +189,7 @@ pub struct BattleTechEnv {
 #[pymethods]
 impl BattleTechEnv {
     #[new]
-    #[pyo3(signature = (board_path, team0_mtfs, team1_mtfs, seed=42, max_rounds=30, record_replay=false))]
+    #[pyo3(signature = (board_path, team0_mtfs, team1_mtfs, seed=42, max_rounds=30, record_replay=false, use_deployment=false))]
     fn new(
         board_path: String,
         team0_mtfs: Vec<String>,
@@ -191,6 +197,7 @@ impl BattleTechEnv {
         seed: u64,
         max_rounds: u16,
         record_replay: bool,
+        use_deployment: bool,
     ) -> PyResult<Self> {
         let board = if board_path.is_empty() {
             Board::new_clear(16, 17)
@@ -201,23 +208,24 @@ impl BattleTechEnv {
 
         let mut team0 = Vec::with_capacity(team0_mtfs.len());
         for p in team0_mtfs {
-            let tpl = MechTemplate::from_file(&p).map_err(PyValueError::new_err)?;
+            let tpl = load_unit_template(&p).map_err(PyValueError::new_err)?;
             team0.push((tpl, p));
         }
         let mut team1 = Vec::with_capacity(team1_mtfs.len());
         for p in team1_mtfs {
-            let tpl = MechTemplate::from_file(&p).map_err(PyValueError::new_err)?;
+            let tpl = load_unit_template(&p).map_err(PyValueError::new_err)?;
             team1.push((tpl, p));
         }
 
         let mut rng = FastRng::from_seed(seed);
-        let state = GameState::new_skirmish(
+        let state = GameState::new_combined_skirmish(
             board.clone(),
             board_path.clone(),
             &team0,
             &team1,
             max_rounds,
             record_replay,
+            use_deployment,
             &mut rng,
         );
         let (cur_graph, cur_tree) =
@@ -231,6 +239,7 @@ impl BattleTechEnv {
             team1,
             max_rounds,
             record_replay,
+            use_deployment,
             rng,
             state,
             cur_graph,
@@ -243,13 +252,14 @@ impl BattleTechEnv {
         if let Some(s) = seed {
             self.rng = FastRng::from_seed(s);
         }
-        self.state = GameState::new_skirmish(
+        self.state = GameState::new_combined_skirmish(
             self.board.clone(),
             self.board_path.clone(),
             &self.team0,
             &self.team1,
             self.max_rounds,
             self.record_replay,
+            self.use_deployment,
             &mut self.rng,
         );
         let (g, t) =
@@ -346,7 +356,7 @@ struct EnvWorker {
 #[pyclass]
 pub struct VecBattleTechEnv {
     boards: Vec<Arc<(Board, String, CachedBoardGraph)>>,
-    mechs: Vec<Arc<(MechTemplate, String, f32)>>,
+    mechs: Vec<Arc<(UnitTemplate, String, f32)>>,
     team_size: usize,
     team_sizes: Vec<usize>,
     max_rounds: u16,
@@ -355,34 +365,125 @@ pub struct VecBattleTechEnv {
     psi_prob: f32,
     psi_max_pool: usize,
     bot_profile: BotProfile,
+    use_deployment: bool,
+    force_mix: String,
     workers: Vec<EnvWorker>,
 }
 
 impl VecBattleTechEnv {
-    /// Sample a pair of BV-balanced lances of size `ts` (within ~8% BV when possible, with 15%
-    /// mirrored matchups and diverse without-replacement unit draws when roster permits).
+    /// Sample a pair of BV-balanced forces of size `ts`.
+    /// When `force_mix == "combined_arms"` and vehicles/infantry exist in the roster,
+    /// mixes forces in the approved ratio:
+    /// - 25% Pure Mech (Biped + Quad)
+    /// - 40% Mech + Vehicle
+    /// - 35% Mech + Vehicle + Infantry
     fn sample_balanced_lances(
-        mechs: &[Arc<(MechTemplate, String, f32)>],
+        mechs: &[Arc<(UnitTemplate, String, f32)>],
         ts: usize,
+        force_mix: &str,
         rng: &mut FastRng,
     ) -> (Vec<usize>, Vec<usize>) {
-        let n = mechs.len();
+        let mut mek_pool = Vec::new();
+        let mut veh_pool = Vec::new();
+        let mut inf_pool = Vec::new();
+        for (idx, u) in mechs.iter().enumerate() {
+            match &u.0 {
+                UnitTemplate::Mek(_) => mek_pool.push(idx),
+                UnitTemplate::Vehicle(_) => veh_pool.push(idx),
+                UnitTemplate::Infantry(_) => inf_pool.push(idx),
+            }
+        }
+
+        let use_ca_mix = force_mix == "combined_arms" && !mek_pool.is_empty() && !veh_pool.is_empty();
+        // Pick scenario archetype per episode (25% Pure-Mech, 40% Mech+Tank, 35% Mech+Tank+Inf)
+        let mix_tier = if use_ca_mix {
+            let r = rng.random_int(100);
+            if r < 25 || ts == 1 {
+                0 // Pure Mech
+            } else if r < 65 || inf_pool.is_empty() || ts < 3 {
+                1 // Mech + Vehicle
+            } else {
+                2 // Mech + Vehicle + Infantry
+            }
+        } else {
+            99 // Uniform over full roster
+        };
+
+        let draw_from = |pool: &[usize], rng: &mut FastRng| -> usize {
+            pool[rng.random_int(pool.len() as u32) as usize]
+        };
+
         let draw_one = |rng: &mut FastRng| -> (Vec<usize>, f32) {
-            let allow_dups = n < ts || rng.random_int(4) == 0;
             let mut idxs = Vec::with_capacity(ts);
             let mut bv = 0.0f32;
-            while idxs.len() < ts {
-                let m = rng.random_int(n as u32) as usize;
-                if allow_dups || !idxs.contains(&m) {
-                    idxs.push(m);
-                    bv += mechs[m].2;
+            match mix_tier {
+                0 => {
+                    let allow_dups = mek_pool.len() < ts || rng.random_int(4) == 0;
+                    while idxs.len() < ts {
+                        let m = draw_from(&mek_pool, rng);
+                        if allow_dups || !idxs.contains(&m) {
+                            idxs.push(m);
+                            bv += mechs[m].2;
+                        }
+                    }
+                }
+                1 => {
+                    // At least 1 Mech + 1 Vehicle, fill remaining from Mech ∪ Vehicle
+                    let n_veh = (1 + rng.random_int((ts - 1).max(1) as u32) as usize).min(ts - 1);
+                    let n_mek = ts - n_veh;
+                    for _ in 0..n_mek {
+                        let m = draw_from(&mek_pool, rng);
+                        idxs.push(m);
+                        bv += mechs[m].2;
+                    }
+                    for _ in 0..n_veh {
+                        let m = draw_from(&veh_pool, rng);
+                        idxs.push(m);
+                        bv += mechs[m].2;
+                    }
+                }
+                2 => {
+                    // Full Combined Arms: >=1 Mech, >=1 Vehicle, 1..2 Infantry platoons
+                    let n_inf = if ts >= 5 && rng.random_int(2) == 0 { 2 } else { 1 };
+                    let rem = ts.saturating_sub(n_inf);
+                    let n_veh = (1 + rng.random_int(rem.saturating_sub(1).max(1) as u32) as usize)
+                        .min(rem.saturating_sub(1).max(1));
+                    let n_mek = rem.saturating_sub(n_veh).max(1);
+                    for _ in 0..n_mek {
+                        let m = draw_from(&mek_pool, rng);
+                        idxs.push(m);
+                        bv += mechs[m].2;
+                    }
+                    for _ in 0..n_veh {
+                        let m = draw_from(&veh_pool, rng);
+                        idxs.push(m);
+                        bv += mechs[m].2;
+                    }
+                    for _ in 0..n_inf {
+                        if idxs.len() < ts {
+                            let m = draw_from(&inf_pool, rng);
+                            idxs.push(m);
+                            bv += mechs[m].2;
+                        }
+                    }
+                }
+                _ => {
+                    let n = mechs.len();
+                    let allow_dups = n < ts || rng.random_int(4) == 0;
+                    while idxs.len() < ts {
+                        let m = rng.random_int(n as u32) as usize;
+                        if allow_dups || !idxs.contains(&m) {
+                            idxs.push(m);
+                            bv += mechs[m].2;
+                        }
+                    }
                 }
             }
             (idxs, bv)
         };
 
         let (t0, bv0) = draw_one(rng);
-        // 15% pure mirrored lance matchups for crisp zero-BV-noise tactical duels
+        // 15% pure mirrored force matchups for zero-BV-noise tactical duels
         if rng.random_int(100) < 15 {
             return (t0.clone(), t0);
         }
@@ -408,13 +509,15 @@ impl VecBattleTechEnv {
     fn reset_worker(
         worker: &mut EnvWorker,
         boards: &[Arc<(Board, String, CachedBoardGraph)>],
-        mechs: &[Arc<(MechTemplate, String, f32)>],
+        mechs: &[Arc<(UnitTemplate, String, f32)>],
         team_sizes: &[usize],
         max_rounds: u16,
         bv_weight: f32,
         kill_weight: f32,
         psi_prob: f32,
         bot_profile: BotProfile,
+        use_deployment: bool,
+        force_mix: &str,
     ) {
         worker.bot_personality = match bot_profile {
             BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
@@ -444,25 +547,26 @@ impl VecBattleTechEnv {
         let bi = worker.rng.random_int(boards.len() as u32) as usize;
         worker.board_idx = bi;
         let ts = team_sizes[worker.rng.random_int(team_sizes.len() as u32) as usize];
-        let (t0_idx, t1_idx) = Self::sample_balanced_lances(mechs, ts, &mut worker.rng);
+        let (t0_idx, t1_idx) = Self::sample_balanced_lances(mechs, ts, force_mix, &mut worker.rng);
         worker.team0_indices = t0_idx.clone();
         worker.team1_indices = t1_idx.clone();
-        let t0: Vec<(MechTemplate, String)> = t0_idx
+        let t0: Vec<(UnitTemplate, String)> = t0_idx
             .iter()
             .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
             .collect();
-        let t1: Vec<(MechTemplate, String)> = t1_idx
+        let t1: Vec<(UnitTemplate, String)> = t1_idx
             .iter()
             .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
             .collect();
         let b_arc = &boards[bi];
-        worker.state = GameState::new_skirmish(
+        worker.state = GameState::new_combined_skirmish(
             b_arc.0.clone(),
             b_arc.1.clone(),
             &t0,
             &t1,
             max_rounds,
             false,
+            use_deployment,
             &mut worker.rng,
         );
         worker.state.bv_weight = bv_weight;
@@ -538,7 +642,8 @@ impl VecBattleTechEnv {
 #[pymethods]
 impl VecBattleTechEnv {
     #[new]
-    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None))]
+    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform"))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         num_envs: usize,
         board_paths: Vec<String>,
@@ -547,6 +652,8 @@ impl VecBattleTechEnv {
         seed: u64,
         max_rounds: u16,
         team_sizes: Option<Vec<usize>>,
+        use_deployment: bool,
+        force_mix: &str,
     ) -> PyResult<Self> {
         if num_envs == 0 || mech_paths.is_empty() {
             return Err(PyValueError::new_err(
@@ -589,21 +696,12 @@ impl VecBattleTechEnv {
 
         let mut mechs = Vec::with_capacity(mech_paths.len());
         for mp in mech_paths {
-            let tpl = MechTemplate::from_file(&mp).map_err(PyValueError::new_err)?;
-            let probe = Unit::from_template(
-                1,
-                0,
-                1,
-                &tpl,
-                mp.clone(),
-                Coords::new(0, 0),
-                Facing::new(0),
-                None,
-            );
-            let bv = (probe.initial_bv as f32).max(1.0);
+            let tpl = load_unit_template(&mp).map_err(PyValueError::new_err)?;
+            let bv = (tpl.initial_bv().max(1)) as f32;
             mechs.push(Arc::new((tpl, mp, bv)));
         }
 
+        let fm_owned = force_mix.to_string();
         let workers: Vec<EnvWorker> = (0..num_envs)
             .into_par_iter()
             .map(|i| {
@@ -612,23 +710,25 @@ impl VecBattleTechEnv {
                 );
                 let bi = rng.random_int(boards.len() as u32) as usize;
                 let ts = resolved_sizes[i % resolved_sizes.len()];
-                let (t0_idx, t1_idx) = Self::sample_balanced_lances(&mechs, ts, &mut rng);
-                let t0: Vec<(MechTemplate, String)> = t0_idx
+                let (t0_idx, t1_idx) =
+                    Self::sample_balanced_lances(&mechs, ts, &fm_owned, &mut rng);
+                let t0: Vec<(UnitTemplate, String)> = t0_idx
                     .iter()
                     .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
                     .collect();
-                let t1: Vec<(MechTemplate, String)> = t1_idx
+                let t1: Vec<(UnitTemplate, String)> = t1_idx
                     .iter()
                     .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
                     .collect();
                 let b_arc = &boards[bi];
-                let state = GameState::new_skirmish(
+                let state = GameState::new_combined_skirmish(
                     b_arc.0.clone(),
                     b_arc.1.clone(),
                     &t0,
                     &t1,
                     max_rounds,
                     false,
+                    use_deployment,
                     &mut rng,
                 );
                 let (cur_graph, cur_tree) =
@@ -660,6 +760,8 @@ impl VecBattleTechEnv {
             psi_prob: 0.0,
             psi_max_pool: 0,
             bot_profile: BotProfile::Princess,
+            use_deployment,
+            force_mix: fm_owned,
             workers,
         })
     }
@@ -726,11 +828,13 @@ impl VecBattleTechEnv {
         let kill_weight = self.kill_weight;
         let psi_prob = self.psi_prob;
         let bot_profile = self.bot_profile;
+        let use_dep = self.use_deployment;
+        let force_mix = self.force_mix.as_str();
         py.allow_threads(|| {
             self.workers.par_iter_mut().for_each(|w| {
                 Self::reset_worker(
                     w, boards, mechs, team_sizes, max_rounds, bv_weight, kill_weight,
-                    psi_prob, bot_profile,
+                    psi_prob, bot_profile, use_dep, force_mix,
                 );
             });
         });
@@ -807,6 +911,8 @@ impl VecBattleTechEnv {
         let kill_weight = self.kill_weight;
         let psi_prob = self.psi_prob;
         let bot_profile = self.bot_profile;
+        let use_dep = self.use_deployment;
+        let force_mix = self.force_mix.as_str();
 
         let res: Vec<Result<(), String>> = py.allow_threads(|| {
             self.workers
@@ -816,7 +922,7 @@ impl VecBattleTechEnv {
                     loop {
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                            kill_weight, psi_prob, bot_profile,
+                            kill_weight, psi_prob, bot_profile, use_dep, force_mix,
                         );
                         Self::advance_bot_turns(w, boards, pside, bot_temperature, bot_profile)?;
                         if !w.state.done {
@@ -873,6 +979,8 @@ impl VecBattleTechEnv {
         let psi_prob = self.psi_prob;
         let psi_max_pool = self.psi_max_pool;
         let bot_profile = self.bot_profile;
+        let use_dep = self.use_deployment;
+        let force_mix = self.force_mix.as_str();
 
         let step_results: Vec<Result<(f32, bool, Option<u8>), String>> = py.allow_threads(|| {
             self.workers
@@ -915,7 +1023,7 @@ impl VecBattleTechEnv {
                         loop {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                                kill_weight, psi_prob, bot_profile,
+                                kill_weight, psi_prob, bot_profile, use_dep, force_mix,
                             );
                             Self::advance_bot_turns(
                                 w,
@@ -981,6 +1089,8 @@ impl VecBattleTechEnv {
         let psi_prob = self.psi_prob;
         let psi_max_pool = self.psi_max_pool;
         let bot_profile = self.bot_profile;
+        let use_dep = self.use_deployment;
+        let force_mix = self.force_mix.as_str();
 
         let step_results: Vec<Result<([f32; 2], bool, Option<u8>), String>> = py.allow_threads(|| {
             self.workers
@@ -997,7 +1107,7 @@ impl VecBattleTechEnv {
                         w.episodes_completed += 1;
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                            kill_weight, psi_prob, bot_profile,
+                            kill_weight, psi_prob, bot_profile, use_dep, force_mix,
                         );
                     } else {
                         Self::maybe_store_psi(w, psi_max_pool);
@@ -1045,6 +1155,8 @@ impl VecBattleTechEnv {
         let kill_weight = self.kill_weight;
         let psi_prob = self.psi_prob;
         let bot_profile = self.bot_profile;
+        let use_dep = self.use_deployment;
+        let force_mix = self.force_mix.as_str();
         let total_eps: usize = py.allow_threads(|| {
             self.workers
                 .par_iter_mut()
@@ -1059,7 +1171,7 @@ impl VecBattleTechEnv {
                             w.episodes_completed += 1;
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                                kill_weight, psi_prob, bot_profile,
+                                kill_weight, psi_prob, bot_profile, use_dep, force_mix,
                             );
                         } else {
                             let b_arc = &boards[w.board_idx];
@@ -1095,6 +1207,8 @@ impl VecBattleTechEnv {
         let kill_weight = self.kill_weight;
         let psi_prob = self.psi_prob;
         let bot_profile = self.bot_profile;
+        let use_dep = self.use_deployment;
+        let force_mix = self.force_mix.as_str();
         let total_eps: usize = py.allow_threads(|| {
             self.workers
                 .par_iter_mut()
@@ -1116,7 +1230,7 @@ impl VecBattleTechEnv {
                             w.episodes_completed += 1;
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                                kill_weight, psi_prob, bot_profile,
+                                kill_weight, psi_prob, bot_profile, use_dep, force_mix,
                             );
                         } else {
                             let b_arc = &boards[w.board_idx];
@@ -1142,11 +1256,13 @@ impl VecBattleTechEnv {
 // ---------------------------------------------------------------------------
 
 fn hydrate_unit(board: &Board, v: &serde_json::Value) -> Result<Unit, String> {
-    let mtf_path = v
+    let unit_path = v
         .get("mtf")
+        .or_else(|| v.get("unit_file"))
+        .or_else(|| v.get("blk"))
         .and_then(|s| s.as_str())
-        .ok_or("Missing 'mtf' in unit spec")?;
-    let tpl = MechTemplate::from_file(mtf_path)?;
+        .ok_or("Missing 'mtf'/'unit_file'/'blk' in unit spec")?;
+    let tpl = load_unit_template(unit_path)?;
     let id = v.get("id").and_then(|n| n.as_u64()).unwrap_or(1) as u32;
     let player = v.get("player").and_then(|n| n.as_u64()).unwrap_or(0) as u8;
     let team = v
@@ -1156,18 +1272,25 @@ fn hydrate_unit(board: &Board, v: &serde_json::Value) -> Result<Unit, String> {
     let x = v.get("x").and_then(|n| n.as_i64()).unwrap_or(0) as i16;
     let y = v.get("y").and_then(|n| n.as_i64()).unwrap_or(0) as i16;
     let facing = Facing::new(v.get("facing").and_then(|n| n.as_u64()).unwrap_or(0) as u8);
-    let mut u = Unit::from_template(
+    let mut u = Unit::from_unit_template(
         id,
         player,
         team,
         &tpl,
-        mtf_path.to_string(),
+        unit_path.to_string(),
         Coords::new(x, y),
         facing,
         Some(board),
     );
+    if let Some(dep) = v.get("deployed").and_then(|b| b.as_bool()) {
+        u.deployed = dep;
+    }
     if let Some(sf) = v.get("secondary_facing").and_then(|n| n.as_u64()) {
         u.secondary_facing = Facing::new(sf as u8);
+    }
+    if u.unit_class == UnitClass::Infantry {
+        u.facing = Facing::new(0);
+        u.secondary_facing = Facing::new(0);
     }
     if let Some(p) = v.get("prone").and_then(|b| b.as_bool()) {
         u.prone = p;
@@ -1229,11 +1352,50 @@ fn hydrate_unit(board: &Board, v: &serde_json::Value) -> Result<Unit, String> {
         for (loc, val) in int_arr.iter().enumerate().take(8) {
             if let Some(n) = val.as_i64() {
                 u.internal[loc] = (n as i32).max(0);
-                if n <= 0 {
+                // Only mark locations with nonzero original internal structure as destroyed!
+                if n <= 0 && u.max_internal[loc] > 0 {
                     if let Some(l) = Location::from_u8(loc as u8) {
                         u.destroy_location(l);
                     }
                 }
+            }
+        }
+        if u.unit_class == UnitClass::Infantry {
+            u.weight_tons = u.current_weight_tons();
+        }
+    }
+    // Tank-specific damage state hydration
+    if let Some(tl) = v.get("turret_locked").and_then(|b| b.as_bool()) {
+        u.turret_locked = tl;
+    }
+    if let Some(im) = v.get("immobilized").and_then(|b| b.as_bool()) {
+        u.immobilized = im;
+    }
+    if let Some(md) = v.get("motive_damage").and_then(|n| n.as_u64()) {
+        u.motive_damage = md as u8;
+    }
+    if let Some(mp) = v.get("motive_penalty").and_then(|n| n.as_u64()) {
+        u.motive_penalty = mp as u8;
+    }
+    if let Some(sh) = v.get("tank_sensor_hits").and_then(|n| n.as_u64()) {
+        u.tank_sensor_hits = sh as u8;
+    }
+    if let Some(eh) = v.get("tank_engine_hit").and_then(|b| b.as_bool()) {
+        u.tank_engine_hit = eh;
+    }
+    if let Some(dh) = v.get("driver_hit").and_then(|b| b.as_bool()) {
+        u.driver_hit = dh;
+    }
+    if let Some(ch) = v.get("commander_hit").and_then(|b| b.as_bool()) {
+        u.commander_hit = ch;
+    }
+    if let Some(st) = v.get("stunned_turns").and_then(|n| n.as_u64()) {
+        u.stunned_turns = st as u8;
+    }
+    if let Some(stab) = v.get("tank_stabilizer_hit").and_then(|a| a.as_array()) {
+        for (loc, val) in stab.iter().enumerate().take(8) {
+            if let Some(b) = val.as_bool() {
+                u.tank_stabilizer_hit[loc] = b;
             }
         }
     }
@@ -1284,6 +1446,11 @@ fn hydrate_unit(board: &Board, v: &serde_json::Value) -> Result<Unit, String> {
             if let Some(d) = ws.get("destroyed").and_then(|b| b.as_bool()) {
                 if d {
                     u.weapons[wi].destroyed = true;
+                }
+            }
+            if let Some(j) = ws.get("jammed").and_then(|b| b.as_bool()) {
+                if j {
+                    u.weapons[wi].jammed = true;
                 }
             }
             if let Some(used) = ws.get("used_this_round").and_then(|b| b.as_bool()) {
@@ -1342,6 +1509,115 @@ fn schema_version() -> &'static str {
 fn parse_mtf_json(path: &str) -> PyResult<String> {
     let tpl = MechTemplate::from_file(path).map_err(PyValueError::new_err)?;
     serde_json::to_string(&tpl).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn parse_unit_json(path: &str) -> PyResult<String> {
+    let tpl = load_unit_template(path).map_err(PyValueError::new_err)?;
+    serde_json::to_string(&tpl).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (board_path, unit_class, move_mode, sx, sy, facing, prone, walk_mp, run_mp, jump_mp, torso_jump_mp, enemies, friendlies, include_backwards=true))]
+#[allow(clippy::too_many_arguments)]
+fn calc_paths_unit_json(
+    board_path: Option<&str>,
+    unit_class: &str,
+    move_mode: &str,
+    sx: i16,
+    sy: i16,
+    facing: u8,
+    prone: bool,
+    walk_mp: u8,
+    run_mp: u8,
+    jump_mp: u8,
+    torso_jump_mp: u8,
+    enemies: Vec<(i16, i16)>,
+    friendlies: Vec<(i16, i16, String)>,
+    include_backwards: bool,
+) -> PyResult<String> {
+    let board = match board_path {
+        Some(p) if !p.is_empty() => Board::from_file(p).map_err(PyValueError::new_err)?,
+        _ => Board::new_clear(16, 17),
+    };
+    let ucls = parse_unit_class_str(unit_class)?;
+    let mmode = parse_ground_move_mode_str(move_mode)?;
+    let e_units: Vec<(Coords, UnitClass)> = enemies
+        .into_iter()
+        .map(|(x, y)| (Coords::new(x, y), UnitClass::BipedMek))
+        .collect();
+    let mut f_units: Vec<(Coords, UnitClass)> = Vec::with_capacity(friendlies.len());
+    for (x, y, cs) in friendlies {
+        f_units.push((Coords::new(x, y), parse_unit_class_str(&cs)?));
+    }
+    let moves = compute_legal_moves_for_mode(
+        &board,
+        ucls,
+        mmode,
+        Coords::new(sx, sy),
+        Facing::new(facing),
+        prone,
+        walk_mp,
+        run_mp,
+        jump_mp,
+        torso_jump_mp,
+        &e_units,
+        &f_units,
+        include_backwards,
+    );
+    serde_json::to_string(&moves).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (board_path, unit_class, move_mode, player, deployed_friendlies, deployed_enemies))]
+fn calc_deployment_json(
+    board_path: Option<&str>,
+    unit_class: &str,
+    move_mode: &str,
+    player: u8,
+    deployed_friendlies: Vec<(i16, i16, String)>,
+    deployed_enemies: Vec<(i16, i16)>,
+) -> PyResult<String> {
+    let board = match board_path {
+        Some(p) if !p.is_empty() => Board::from_file(p).map_err(PyValueError::new_err)?,
+        _ => Board::new_clear(16, 17),
+    };
+    let ucls = parse_unit_class_str(unit_class)?;
+    let mmode = parse_ground_move_mode_str(move_mode)?;
+    let mut f_units = Vec::with_capacity(deployed_friendlies.len());
+    for (x, y, cs) in deployed_friendlies {
+        f_units.push((Coords::new(x, y), parse_unit_class_str(&cs)?));
+    }
+    let e_coords: Vec<Coords> = deployed_enemies
+        .into_iter()
+        .map(|(x, y)| Coords::new(x, y))
+        .collect();
+    let opts = compute_deployment_options(&board, ucls, mmode, player, &f_units, &e_coords);
+    serde_json::to_string(&opts).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+fn parse_unit_class_str(s: &str) -> PyResult<UnitClass> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "biped" | "bipedmek" | "biped_mek" | "mek" => Ok(UnitClass::BipedMek),
+        "quad" | "quadmek" | "quad_mek" => Ok(UnitClass::QuadMek),
+        "vehicle" | "tank" => Ok(UnitClass::Vehicle),
+        "infantry" | "inf" => Ok(UnitClass::Infantry),
+        other => Err(PyValueError::new_err(format!("Unknown unit_class '{other}'"))),
+    }
+}
+
+fn parse_ground_move_mode_str(s: &str) -> PyResult<GroundMoveMode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "biped" => Ok(GroundMoveMode::Biped),
+        "quad" => Ok(GroundMoveMode::Quad),
+        "tracked" => Ok(GroundMoveMode::Tracked),
+        "wheeled" => Ok(GroundMoveMode::Wheeled),
+        "hover" => Ok(GroundMoveMode::Hover),
+        "inf_leg" | "leg" | "foot" => Ok(GroundMoveMode::InfLeg),
+        "inf_motorized" | "motorized" => Ok(GroundMoveMode::InfMotorized),
+        "inf_jump" | "jump" => Ok(GroundMoveMode::InfJump),
+        other => Err(PyValueError::new_err(format!("Unknown move_mode '{other}'"))),
+    }
 }
 
 #[pyfunction]
@@ -1749,7 +2025,7 @@ fn bench_bot_matchup_json(
     }
     let mut mechs = Vec::new();
     for mp in mech_paths {
-        let tpl = MechTemplate::from_file(&mp).map_err(PyValueError::new_err)?;
+        let tpl = load_unit_template(&mp).map_err(PyValueError::new_err)?;
         mechs.push(Arc::new((tpl, mp)));
     }
 
@@ -1786,12 +2062,13 @@ fn bench_bot_matchup_json(
                 } else {
                     (&t1_vec, &t0_vec)
                 };
-                let mut state = GameState::new_skirmish(
+                let mut state = GameState::new_combined_skirmish(
                     b_arc.0.clone(),
                     b_arc.1.clone(),
                     team0,
                     team1,
                     max_rounds,
+                    false,
                     false,
                     &mut rng,
                 );
@@ -1939,6 +2216,7 @@ fn choose_bot_action_from_parity_json(
     }
 
     let phase = match phase_str.to_ascii_uppercase().as_str() {
+        "DEPLOYMENT" | "DEPLOYMENT_INFERENCE" => Phase::Deployment,
         "MOVEMENT" | "MOVEMENT_INFERENCE" => Phase::Movement,
         "FIRING" | "WEAPON_INFERENCE" => Phase::Firing,
         "PHYSICAL" | "PHYSICAL_INFERENCE" => Phase::Physical,
@@ -2012,6 +2290,17 @@ fn choose_bot_action_from_parity_json(
         .map_err(PyValueError::new_err)?;
 
     let out = match action {
+        MacroAction::Deploy {
+            unit_id,
+            dest,
+            final_facing,
+        } => serde_json::json!({
+            "kind": "deploy",
+            "unit_id": unit_id,
+            "dest_x": dest.x,
+            "dest_y": dest.y,
+            "final_facing": final_facing.as_u8(),
+        }),
         MacroAction::Move {
             unit_id,
             dest,
@@ -2165,6 +2454,7 @@ fn extract_obs_from_parity_json<'py>(
     }
 
     let phase = match phase_str.to_ascii_uppercase().as_str() {
+        "DEPLOYMENT" | "DEPLOYMENT_INFERENCE" => Phase::Deployment,
         "MOVEMENT" | "MOVEMENT_INFERENCE" => Phase::Movement,
         "FIRING" | "WEAPON_INFERENCE" => Phase::Firing,
         "PHYSICAL" | "PHYSICAL_INFERENCE" => Phase::Physical,
@@ -2233,6 +2523,11 @@ fn extract_obs_from_parity_json<'py>(
                 if state.units[ui].player == active_player && !selectable_ids.is_empty() {
                     let is_sel = selectable_ids.contains(&id);
                     match phase {
+                        Phase::Deployment => {
+                            if v.get("deployed").is_none() {
+                                state.units[ui].deployed = !is_sel;
+                            }
+                        }
                         Phase::Movement => state.units[ui].has_moved_phase = !is_sel,
                         Phase::Firing => state.units[ui].has_fired_phase = !is_sel,
                         Phase::Physical => state.units[ui].has_physical_phase = !is_sel,
@@ -2243,7 +2538,17 @@ fn extract_obs_from_parity_json<'py>(
         }
     }
 
-    let (graph, tree) = build_graph_and_action_tree(&state, &cached, active_player);
+    let sel_opt = if selectable_ids.is_empty() {
+        None
+    } else {
+        Some(selectable_ids.as_slice())
+    };
+    let (graph, tree) = build_graph_and_action_tree_with_selectable(
+        &state,
+        &cached,
+        active_player,
+        sel_opt,
+    );
     pack_observation(py, &state, &graph, &tree)
 }
 
@@ -2253,9 +2558,12 @@ pub fn rust_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<VecBattleTechEnv>()?;
     m.add_function(wrap_pyfunction!(schema_version, m)?)?;
     m.add_function(wrap_pyfunction!(parse_mtf_json, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_unit_json, m)?)?;
     m.add_function(wrap_pyfunction!(parse_board_json, m)?)?;
     m.add_function(wrap_pyfunction!(calc_los_json, m)?)?;
     m.add_function(wrap_pyfunction!(calc_paths_json, m)?)?;
+    m.add_function(wrap_pyfunction!(calc_paths_unit_json, m)?)?;
+    m.add_function(wrap_pyfunction!(calc_deployment_json, m)?)?;
     m.add_function(wrap_pyfunction!(calc_weapon_to_hit_json, m)?)?;
     m.add_function(wrap_pyfunction!(calc_physical_to_hit_json, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_heat_json, m)?)?;

@@ -39,7 +39,7 @@ def build_mock_topology():
 
 
 def _make_unit(is_friendly, x, y, facing_idx=0):
-    u = [0.0] * 89
+    u = [0.0] * 99
     u[0] = 1.0 if is_friendly else 0.0
     u[1] = 2.0 * (float(x) / 3.0) - 1.0
     u[2] = 2.0 * (float(y) / 3.0) - 1.0
@@ -73,6 +73,7 @@ def _make_unit(is_friendly, x, y, facing_idx=0):
     u[55] = 1200.0 / 3000.0
     u[85] = 1.0 / 30.0  # committed_round_heat
     u[86] = 3.0 / 15.0  # hexes_moved_norm
+    u[89] = 1.0         # move_mode BIPED
     return u
 
 
@@ -105,6 +106,8 @@ def _make_weapon(
         *loc_oh,
         is_rear,
         tracks_sec,
+        0.0,            # is_anti_infantry_burst
+        0.0,            # is_infantry_weapon
     ]
 
 
@@ -179,8 +182,8 @@ def test_bc_and_inference_parsing():
     }
     g_move, _ = parser.parse_to_heterodata(move_payload)
     assert g_move["hex"].x.shape == (16, 16)
-    assert g_move["unit"].x.shape == (3, 89)
-    assert g_move["weapon"].x.shape == (3, 21)
+    assert g_move["unit"].x.shape == (3, 99)
+    assert g_move["weapon"].x.shape == (3, 23)
     assert g_move.global_context.shape == (1, 12)
     assert g_move["action"].x.shape[1] == 18
     assert g_move["unit", "LOSTarget", "unit"].edge_attr.shape == (2, 7)
@@ -611,7 +614,7 @@ def test_rewards_and_state_schema(g_move):
         schema = json.load(f)
 
     assert schema["schema_version"] == "1.0"
-    for node_name, expected_dim in [("hex", 16), ("unit", 89), ("weapon", 21)]:
+    for node_name, expected_dim in [("hex", 16), ("unit", 99), ("weapon", 23)]:
         node_spec = schema["nodes"][node_name]
         assert node_spec["dim"] == expected_dim
         feats = node_spec["features"]

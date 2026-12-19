@@ -23,7 +23,7 @@ pub fn resolve_unit_heat(
     rng: &mut impl RngSource,
     reports: &mut Vec<String>,
 ) {
-    if !unit.is_alive() {
+    if !unit.is_alive() || !unit.unit_class.is_mek() {
         return;
     }
 

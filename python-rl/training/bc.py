@@ -51,6 +51,8 @@ def generate_rust_bot_bc_dataset(
     kill_weight: float = 0.0,
     seed: int = 100,
     max_rounds: int = 30,
+    use_deployment: bool = False,
+    force_mix: str = "uniform",
 ) -> List[BCSample]:
     """
     Generate schema-exact `(obs, canonical_action_path, discounted_mc_return)` demonstrations
@@ -66,6 +68,8 @@ def generate_rust_bot_bc_dataset(
         seed=seed,
         max_rounds=max_rounds,
         team_sizes=list(team_sizes) if team_sizes else None,
+        use_deployment=bool(use_deployment),
+        force_mix=str(force_mix),
     )
     vec.set_bot_profile(bot_profile)
     vec.set_shaping_weights(bv_weight, kill_weight)

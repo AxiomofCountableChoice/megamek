@@ -57,6 +57,7 @@ import megamek.common.rolls.TargetRoll;
 import megamek.common.units.BipedMek;
 import megamek.common.units.EjectedCrew;
 import megamek.common.units.Entity;
+import megamek.common.units.EntityMovementMode;
 import megamek.common.units.EntityMovementType;
 import megamek.common.units.IAero;
 import megamek.common.units.Infantry;
@@ -64,12 +65,13 @@ import megamek.common.units.Mek;
 import megamek.common.units.Tank;
 import megamek.common.units.Targetable;
 import megamek.common.units.Terrains;
+import megamek.common.weapons.attacks.InfantryAttack;
 import megamek.common.weapons.infantry.InfantryWeapon;
 
 /**
  * Canonical Shared StateGraph &amp; Canonical Action-Mask Builder conforming strictly to
- * {@code schema/state_schema.json} (combined-arms ground sigma-algebra: {@code hex:16, unit:66,
- * weapon:14, global_context:12, action:17, 28 sorted edges}).
+ * {@code schema/state_schema.json} (TRO 3025 Ground Combined Arms + Deployment sigma-algebra:
+ * {@code hex:16, unit:99, weapon:23, global_context:12, action:18, 28 sorted edges}).
  *
  * <p>Shared directly by {@link RLDataPipeline} (live MegaMek play) and {@link RLParityOracle}
  * (Layer 4 {@code torch.allclose(atol=1e-6)} differential verification against {@code rust-sim}).
@@ -78,8 +80,8 @@ public final class RLTensorBuilder {
 
     public static final String SCHEMA_VERSION = "1.0";
     public static final int HEX_FEAT_DIM = 16;
-    public static final int UNIT_FEAT_DIM = 89;
-    public static final int WEAPON_FEAT_DIM = 21;
+    public static final int UNIT_FEAT_DIM = 99;
+    public static final int WEAPON_FEAT_DIM = 23;
     public static final int GLOBAL_CTX_DIM = 12;
     public static final int ACTION_FEAT_DIM = 18;
     public static final int LOS_TARGET_ATTR_DIM = 7;
@@ -166,6 +168,23 @@ public final class RLTensorBuilder {
         }
     }
 
+    /** Executable legal deployment placement inside a player's edge zone. */
+    public static final class DeployOption {
+        public final Entity unit;
+        public final Coords dest;
+        public final int destIdx;
+        public final int finalFacing;
+        public final int deployElevation;
+
+        DeployOption(Entity unit, Coords dest, int destIdx, int finalFacing, int deployElevation) {
+            this.unit = unit;
+            this.dest = dest;
+            this.destIdx = destIdx;
+            this.finalFacing = finalFacing;
+            this.deployElevation = deployElevation;
+        }
+    }
+
     /** Returns true iff {@code e} is a TRO 3025 ground combatant (excludes EjectedCrew &amp; Aerospace). */
     public static boolean isGroundCombatant(Entity e) {
         if (e == null) {
@@ -181,9 +200,9 @@ public final class RLTensorBuilder {
     }
 
     /**
-     * Canonical weapon ordering matching {@code rust-sim/src/mtf.rs} (critical-slot scan across
-     * locations {@code 0..7} for Meks, falling back to {@code (location, equipmentNum)} for
-     * Vehicles/Infantry).
+     * Canonical weapon ordering matching {@code rust-sim/src/mtf.rs} / {@code blk.rs}
+     * (critical-slot scan across locations {@code 0..7} for Meks, sorted {@code (location, equipmentNum)}
+     * for Vehicles/Infantry, excluding Infantry Anti-Mek {@link InfantryAttack} pseudo-weapons).
      */
     public static List<WeaponMounted> canonicalWeaponList(Entity e) {
         if (e == null) {
@@ -203,7 +222,7 @@ public final class RLTensorBuilder {
                 for (CriticalSlot cs : slots) {
                     if (cs == null || cs.getType() != CriticalSlot.TYPE_EQUIPMENT) continue;
                     Mounted<?> m = cs.getMount();
-                    if (m instanceof WeaponMounted wm) {
+                    if (m instanceof WeaponMounted wm && !(wm.getType() instanceof InfantryAttack)) {
                         int eqNum = e.getEquipmentNum(wm);
                         if (seenEq.add(eqNum)) {
                             ordered.add(wm);
@@ -212,6 +231,7 @@ public final class RLTensorBuilder {
                 }
             }
             for (WeaponMounted wm : raw) {
+                if (wm.getType() instanceof InfantryAttack) continue;
                 int eqNum = e.getEquipmentNum(wm);
                 if (seenEq.add(eqNum)) {
                     ordered.add(wm);
@@ -219,10 +239,236 @@ public final class RLTensorBuilder {
             }
             return ordered;
         }
-        List<WeaponMounted> sorted = new ArrayList<>(raw);
+        List<WeaponMounted> sorted = new ArrayList<>(raw.size());
+        for (WeaponMounted wm : raw) {
+            if (!(wm.getType() instanceof InfantryAttack)) {
+                sorted.add(wm);
+            }
+        }
         sorted.sort(Comparator.comparingInt(WeaponMounted::getLocation)
                 .thenComparingInt(e::getEquipmentNum));
         return sorted;
+    }
+
+    public static boolean isEffectivelyImmobile(Entity e) {
+        if (e == null) {
+            return true;
+        }
+        if (e.isImmobile()) {
+            return true;
+        }
+        if (e instanceof Mek) {
+            int gyroHits = e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_GYRO, Mek.LOC_CENTER_TORSO);
+            int engineHits = e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_CENTER_TORSO)
+                    + e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_LEFT_TORSO)
+                    + e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_RIGHT_TORSO);
+            return gyroHits >= 2 || engineHits >= 3;
+        }
+        if (e instanceof Tank tk) {
+            return tk.isEngineHit();
+        }
+        return false;
+    }
+
+    /** Exact secondary-facing twist legality matching {@code unit.rs::can_change_secondary_facing}. */
+    public static boolean canChangeSecondaryFacing(Entity e) {
+        if (e == null) {
+            return false;
+        }
+        if (e instanceof Mek) {
+            if (e.entityIsQuad()) {
+                return false;
+            }
+            return !e.isProne() && !isEffectivelyImmobile(e);
+        }
+        if (e instanceof Tank tk) {
+            return !tk.hasNoTurret() && !tk.isTurretLocked(tk.getLocTurret()) && tk.getStunnedTurns() == 0;
+        }
+        return false;
+    }
+
+    /** Exact Firing Phase twist offsets matching {@code unit.rs::valid_twists}. */
+    public static List<Integer> validTwistsFor(Entity e) {
+        if (e instanceof Mek && !e.entityIsQuad()) {
+            return canChangeSecondaryFacing(e) ? List.of(-1, 0, 1) : List.of(0);
+        }
+        if (e instanceof Tank) {
+            return canChangeSecondaryFacing(e) ? List.of(-2, -1, 0, 1, 2, 3) : List.of(0);
+        }
+        return List.of(0);
+    }
+
+    /** Exact 7-slot movement mode index for {@code unit.x[89..95]}. */
+    public static int movementModeSlot(Entity e) {
+        EntityMovementMode mm = e.getMovementMode();
+        if (mm == EntityMovementMode.QUAD || mm == EntityMovementMode.QUAD_SWIM || e.entityIsQuad()) {
+            return 1;
+        }
+        if (mm == EntityMovementMode.TRACKED) {
+            return 2;
+        }
+        if (mm == EntityMovementMode.WHEELED) {
+            return 3;
+        }
+        if (mm == EntityMovementMode.HOVER) {
+            return 4;
+        }
+        if (mm == EntityMovementMode.INF_MOTORIZED) {
+            return 6;
+        }
+        if (mm == EntityMovementMode.INF_LEG || mm == EntityMovementMode.INF_JUMP || e instanceof Infantry) {
+            return 5;
+        }
+        return 0; // BIPED default
+    }
+
+    /** Exact deploy elevation above hex surface (Hover/Infantry stay at 0; others sink to -waterDepth). */
+    public static int computeDeployElevation(Board board, Entity e, Coords c) {
+        if (e instanceof Infantry || e.getMovementMode() == EntityMovementMode.HOVER) {
+            return 0;
+        }
+        Hex hx = board.getHex(c);
+        if (hx != null && hx.terrainLevel(Terrains.WATER) > 0) {
+            return -hx.terrainLevel(Terrains.WATER);
+        }
+        return 0;
+    }
+
+    /** Exact Track B ground terrain prohibition check matching {@code movement.rs::is_hex_prohibited}. */
+    public static boolean isGroundHexProhibited(Board board, Entity e, Coords c) {
+        Hex hx = board.getHex(c);
+        if (hx == null) {
+            return true;
+        }
+        int woods = Math.max(0, Math.max(hx.terrainLevel(Terrains.WOODS), hx.terrainLevel(Terrains.JUNGLE)));
+        int water = Math.max(0, hx.terrainLevel(Terrains.WATER));
+        boolean rough = hx.terrainLevel(Terrains.ROUGH) > 0;
+        EntityMovementMode mm = e.getMovementMode();
+        if (mm == EntityMovementMode.TRACKED) {
+            return woods >= 2 || water >= 1;
+        }
+        if (mm == EntityMovementMode.WHEELED) {
+            return woods >= 1 || rough || water >= 1;
+        }
+        if (mm == EntityMovementMode.HOVER) {
+            return woods >= 1;
+        }
+        if (mm == EntityMovementMode.INF_LEG || mm == EntityMovementMode.INF_MOTORIZED
+                || mm == EntityMovementMode.INF_JUMP || e instanceof Infantry) {
+            return water >= 1;
+        }
+        return false;
+    }
+
+    /** Exact legal deployment options matching {@code movement.rs::compute_deployment_options}. */
+    public static List<DeployOption> computeDeploymentOptions(Game game, Entity unit) {
+        List<DeployOption> out = new ArrayList<>();
+        if (game == null || unit == null || !isUnitAlive(unit) || unit.isDeployed()) {
+            return out;
+        }
+        Board board = game.getBoard();
+        int w = board.getWidth();
+        int h = board.getHeight();
+        int startPos = unit.getStartingPos();
+        int startOffset = unit.getStartingOffset();
+        int startWidth = unit.getStartingWidth();
+        if (startPos == Board.START_NONE || startPos == Board.START_ANY) {
+            boolean west = unit.getOwner() != null && (unit.getOwner().getTeam() == 1 || unit.getOwnerId() == 0);
+            startPos = west ? Board.START_W : Board.START_E;
+            startOffset = 0;
+            startWidth = 3;
+        }
+
+        boolean isInfantry = unit instanceof Infantry && !(unit instanceof BattleArmor);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                Coords c = new Coords(x, y);
+                if (!board.isLegalDeployment(c, startPos, startWidth, startOffset,
+                        unit.getStartingAnyNWx(), unit.getStartingAnyNWy(),
+                        unit.getStartingAnySEx(), unit.getStartingAnySEy())) {
+                    continue;
+                }
+                if (isGroundHexProhibited(board, unit, c)) {
+                    continue;
+                }
+                int deployElev = computeDeployElevation(board, unit, c);
+                if (unit.isLocationProhibited(c, deployElev)) {
+                    continue;
+                }
+                if (Compute.stackingViolation(game, unit.getId(), c, unit.climbMode()) != null) {
+                    continue;
+                }
+                boolean enemyInHex = false;
+                for (Entity other : game.getEntitiesVector()) {
+                    if (other != null && other.getId() != unit.getId() && isUnitAlive(other)
+                            && other.isDeployed() && c.equals(other.getPosition())
+                            && other.isEnemyOf(unit)) {
+                        enemyInHex = true;
+                        break;
+                    }
+                }
+                if (enemyInHex) {
+                    continue;
+                }
+                int destIdx = y * w + x;
+                if (isInfantry) {
+                    out.add(new DeployOption(unit, c, destIdx, 0, deployElev));
+                } else {
+                    for (int f = 0; f < 6; f++) {
+                        out.add(new DeployOption(unit, c, destIdx, f, deployElev));
+                    }
+                }
+            }
+        }
+        out.sort(Comparator.comparingInt((DeployOption d) -> d.destIdx)
+                .thenComparingInt(d -> d.finalFacing));
+        return out;
+    }
+
+    /** Build canonical Deployment mask + executable DeployOption list aligned with {@code path_index}. */
+    public static List<DeployOption> buildDeploymentMask(
+            Game game,
+            CanonicalRoster roster,
+            List<Entity> deployables,
+            List<RLActionMask.RLPathMask> maskOut) {
+        List<DeployOption> optsOut = new ArrayList<>();
+        maskOut.clear();
+        List<Entity> sortedUnits = new ArrayList<>();
+        for (Entity u : deployables) {
+            if (u != null && roster.indexByEntityId.containsKey(u.getId())) {
+                sortedUnits.add(u);
+            }
+        }
+        sortedUnits.sort(Comparator.comparingInt(e -> roster.indexByEntityId.get(e.getId())));
+
+        int pathIdx = 0;
+        for (Entity u : sortedUnits) {
+            int srcIdx = roster.indexByEntityId.get(u.getId());
+            List<DeployOption> opts = computeDeploymentOptions(game, u);
+            for (DeployOption opt : opts) {
+                optsOut.add(opt);
+                RLActionMask.RLPathMask pm = new RLActionMask.RLPathMask();
+                pm.source_entity_index = srcIdx;
+                pm.path_index = pathIdx++;
+                pm.dest_index = opt.destIdx;
+                pm.dest_x = opt.dest.getX();
+                pm.dest_y = opt.dest.getY();
+                pm.dest_facing = opt.finalFacing;
+                pm.mp_used = 0;
+                pm.hexes_moved = 0;
+                pm.move_mode = 0;
+                pm.tmm = 0;
+                pm.ends_prone = false;
+                pm.psr_risk = false;
+                pm.is_walk = false;
+                pm.is_run = false;
+                pm.is_jump = false;
+                pm.has_masc = false;
+                pm.has_supercharger = false;
+                maskOut.add(pm);
+            }
+        }
+        return optsOut;
     }
 
     /**
@@ -377,6 +623,85 @@ public final class RLTensorBuilder {
     }
 
     /** Exact canonical 89-dim normalized unit feature vector (Mek + Tank + Infantry). */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Integer> BASE_BV_BY_MODEL =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Exact base initial BV ({@code ignoreC3=true, ignoreSkill=true}), invariant to pilot skill
+     * (e.g., 3/4 Veteran pilots or Infantry Anti-Mek piloting skill 8) and post-damage HP loss.
+     */
+    public static int baseInitialBv(Entity e) {
+        if (e == null) {
+            return 0;
+        }
+        String key = e.getShortNameRaw();
+        if (key != null && !key.isEmpty()) {
+            Integer cached = BASE_BV_BY_MODEL.get(key);
+            if (cached != null && cached > 0) {
+                return cached;
+            }
+        }
+        // If unit is pristine (undamaged armor/internal/ammo/weapons/systems), calculateBattleValue(true, true) is exact base initial BV!
+        if (isUnitAlive(e)) {
+            boolean pristine = true;
+            int numLocs = Math.min(8, e.locations());
+            for (int loc = 0; loc < numLocs; loc++) {
+                if (e.getArmor(loc, false) != e.getOArmor(loc, false)
+                        || e.getInternal(loc) != e.getOInternal(loc)
+                        || (e.hasRearArmor(loc) && e.getArmor(loc, true) != e.getOArmor(loc, true))) {
+                    pristine = false;
+                    break;
+                }
+            }
+            if (pristine) {
+                for (AmmoMounted am : e.getAmmo()) {
+                    int fullShots = (am != null && am.getType() != null)
+                            ? Math.max(am.getOriginalShots(), am.getType().getShots()) : 0;
+                    if (am != null && (am.isDestroyed() || am.isHit()
+                            || am.getUsableShotsLeft() < fullShots)) {
+                        pristine = false;
+                        break;
+                    }
+                }
+            }
+            if (pristine) {
+                for (WeaponMounted wm : e.getWeaponList()) {
+                    if (wm != null && (wm.isDestroyed() || wm.isHit())) {
+                        pristine = false;
+                        break;
+                    }
+                }
+            }
+            if (pristine && e instanceof Tank tk) {
+                if (tk.isEngineHit() || tk.getSensorHits() > 0 || tk.getMotiveDamage() > 0 || tk.isImmobile()) {
+                    pristine = false;
+                }
+            }
+            if (pristine) {
+                int bv = e.calculateBattleValue(true, true);
+                if (bv > 0 && key != null && !key.isEmpty()) {
+                    BASE_BV_BY_MODEL.put(key, bv);
+                }
+                return bv;
+            }
+        }
+        if (key != null && !key.isEmpty()) {
+            try {
+                var cache = megamek.common.loaders.MekSummaryCache.getInstance();
+                if (cache != null && cache.isInitialized()) {
+                    var ms = cache.getMek(key);
+                    if (ms != null && ms.getBV() > 0) {
+                        BASE_BV_BY_MODEL.put(key, ms.getBV());
+                        return ms.getBV();
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fall back to stored initial BV
+            }
+        }
+        return e.getInitialBV() > 0 ? e.getInitialBV() : e.calculateBattleValue(true, true);
+    }
+
     public static float[] extractUnitFeatures(
             Game game,
             Entity e,
@@ -399,12 +724,19 @@ public final class RLTensorBuilder {
             boolean pendingArmRa) {
         float wDenom = (float) Math.max(boardWidth - 1, 1);
         float hDenom = (float) Math.max(boardHeight - 1, 1);
-        Coords pos = e.getPosition() != null ? e.getPosition() : fallbackPos;
-        float xNorm = pos != null ? (2.0f * (pos.getX() / wDenom) - 1.0f) : 0.0f;
-        float yNorm = pos != null ? (2.0f * (pos.getY() / hDenom) - 1.0f) : 0.0f;
+        boolean deployed = e.isDeployed();
+        Coords pos = deployed ? (e.getPosition() != null ? e.getPosition() : fallbackPos) : null;
+        float xNorm = (deployed && pos != null) ? (2.0f * (pos.getX() / wDenom) - 1.0f) : 0.0f;
+        float yNorm = (deployed && pos != null) ? (2.0f * (pos.getY() / hDenom) - 1.0f) : 0.0f;
 
-        int facing = ((e.getFacing() % 6) + 6) % 6;
-        int secFacing = ((e.getSecondaryFacing() % 6) + 6) % 6;
+        boolean isQuadMek = e instanceof Mek && e.entityIsQuad();
+        boolean isBipedMek = e instanceof BipedMek || (e instanceof Mek && !isQuadMek);
+        boolean isVehicle = e instanceof Tank;
+        boolean isInfantry = (e instanceof Infantry) && !(e instanceof BattleArmor);
+
+        // Infantry platoons are 360-degree omnidirectional (canonical facing 0 matching unit.rs)
+        int facing = isInfantry ? 0 : (((e.getFacing() % 6) + 6) % 6);
+        int secFacing = isInfantry ? 0 : (((e.getSecondaryFacing() % 6) + 6) % 6);
         double fRad = facing * Math.PI / 3.0;
         double sfRad = secFacing * Math.PI / 3.0;
 
@@ -421,14 +753,21 @@ public final class RLTensorBuilder {
                     + e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_ENGINE, Mek.LOC_RIGHT_TORSO);
             sensorHits = e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_SENSORS, Mek.LOC_HEAD)
                     + e.getHitCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_SENSORS, Mek.LOC_CENTER_TORSO);
-            laPen = armActuatorPenalty(e, Mek.LOC_LEFT_ARM);
-            raPen = armActuatorPenalty(e, Mek.LOC_RIGHT_ARM);
+            if (isBipedMek) {
+                laPen = armActuatorPenalty(e, Mek.LOC_LEFT_ARM);
+                raPen = armActuatorPenalty(e, Mek.LOC_RIGHT_ARM);
+            }
             legHits = legActuatorHits(e);
+        } else if (e instanceof Tank tk) {
+            engineHits = tk.isEngineHit() ? 1 : 0;
+            sensorHits = tk.getSensorHits();
         }
 
         boolean alive = isUnitAlive(e);
-        boolean immobile = e.isImmobile() || (e instanceof Mek && (gyroHits >= 2 || engineHits >= 3));
-        int tmm = immobile ? 0 : targetMovementModifier(e.delta_distance, e.moved == EntityMovementType.MOVE_JUMP);
+        boolean immobile = isEffectivelyImmobile(e);
+        boolean tankStunned = (e instanceof Tank tk) && tk.getStunnedTurns() > 0;
+        int tmm = (immobile || !deployed) ? 0
+                : targetMovementModifier(e.delta_distance, e.moved == EntityMovementType.MOVE_JUMP);
 
         int speedMode = 0;
         if (e.moved == EntityMovementType.MOVE_WALK) {
@@ -458,25 +797,13 @@ public final class RLTensorBuilder {
             maxTotalInternal += Math.max(0, e.getOInternal(loc));
         }
 
-        boolean pilotUnconscious = (e.getCrew() != null && e.getCrew().isUnconscious())
-                || (e instanceof Tank tk && tk.getStunnedTurns() > 0);
+        boolean pilotUnconscious = (e.getCrew() != null && e.getCrew().isUnconscious()) || tankStunned;
         int crewHits = (e instanceof Mek && e.getCrew() != null) ? Math.min(6, Math.max(0, e.getCrew().getHits())) : 0;
+        boolean secFacingLocked = !canChangeSecondaryFacing(e);
+        boolean donePhase = (game != null && game.getPhase() != null && game.getPhase().isDeployment())
+                ? deployed : e.isDone();
 
-        boolean secFacingLocked;
-        if (e instanceof Mek) {
-            secFacingLocked = e.isProne();
-        } else if (e instanceof Tank tk) {
-            secFacingLocked = tk.hasNoTurret() || tk.isTurretLocked(tk.getLocTurret());
-        } else {
-            secFacingLocked = false;
-        }
-
-        boolean isBipedMek = e instanceof BipedMek || (e instanceof Mek && !e.entityIsQuad());
-        boolean isVehicle = e instanceof Tank;
-        boolean isInfantry = (e instanceof Infantry) && !(e instanceof BattleArmor);
-        boolean isOther = !isBipedMek && !isVehicle && !isInfantry;
-
-        int initBv = e.getInitialBV() > 0 ? e.getInitialBV() : e.calculateBattleValue(true, true);
+        int initBv = baseInitialBv(e);
 
         float[] f = new float[UNIT_FEAT_DIM];
         f[0] = isFriendly(e, localPlayer) ? 1.0f : 0.0f;
@@ -486,7 +813,7 @@ public final class RLTensorBuilder {
         f[4] = (float) Math.cos(fRad);
         f[5] = (float) Math.sin(sfRad);
         f[6] = (float) Math.cos(sfRad);
-        int heatCap = e.getHeatCapacity();
+        int heatCap = (e instanceof Mek) ? e.getHeatCapacity() : 0;
         if (!alive && e instanceof Mek) {
             int hitOnlySinks = 0;
             for (Mounted<?> m : e.getMisc()) {
@@ -497,7 +824,7 @@ public final class RLTensorBuilder {
             }
             heatCap = Math.max(0, heatCap - hitOnlySinks);
         }
-        f[7] = e.getHeat() / 30.0f;
+        f[7] = (e instanceof Mek) ? (e.getHeat() / 30.0f) : 0.0f;
         f[8] = heatCap / 30.0f;
         f[9] = totalArmor / (float) Math.max(maxTotalArmor, 1);
         f[10] = totalInternal / (float) Math.max(maxTotalInternal, 1);
@@ -505,9 +832,9 @@ public final class RLTensorBuilder {
         f[12] = speedMode / 3.0f;
         f[13] = gunnery / 8.0f;
         f[14] = piloting / 8.0f;
-        f[15] = (!alive || immobile) ? 0.0f : (e.getWalkMP() / 10.0f);
-        f[16] = (!alive || immobile) ? 0.0f : (e.getRunMP() / 15.0f);
-        f[17] = (!alive || immobile) ? 0.0f : (e.getJumpMP() / 10.0f);
+        f[15] = (!alive || immobile || tankStunned) ? 0.0f : (e.getWalkMP() / 10.0f);
+        f[16] = (!alive || immobile || tankStunned) ? 0.0f : (e.getRunMP() / 15.0f);
+        f[17] = (!alive || immobile || tankStunned) ? 0.0f : (e.getJumpMP() / 10.0f);
         f[18] = (float) e.getWeight() / 100.0f;
         f[19] = e.isProne() ? 1.0f : 0.0f;
         f[20] = alive ? 0.0f : 1.0f;
@@ -520,11 +847,11 @@ public final class RLTensorBuilder {
         f[27] = laPen / 4.0f;
         f[28] = raPen / 4.0f;
         f[29] = legHits / 8.0f;
-        f[30] = e.isDone() ? 1.0f : 0.0f;
+        f[30] = donePhase ? 1.0f : 0.0f;
         f[31] = isBipedMek ? 1.0f : 0.0f;
         f[32] = isVehicle ? 1.0f : 0.0f;
         f[33] = isInfantry ? 1.0f : 0.0f;
-        f[34] = isOther ? 1.0f : 0.0f;
+        f[34] = isQuadMek ? 1.0f : 0.0f;
         f[35] = e.getHeight() / 3.0f;
 
         // 36..43: Front armor ratios [0..7]
@@ -570,9 +897,9 @@ public final class RLTensorBuilder {
         for (int loc = 0; loc < 8; loc++) {
             f[58 + loc] = Math.min(explDmg[loc], 200.0f) / 200.0f;
         }
-        // 66..73: Absolute remaining front armor [0..7] `min(max(armor, 0), 75) / 50`
+        // 66..73: Absolute remaining front armor [0..7] `min(max(armor, 0), 100) / 50` (Assault Tank cap)
         for (int loc = 0; loc < numLocs; loc++) {
-            f[66 + loc] = Math.min(Math.max(0, e.getArmor(loc, false)), 75.0f) / 50.0f;
+            f[66 + loc] = Math.min(Math.max(0, e.getArmor(loc, false)), 100.0f) / 50.0f;
         }
         // 74..76: Absolute remaining rear armor [CT, RT, LT] `min(max(rear, 0), 30) / 20`
         for (int r = 0; r < 3; r++) {
@@ -585,23 +912,26 @@ public final class RLTensorBuilder {
         for (int loc = 0; loc < numLocs; loc++) {
             f[77 + loc] = Math.min(Math.max(0, e.getInternal(loc)), 52.5f) / 35.0f;
         }
-        // 85: Committed intra-round heat (movement + heatBuildup + pending weapon declarations)
-        int moveHeat = 0;
-        if (e.moved == EntityMovementType.MOVE_WALK) {
-            moveHeat = 1;
-        } else if (e.moved == EntityMovementType.MOVE_RUN) {
-            moveHeat = 2;
-        } else if (e.moved == EntityMovementType.MOVE_JUMP) {
-            moveHeat = Math.max(3, e.delta_distance);
+        // 85: Committed intra-round heat (Meks only; 0 for Vehicles/Infantry)
+        float committedHeat = 0.0f;
+        if (e instanceof Mek) {
+            int moveHeat = 0;
+            if (e.moved == EntityMovementType.MOVE_WALK) {
+                moveHeat = 1;
+            } else if (e.moved == EntityMovementType.MOVE_RUN) {
+                moveHeat = 2;
+            } else if (e.moved == EntityMovementType.MOVE_JUMP) {
+                moveHeat = Math.max(3, e.delta_distance);
+            }
+            committedHeat = Math.max(0, moveHeat + e.heatBuildup + pendingWeaponHeat);
         }
-        float committedHeat = Math.max(0, moveHeat + e.heatBuildup + pendingWeaponHeat);
         f[85] = Math.min(committedHeat, 45.0f) / 30.0f;
         // 86: Hexes moved this round (`min(delta_distance, 15) / 15`)
         f[86] = Math.min(Math.max(0, e.delta_distance), 15.0f) / 15.0f;
-        // 87..88: Left / Right Arm weapon fired or declared this round (Physical Punch legality)
-        boolean laFired = pendingArmLa;
-        boolean raFired = pendingArmRa;
-        if (e instanceof Mek) {
+        // 87..88: Left / Right Arm weapon fired or declared this round (Biped Physical Punch legality)
+        boolean laFired = isBipedMek && pendingArmLa;
+        boolean raFired = isBipedMek && pendingArmRa;
+        if (isBipedMek) {
             for (WeaponMounted wm : e.getWeaponList()) {
                 if (wm != null && wm.isUsedThisRound()) {
                     if (wm.getLocation() == Mek.LOC_LEFT_ARM) laFired = true;
@@ -611,7 +941,36 @@ public final class RLTensorBuilder {
         }
         f[87] = laFired ? 1.0f : 0.0f;
         f[88] = raFired ? 1.0f : 0.0f;
+        // 89..95: Combined-Arms Movement Mode one-hot [BIPED, QUAD, TRACKED, WHEELED, HOVER, INF_LEG/JUMP, INF_MOTORIZED]
+        f[89 + movementModeSlot(e)] = 1.0f;
+        // 96..98: Bounded Tank damage observables
+        if (e instanceof Tank tk) {
+            f[96] = Math.min(6, Math.max(0, tk.getMotivePenalty())) / 6.0f;
+            f[97] = tankStabilizerDamageFrac(tk);
+            f[98] = ((tk.isDriverHit() ? 1 : 0) + (tk.isCommanderHit() ? 1 : 0)) / 2.0f;
+        }
         return f;
+    }
+
+    private static float tankStabilizerDamageFrac(Tank tk) {
+        boolean[] hasWpn = new boolean[8];
+        for (WeaponMounted wm : canonicalWeaponList(tk)) {
+            int loc = wm.getLocation();
+            if (loc >= 0 && loc < 8) {
+                hasWpn[loc] = true;
+            }
+        }
+        int totalLocs = 0;
+        int damagedLocs = 0;
+        for (int loc = 0; loc < 8; loc++) {
+            if (hasWpn[loc]) {
+                totalLocs++;
+                if (loc < tk.locations() && tk.isStabiliserHit(loc)) {
+                    damagedLocs++;
+                }
+            }
+        }
+        return totalLocs == 0 ? 0.0f : (damagedLocs / (float) totalLocs);
     }
 
     private static int armActuatorPenalty(Entity e, int armLoc) {
@@ -633,7 +992,9 @@ public final class RLTensorBuilder {
 
     private static int legActuatorHits(Entity e) {
         int hits = 0;
-        int[] legs = new int[] { Mek.LOC_LEFT_LEG, Mek.LOC_RIGHT_LEG };
+        int[] legs = e.entityIsQuad()
+                ? new int[] { Mek.LOC_LEFT_LEG, Mek.LOC_RIGHT_LEG, Mek.LOC_LEFT_ARM, Mek.LOC_RIGHT_ARM }
+                : new int[] { Mek.LOC_LEFT_LEG, Mek.LOC_RIGHT_LEG };
         int[] sys = new int[] { Mek.ACTUATOR_HIP, Mek.ACTUATOR_UPPER_LEG, Mek.ACTUATOR_LOWER_LEG, Mek.ACTUATOR_FOOT };
         for (int leg : legs) {
             for (int s : sys) {
@@ -726,9 +1087,21 @@ public final class RLTensorBuilder {
                 && wt.getAmmoType().name().startsWith("SRM");
     }
 
+    /** Effective Infantry shooting strength (falls back to active internal troopers before first applyDamage). */
+    public static int infantryShootingStrength(Infantry inf) {
+        if (inf == null) {
+            return 0;
+        }
+        int ss = inf.getShootingStrength();
+        if (ss > 0) {
+            return ss;
+        }
+        return Math.max(0, inf.getInternal(Infantry.LOC_INFANTRY));
+    }
+
     public static float weaponMaxDamage(Entity owner, WeaponType wt) {
-        if (owner instanceof Infantry inf && wt instanceof InfantryWeapon iw) {
-            return (float) (iw.getInfantryDamage() * Math.max(0, inf.getShootingStrength()));
+        if (owner instanceof Infantry inf && wt instanceof InfantryWeapon) {
+            return (float) (inf.getDamagePerTrooper() * infantryShootingStrength(inf));
         }
         if (isClusterWeapon(wt)) {
             int rack = Math.max(1, wt.getRackSize());
@@ -737,11 +1110,30 @@ public final class RLTensorBuilder {
         return (float) Math.max(0, wt.getDamage());
     }
 
+    public static boolean isAntiInfantryBurst(WeaponType wt) {
+        if (wt == null) {
+            return false;
+        }
+        if (wt instanceof InfantryWeapon) {
+            return true;
+        }
+        if (wt.hasFlag(WeaponType.F_FLAMER) || wt.hasFlag(WeaponType.F_MG)) {
+            return true;
+        }
+        return wt.hasFlag(WeaponType.F_LASER) && wt.getDamage() == 3 && wt.getLongRange() == 3;
+    }
+
     public static boolean isWeaponReady(Entity owner, WeaponMounted wm) {
-        if (owner == null || wm == null) {
+        if (owner == null || wm == null || !isUnitAlive(owner)) {
             return false;
         }
         if (wm.isDestroyed() || wm.isHit() || wm.isJammed() || wm.isUsedThisRound()) {
+            return false;
+        }
+        if (owner instanceof Tank tk && (tk.getStunnedTurns() > 0 || tk.getSensorHits() >= 4)) {
+            return false;
+        }
+        if (owner instanceof Infantry inf && infantryShootingStrength(inf) <= 0) {
             return false;
         }
         int loc = wm.getLocation();
@@ -752,23 +1144,31 @@ public final class RLTensorBuilder {
         if (secLoc >= 0 && secLoc < owner.locations() && owner.isLocationBad(secLoc)) {
             return false;
         }
+        if (owner instanceof Infantry && wm.getType() instanceof InfantryWeapon) {
+            return true;
+        }
         int shots = pooledAmmoShots(owner, wm.getType());
         return shots < 0 || shots > 0;
     }
 
-    /** Exact canonical 21-dim normalized weapon feature vector (Mek + Tank + Infantry, 8-dim location one-hot). */
+    /** Exact canonical 23-dim normalized weapon feature vector (Mek + Tank + Infantry, 8-dim location one-hot). */
     public static float[] extractWeaponFeatures(Entity owner, WeaponMounted wm) {
         WeaponType wt = wm.getType();
-        boolean isCluster = isClusterWeapon(wt);
+        boolean isInfWpn = (owner instanceof Infantry) && (wt instanceof InfantryWeapon);
+        boolean isCluster = !isInfWpn && isClusterWeapon(wt);
         int rackSize = isCluster ? Math.max(1, wt.getRackSize()) : 1;
-        int pooled = pooledAmmoShots(owner, wt);
+        int pooled = isInfWpn ? -1 : pooledAmmoShots(owner, wt);
         float ammoRatio = (pooled < 0) ? 1.0f : (Math.min(pooled, 20) / 20.0f);
-        int loc = wm.getLocation();
+        int loc = isInfWpn ? 0 : wm.getLocation();
 
-        boolean isRearMounted = wm.isRearMounted() || (owner instanceof Tank && wm.getLocation() == Tank.LOC_REAR);
+        boolean isRearMounted = !isInfWpn
+                && (wm.isRearMounted() || (owner instanceof Tank && wm.getLocation() == Tank.LOC_REAR));
         boolean tracksSecondary;
         if (owner instanceof Mek) {
-            tracksSecondary = (wm.getLocation() != Mek.LOC_LEFT_LEG && wm.getLocation() != Mek.LOC_RIGHT_LEG);
+            boolean isLeg = (wm.getLocation() == Mek.LOC_LEFT_LEG || wm.getLocation() == Mek.LOC_RIGHT_LEG)
+                    || (owner.entityIsQuad() && (wm.getLocation() == Mek.LOC_LEFT_ARM
+                    || wm.getLocation() == Mek.LOC_RIGHT_ARM));
+            tracksSecondary = !isLeg;
         } else if (owner instanceof Tank tk) {
             tracksSecondary = (wm.getLocation() == tk.getLocTurret()
                     || (!tk.hasNoDualTurret() && wm.getLocation() == tk.getLocTurret2()));
@@ -777,34 +1177,39 @@ public final class RLTensorBuilder {
         }
 
         float[] wf = new float[WEAPON_FEAT_DIM];
-        wf[0] = Math.max(0, wt.getMinimumRange()) / 24.0f; // 0: min_range
-        wf[1] = Math.max(0, wt.getShortRange()) / 24.0f;   // 1: short_range
-        wf[2] = Math.max(0, wt.getMediumRange()) / 24.0f;  // 2: medium_range
-        wf[3] = Math.max(0, wt.getLongRange()) / 24.0f;    // 3: long_range
-        wf[4] = weaponMaxDamage(owner, wt) / 20.0f;        // 4: max_damage
-        wf[5] = isWeaponReady(owner, wm) ? 1.0f : 0.0f;    // 5: is_operable
-        wf[6] = isCluster ? 1.0f : 0.0f;                   // 6: is_cluster
-        wf[7] = rackSize / 20.0f;                          // 7: rack_size
-        wf[8] = ammoRatio;                                 // 8: ammo_ratio
-        wf[9] = Math.max(0, wt.getHeat()) / 15.0f;         // 9: heat
-        wf[10] = wt.hasFlag(WeaponType.F_FLAMER) ? 1.0f : 0.0f; // 10: is_heat_weapon
+        wf[0] = isInfWpn ? 0.0f : (Math.max(0, wt.getMinimumRange()) / 24.0f); // 0: min_range
+        wf[1] = Math.max(0, wt.getShortRange()) / 24.0f;                       // 1: short_range
+        wf[2] = Math.max(0, wt.getMediumRange()) / 24.0f;                      // 2: medium_range
+        wf[3] = Math.max(0, wt.getLongRange()) / 24.0f;                        // 3: long_range
+        wf[4] = weaponMaxDamage(owner, wt) / 20.0f;                            // 4: max_damage
+        wf[5] = isWeaponReady(owner, wm) ? 1.0f : 0.0f;                        // 5: is_operable
+        wf[6] = isCluster ? 1.0f : 0.0f;                                       // 6: is_cluster
+        wf[7] = rackSize / 20.0f;                                              // 7: rack_size
+        wf[8] = ammoRatio;                                                     // 8: ammo_ratio
+        wf[9] = isInfWpn ? 0.0f : (Math.max(0, wt.getHeat()) / 15.0f);         // 9: heat
+        wf[10] = wt.hasFlag(WeaponType.F_FLAMER) ? 1.0f : 0.0f;                // 10: is_heat_weapon
         if (loc >= 0 && loc < 8) {
-            wf[11 + loc] = 1.0f;                           // 11..18: categorical location one-hot
+            wf[11 + loc] = 1.0f;                                               // 11..18: categorical location one-hot
         }
-        wf[19] = isRearMounted ? 1.0f : 0.0f;              // 19: is_rear_mounted
-        wf[20] = tracksSecondary ? 1.0f : 0.0f;            // 20: tracks_secondary_facing
+        wf[19] = isRearMounted ? 1.0f : 0.0f;                                  // 19: is_rear_mounted
+        wf[20] = tracksSecondary ? 1.0f : 0.0f;                                // 20: tracks_secondary_facing
+        wf[21] = isAntiInfantryBurst(wt) ? 1.0f : 0.0f;                        // 21: is_anti_infantry_burst
+        wf[22] = isInfWpn ? 1.0f : 0.0f;                                       // 22: is_infantry_weapon
         return wf;
     }
 
     /** Compute legal MovePaths via MegaMek ShortestPathFinder and deduplicate canonically to match {@code movement.rs}. */
     public static List<CanonicalMove> computeCanonicalMoves(Game game, Entity mover) {
         List<CanonicalMove> result = new ArrayList<>();
-        if (mover == null || mover.getPosition() == null || !isUnitAlive(mover) || mover.isImmobile()) {
+        if (mover == null || !mover.isDeployed() || mover.getPosition() == null
+                || !isUnitAlive(mover) || isEffectivelyImmobile(mover)
+                || (mover instanceof Tank tk && tk.getStunnedTurns() > 0)) {
             return result;
         }
         Board board = game.getBoard();
         int width = board.getWidth();
         Coords startPos = mover.getPosition();
+        boolean isInfantry = mover instanceof Infantry && !(mover instanceof BattleArmor);
 
         // Save and temporarily clear prior-movement counters so hypothetical reachability
         // computed during Firing/Physical phases does not add mover.delta_distance to path hexes
@@ -821,7 +1226,8 @@ public final class RLTensorBuilder {
         mover.inReverse = false;
         try {
             List<MovePath> rawGround = new ArrayList<>();
-            int groundMove = Math.max(mover.getWalkMP(), mover.getRunMP());
+            int walkMp = mover.getWalkMP();
+            int groundMove = Math.max(walkMp, mover.getRunMP());
             if (groundMove > 0) {
                 Comparator<MovePath> mpThenMaxHexes = (a, b) -> {
                     int cmp = Integer.compare(a.getMpUsed(), b.getMpUsed());
@@ -842,6 +1248,26 @@ public final class RLTensorBuilder {
                 for (MovePath p : spfGround.allPaths()) {
                     if (isPathValidAndOnBoard(game, mover, p)) {
                         rawGround.add(p);
+                    }
+                }
+                // Backwards Walk/Cruise movement (TW p. 49 / MoveStep.java, Meks & Ground Vehicles)
+                if (walkMp > 0 && !mover.isProne() && !isInfantry) {
+                    var spfBack = new MovePathFinder<MovePath>(
+                            new MovePathRelaxer(),
+                            new NextStepsAdjacencyMap(MoveStepType.BACKWARDS),
+                            mpThenMaxHexes,
+                            game) {
+                        java.util.Collection<MovePath> allPaths() {
+                            return getPathCostMap().values();
+                        }
+                    };
+                    spfBack.addFilter(new MovePathLengthFilter(walkMp));
+                    spfBack.addFilter(new MovePathLegalityFilter(game));
+                    spfBack.run(new MovePath(game, mover, null));
+                    for (MovePath p : spfBack.allPaths()) {
+                        if (isPathValidAndOnBoard(game, mover, p)) {
+                            rawGround.add(p);
+                        }
                     }
                 }
                 // MovePathFinder keys by (Coords, Facing), so MovePathRelaxer overwrites stay-prone
@@ -872,12 +1298,11 @@ public final class RLTensorBuilder {
 
             // Deduplicate ground paths by (destIdx, finalFacing, endsProne) keeping min mpUsed, tie-break max hexesMoved
             Map<Long, CanonicalMove> bestGround = new HashMap<>();
-            int walkMp = mover.getWalkMP();
             for (MovePath p : rawGround) {
                 Coords dest = p.getFinalCoords();
                 if (dest == null) continue;
                 int destIdx = dest.getY() * width + dest.getX();
-                int facing = ((p.getFinalFacing() % 6) + 6) % 6;
+                int facing = isInfantry ? 0 : (((p.getFinalFacing() % 6) + 6) % 6);
                 boolean endsProne = p.getFinalProne();
                 int mpUsed = p.getMpUsed();
                 int hexesMoved = p.getHexesMoved();
@@ -894,7 +1319,7 @@ public final class RLTensorBuilder {
                     mode = 2; // MOVE_RUN
                 }
                 int tmm = targetMovementModifier(hexesMoved, false);
-                boolean psrRisk = groundPathHasPsrRisk(board, p);
+                boolean psrRisk = groundPathHasPsrRisk(board, mover, p);
 
                 long key = (((long) destIdx) << 8) | (((long) facing) << 1) | (endsProne ? 1L : 0L);
                 CanonicalMove prev = bestGround.get(key);
@@ -905,7 +1330,7 @@ public final class RLTensorBuilder {
             }
             result.addAll(bestGround.values());
 
-            // Jump paths (exclude jump-in-place dest == startPos matching movement.rs:413)
+            // Jump paths (exclude jump-in-place dest == startPos matching movement.rs)
             int jumpMove = mover.getJumpMP();
             if (jumpMove > 0 && !mover.isProne()) {
                 ShortestPathFinder spfJump = ShortestPathFinder.newInstanceOfOneToAll(
@@ -917,12 +1342,12 @@ public final class RLTensorBuilder {
                     Coords dest = p.getFinalCoords();
                     if (dest == null || dest.equals(startPos)) continue;
                     int destIdx = dest.getY() * width + dest.getX();
-                    int facing = ((p.getFinalFacing() % 6) + 6) % 6;
+                    int facing = isInfantry ? 0 : (((p.getFinalFacing() % 6) + 6) % 6);
                     int mpUsed = p.getMpUsed();
                     int straight = startPos.distance(dest);
                     int tmm = targetMovementModifier(straight, true);
                     Hex dh = board.getHex(dest);
-                    boolean psrRisk = dh != null && (dh.terrainLevel(Terrains.WATER) >= 1
+                    boolean psrRisk = (mover instanceof Mek) && dh != null && (dh.terrainLevel(Terrains.WATER) >= 1
                             || Math.max(dh.terrainLevel(Terrains.WOODS), dh.terrainLevel(Terrains.JUNGLE)) >= 2);
                     long key = (((long) destIdx) << 8) | (long) facing;
                     CanonicalMove prev = bestJump.get(key);
@@ -950,13 +1375,18 @@ public final class RLTensorBuilder {
         return result;
     }
 
-    private static boolean groundPathHasPsrRisk(Board board, MovePath p) {
+    private static boolean groundPathHasPsrRisk(Board board, Entity mover, MovePath p) {
+        if (!(mover instanceof Mek)) {
+            return false;
+        }
         for (MoveStep step : p.getStepVector()) {
             MoveStepType st = step.getType();
             if (st == MoveStepType.GET_UP) {
                 return true;
             }
-            if (st == MoveStepType.FORWARDS || st == MoveStepType.BACKWARDS) {
+            if (st == MoveStepType.FORWARDS || st == MoveStepType.BACKWARDS
+                    || st == MoveStepType.LATERAL_LEFT || st == MoveStepType.LATERAL_RIGHT
+                    || st == MoveStepType.LATERAL_LEFT_BACKWARDS || st == MoveStepType.LATERAL_RIGHT_BACKWARDS) {
                 Hex hx = board.getHex(step.getPosition());
                 if (hx != null && hx.terrainLevel(Terrains.WATER) >= 1) {
                     return true;
@@ -1033,21 +1463,42 @@ public final class RLTensorBuilder {
     }
 
     public static boolean isEligibleForCurrentPhase(Game game, CanonicalRoster roster, Entity e) {
-        if (!isUnitAlive(e) || e.isDone()) {
+        if (!isUnitAlive(e)) {
             return false;
         }
         GamePhase ph = game.getPhase();
         if (ph == null) {
             return false;
         }
+        if (ph.isDeployment()) {
+            return !e.isDeployed();
+        }
+        if (!e.isDeployed() || e.isDone()) {
+            return false;
+        }
         if (ph.isMovement()) {
-            return !e.isImmobile();
+            if (isEffectivelyImmobile(e)) {
+                return false;
+            }
+            if (e instanceof Tank tk && tk.getStunnedTurns() > 0) {
+                return false;
+            }
+            return true;
         }
         if (ph.isFiring()) {
-            return !e.isShutDown() && (e.getCrew() == null || !e.getCrew().isUnconscious());
+            if (e.isShutDown() || (e.getCrew() != null && e.getCrew().isUnconscious())) {
+                return false;
+            }
+            if (e instanceof Tank tk && (tk.getStunnedTurns() > 0 || tk.getSensorHits() >= 4)) {
+                return false;
+            }
+            return true;
         }
         if (ph.isPhysical()) {
-            if (e.isImmobile() || e.isProne() || e.isShutDown()
+            if (!(e instanceof Mek)) {
+                return false;
+            }
+            if (isEffectivelyImmobile(e) || e.isProne() || e.isShutDown()
                     || (e.getCrew() != null && e.getCrew().isUnconscious())) {
                 return false;
             }
@@ -1093,7 +1544,7 @@ public final class RLTensorBuilder {
         if (!isUnitAlive(e)) {
             return 0.0;
         }
-        double initBv = e.getInitialBV() > 0 ? e.getInitialBV() : e.calculateBattleValue(true, true);
+        double initBv = baseInitialBv(e);
         int numLocs = Math.min(8, e.locations());
         int totalArmor = 0;
         int maxTotalArmor = 0;
@@ -1163,9 +1614,9 @@ public final class RLTensorBuilder {
                 Integer ti = roster.indexByEntityId.get(waa.getTargetId());
                 if (shooter != null) {
                     Mounted<?> m = shooter.getEquipment(waa.getWeaponId());
-                    if (si != null && m instanceof WeaponMounted wm) {
+                    if (si != null && shooter instanceof Mek && m instanceof WeaponMounted wm) {
                         pendingHeat[si] += Math.max(0, wm.getType().getHeat());
-                        if (shooter instanceof Mek) {
+                        if (!shooter.entityIsQuad()) {
                             if (wm.getLocation() == Mek.LOC_LEFT_ARM) pendingArmLa[si] = true;
                             else if (wm.getLocation() == Mek.LOC_RIGHT_ARM) pendingArmRa[si] = true;
                         }
@@ -1180,18 +1631,20 @@ public final class RLTensorBuilder {
             }
         }
 
-        // Track reachable hexes for every alive non-immobile unit (both teams, all phases!)
+        // Track reachable hexes for every alive deployed non-immobile unit (both teams, all phases!)
+        boolean isDeploymentPhase = game.getPhase() != null && game.getPhase().isDeployment();
         List<Set<Integer>> unitReachableHexes = new ArrayList<>(numUnits);
         Set<Integer> friendlyCandidateHexes = new HashSet<>();
 
         int weaponNodeId = 0;
         for (int ui = 0; ui < numUnits; ui++) {
             Entity u = units.get(ui);
-            Coords pos = u.getPosition();
+            boolean deployed = u.isDeployed();
+            Coords pos = deployed ? u.getPosition() : null;
             if (pos != null && lastKnownPositions != null) {
                 lastKnownPositions.put(u.getId(), pos);
             }
-            Coords fallbackPos = lastKnownPositions != null ? lastKnownPositions.get(u.getId()) : null;
+            Coords fallbackPos = (deployed && lastKnownPositions != null) ? lastKnownPositions.get(u.getId()) : null;
             entityFeatures.add(extractUnitFeatures(
                     game, u, localPlayer, width, height, fallbackPos,
                     pendingHeat[ui], pendingArmLa[ui], pendingArmRa[ui]));
@@ -1199,7 +1652,7 @@ public final class RLTensorBuilder {
 
             boolean alive = isUnitAlive(u);
             boolean friendly = isFriendly(u, localPlayer);
-            if (alive && pos != null && board.contains(pos)) {
+            if (alive && deployed && pos != null && board.contains(pos)) {
                 int hidx = pos.getY() * width + pos.getX();
                 occupiesEdges.add(new int[] { ui, hidx });
                 if (friendly) {
@@ -1214,7 +1667,13 @@ public final class RLTensorBuilder {
             }
 
             Set<Integer> reachSet = new HashSet<>();
-            if (alive && !u.isImmobile()) {
+            if (alive && !deployed && isDeploymentPhase && friendly) {
+                for (DeployOption dop : computeDeploymentOptions(game, u)) {
+                    friendlyCandidateHexes.add(dop.destIdx);
+                }
+            }
+            if (alive && deployed && !isEffectivelyImmobile(u)
+                    && !(u instanceof Tank tk && tk.getStunnedTurns() > 0)) {
                 List<CanonicalMove> moves = movesByEntityId.getOrDefault(u.getId(), List.of());
                 Map<Integer, Integer> bestTmm = new HashMap<>();
                 for (CanonicalMove mv : moves) {
@@ -1260,18 +1719,19 @@ public final class RLTensorBuilder {
 
         for (int ui = 0; ui < numUnits; ui++) {
             Entity u = units.get(ui);
-            if (!isUnitAlive(u) || u.getPosition() == null) {
+            if (!isUnitAlive(u) || !u.isDeployed() || u.getPosition() == null) {
                 continue;
             }
             Hex uHex = board.getHex(u.getPosition());
             int uAbsElev = (uHex != null ? uHex.getLevel() : 0) + u.getElevation();
-            int uFacing = ((u.getFacing() % 6) + 6) % 6;
-            int uSecFacing = ((u.getSecondaryFacing() % 6) + 6) % 6;
+            boolean uIsInf = (u instanceof Infantry) && !(u instanceof BattleArmor);
+            int uFacing = uIsInf ? 0 : (((u.getFacing() % 6) + 6) % 6);
+            int uSecFacing = uIsInf ? 0 : (((u.getSecondaryFacing() % 6) + 6) % 6);
 
             for (int ti = 0; ti < numUnits; ti++) {
                 if (ui == ti) continue;
                 Entity t = units.get(ti);
-                if (!isUnitAlive(t) || t.getPosition() == null || !u.isEnemyOf(t)) {
+                if (!isUnitAlive(t) || !t.isDeployed() || t.getPosition() == null || !u.isEnemyOf(t)) {
                     continue;
                 }
                 LosEffects los = LosEffects.calculateLOS(game, u, t);
@@ -1291,7 +1751,8 @@ public final class RLTensorBuilder {
                         sinDef = 0.0f;
                         cosDef = 1.0f;
                     } else {
-                        int tFacing = ((t.getFacing() % 6) + 6) % 6;
+                        boolean tIsInf = (t instanceof Infantry) && !(t instanceof BattleArmor);
+                        int tFacing = tIsInf ? 0 : (((t.getFacing() % 6) + 6) % 6);
                         double relAtk = u.getPosition().radian(t.getPosition()) - uSecFacing * piOver3;
                         double relDef = t.getPosition().radian(u.getPosition()) - tFacing * piOver3;
                         sinAtk = (float) Math.sin(relAtk);
@@ -1305,9 +1766,11 @@ public final class RLTensorBuilder {
 
             if (!isFriendly(u, localPlayer)) {
                 int maxR = 0;
-                for (WeaponMounted wm : u.getWeaponList()) {
-                    if (!wm.isDestroyed()) {
-                        maxR = Math.max(maxR, wm.getType().getLongRange());
+                for (WeaponMounted wm : roster.orderedWeapons(u)) {
+                    if (!wm.isDestroyed() && !wm.isJammed()) {
+                        WeaponType wt = wm.getType();
+                        int lr = (wt instanceof InfantryWeapon iw) ? (iw.getInfantryRange() * 3) : wt.getLongRange();
+                        maxR = Math.max(maxR, lr);
                     }
                 }
                 if (maxR > 0) {
@@ -1397,7 +1860,7 @@ public final class RLTensorBuilder {
         int enActLeft = 0;
         for (Entity u : units) {
             boolean friendly = isFriendly(u, localPlayer);
-            double uInit = u.getInitialBV() > 0 ? u.getInitialBV() : u.calculateBattleValue(true, true);
+            double uInit = baseInitialBv(u);
             double uCur = computeSurvivingBv(u);
             if (friendly) {
                 myInitBv += uInit;
@@ -1415,11 +1878,12 @@ public final class RLTensorBuilder {
         }
         float totalInitBv = (float) Math.max(myInitBv + enInitBv, 1.0);
 
-        float phaseId = 2.0f;
+        float phaseId = 3.0f;
         if (game.getPhase() != null) {
-            if (game.getPhase().isMovement()) phaseId = 0.0f;
-            else if (game.getPhase().isFiring()) phaseId = 1.0f;
-            else if (game.getPhase().isPhysical()) phaseId = 2.0f;
+            if (game.getPhase().isDeployment()) phaseId = 0.0f;
+            else if (game.getPhase().isMovement()) phaseId = 1.0f;
+            else if (game.getPhase().isFiring()) phaseId = 2.0f;
+            else if (game.getPhase().isPhysical()) phaseId = 3.0f;
         }
         boolean initWin = initiativeWinnerOverride != null
                 ? initiativeWinnerOverride
@@ -1428,7 +1892,7 @@ public final class RLTensorBuilder {
         float[] globalContext = new float[] {
                 Math.min(turnCounter, 300) / 300.0f,       // 0: turn_norm (compact [0, 1])
                 game.getRoundCount() / 30.0f,              // 1: round_norm
-                phaseId / 2.0f,                            // 2: phase_id_norm
+                phaseId / 3.0f,                            // 2: phase_id_norm (0=Deploy..3=Phys)
                 initWin ? 1.0f : 0.0f,                     // 3: is_initiative_winner
                 myActLeft / 12.0f,                         // 4: my_activations_left
                 enActLeft / 12.0f,                         // 5: enemy_activations_left
@@ -1492,7 +1956,7 @@ public final class RLTensorBuilder {
         }
         meta.put("locations", locs);
         List<String> wNames = new ArrayList<>();
-        for (WeaponMounted wm : e.getWeaponList()) {
+        for (WeaponMounted wm : canonicalWeaponList(e)) {
             String nm = wm.getType().getName();
             int pooled = pooledAmmoShots(e, wm.getType());
             if (pooled >= 0) {
@@ -1545,6 +2009,10 @@ public final class RLTensorBuilder {
                 pm.source_entity_index = srcIdx;
                 pm.path_index = pathIdx++;
                 pm.dest_index = cm.destIdx;
+                if (cm.path != null && cm.path.getFinalCoords() != null) {
+                    pm.dest_x = cm.path.getFinalCoords().getX();
+                    pm.dest_y = cm.path.getFinalCoords().getY();
+                }
                 pm.dest_facing = cm.finalFacing;
                 pm.mp_used = cm.mpUsed;
                 pm.hexes_moved = cm.hexesMoved;
@@ -1582,28 +2050,26 @@ public final class RLTensorBuilder {
         sortedShooters.sort(Comparator.comparingInt(e -> roster.indexByEntityId.get(e.getId())));
 
         for (Entity shooter : sortedShooters) {
+            if (!shooter.isDeployed() || shooter.getPosition() == null) continue;
+            if (shooter instanceof Tank tk && (tk.getStunnedTurns() > 0 || tk.getSensorHits() >= 4)) {
+                continue;
+            }
             int srcIdx = roster.indexByEntityId.get(shooter.getId());
             int originalSecFacing = shooter.getSecondaryFacing();
-
-            List<Integer> twists;
-            if (shooter instanceof Mek) {
-                twists = shooter.isProne() ? List.of(0) : List.of(-1, 0, 1);
-            } else {
-                List<Integer> fc = new ArrayList<>(FireControl.getValidFacingChanges(shooter));
-                if (!fc.contains(0)) fc.add(0);
-                fc.sort(Integer::compareTo);
-                twists = fc;
-            }
+            boolean canTwist = canChangeSecondaryFacing(shooter);
+            List<Integer> twists = validTwistsFor(shooter);
 
             try {
                 for (int tw : twists) {
-                    int newFacing = ((shooter.getFacing() + tw) % 6 + 6) % 6;
-                    shooter.setSecondaryFacing(newFacing, false);
+                    if (canTwist) {
+                        int newFacing = ((shooter.getFacing() + tw) % 6 + 6) % 6;
+                        shooter.setSecondaryFacing(newFacing, false);
+                    }
 
                     List<RLActionMask.RLTargetMask> targetsMask = new ArrayList<>();
                     for (int ti = 0; ti < roster.units.size(); ti++) {
                         Entity target = roster.units.get(ti);
-                        if (!isUnitAlive(target) || !target.isEnemyOf(shooter)) continue;
+                        if (!isUnitAlive(target) || !target.isDeployed() || !target.isEnemyOf(shooter)) continue;
                         if (shooter.getPosition() == null || target.getPosition() == null) continue;
 
                         boolean inFrontArc = ComputeArc.isInArc(
@@ -1627,9 +2093,10 @@ public final class RLTensorBuilder {
                                 continue;
                             }
                             WeaponType wt = wm.getType();
-                            boolean isCluster = isClusterWeapon(wt);
+                            boolean isInfWpn = (shooter instanceof Infantry) && (wt instanceof InfantryWeapon);
+                            boolean isCluster = !isInfWpn && isClusterWeapon(wt);
                             int rack = isCluster ? Math.max(1, wt.getRackSize()) : 1;
-                            int pooled = pooledAmmoShots(shooter, wt);
+                            int pooled = isInfWpn ? -1 : pooledAmmoShots(shooter, wt);
 
                             RLActionMask.RLWeaponMask wData = new RLActionMask.RLWeaponMask();
                             wData.weapon_id = roster.weaponNodeOffset[srcIdx] + wi;
@@ -1637,13 +2104,21 @@ public final class RLTensorBuilder {
                             wData.weapon_name = wm.getName();
                             wData.to_hit = thVal;
                             wData.secondary_to_hit = thVal + secondaryPenalty;
-                            wData.weapon_heat = (float) Math.max(0, wt.getHeat());
+                            wData.weapon_heat = (shooter instanceof Mek) ? (float) Math.max(0, wt.getHeat()) : 0.0f;
                             wData.ammo_ratio = (pooled < 0) ? 1.0f : (Math.min(pooled, 20) / 20.0f);
                             wData.base_damage = weaponMaxDamage(shooter, wt);
                             wData.is_cluster = isCluster;
-                            wData.is_lrm = isLrmWeapon(wt);
-                            wData.is_srm = isSrmWeapon(wt);
+                            wData.is_lrm = !isInfWpn && isLrmWeapon(wt);
+                            wData.is_srm = !isInfWpn && isSrmWeapon(wt);
                             wData.rack_size = rack;
+                            wData.is_infantry_weapon = isInfWpn;
+                            if (isInfWpn && shooter instanceof Infantry inf) {
+                                wData.infantry_shooters = infantryShootingStrength(inf);
+                                wData.infantry_dmg_per_trooper = (float) inf.getDamagePerTrooper();
+                            } else {
+                                wData.infantry_shooters = 0;
+                                wData.infantry_dmg_per_trooper = 0.0f;
+                            }
                             validWeapons.add(wData);
                         }
 
@@ -1693,12 +2168,16 @@ public final class RLTensorBuilder {
         sortedShooters.sort(Comparator.comparingInt(e -> roster.indexByEntityId.get(e.getId())));
 
         for (Entity shooter : sortedShooters) {
+            if (!(shooter instanceof Mek) || !shooter.isDeployed() || shooter.getPosition() == null) {
+                continue;
+            }
             int srcIdx = roster.indexByEntityId.get(shooter.getId());
-            if (shooter.getPosition() == null) continue;
+            boolean isQuad = shooter.entityIsQuad();
 
             for (int ti = 0; ti < roster.units.size(); ti++) {
                 Entity target = roster.units.get(ti);
-                if (!isUnitAlive(target) || !target.isEnemyOf(shooter) || target.getPosition() == null) {
+                if (!isUnitAlive(target) || !target.isDeployed() || !target.isEnemyOf(shooter)
+                        || target.getPosition() == null) {
                     continue;
                 }
                 if (shooter.getPosition().distance(target.getPosition()) != 1) {
@@ -1708,26 +2187,28 @@ public final class RLTensorBuilder {
                 List<RLActionMask.RLPhysicalMask> validAttacks = new ArrayList<>();
                 boolean tgtInf = target instanceof Infantry;
 
-                // 0: PunchLeft, 1: PunchRight
-                int[] arms = new int[] { PunchAttackAction.LEFT, PunchAttackAction.RIGHT };
-                int[] punchPo = new int[] { PhysicalOption.PUNCH_LEFT, PhysicalOption.PUNCH_RIGHT };
-                String[] punchNames = new String[] { "PUNCH_LEFT", "PUNCH_RIGHT" };
-                for (int i = 0; i < 2; i++) {
-                    ToHitData th = PunchAttackAction.toHit(game, shooter.getId(), target, arms[i], false);
-                    int val = th.getValue();
-                    if (val != TargetRoll.IMPOSSIBLE && val != TargetRoll.AUTOMATIC_FAIL && val <= 12) {
-                        RLActionMask.RLPhysicalMask att = new RLActionMask.RLPhysicalMask();
-                        att.action_type = punchPo[i];
-                        att.atk_kind_idx = i; // 0=PunchL, 1=PunchR
-                        att.name = punchNames[i];
-                        att.to_hit = val;
-                        att.base_damage = (float) PunchAttackAction.getDamageFor(shooter, arms[i], tgtInf, false);
-                        att.self_psr_risk = false;
-                        validAttacks.add(att);
+                // 0: PunchLeft, 1: PunchRight (Biped Meks only)
+                if (!isQuad) {
+                    int[] arms = new int[] { PunchAttackAction.LEFT, PunchAttackAction.RIGHT };
+                    int[] punchPo = new int[] { PhysicalOption.PUNCH_LEFT, PhysicalOption.PUNCH_RIGHT };
+                    String[] punchNames = new String[] { "PUNCH_LEFT", "PUNCH_RIGHT" };
+                    for (int i = 0; i < 2; i++) {
+                        ToHitData th = PunchAttackAction.toHit(game, shooter.getId(), target, arms[i], false);
+                        int val = th.getValue();
+                        if (val != TargetRoll.IMPOSSIBLE && val != TargetRoll.AUTOMATIC_FAIL && val <= 12) {
+                            RLActionMask.RLPhysicalMask att = new RLActionMask.RLPhysicalMask();
+                            att.action_type = punchPo[i];
+                            att.atk_kind_idx = i; // 0=PunchL, 1=PunchR
+                            att.name = punchNames[i];
+                            att.to_hit = val;
+                            att.base_damage = (float) PunchAttackAction.getDamageFor(shooter, arms[i], tgtInf, false);
+                            att.self_psr_risk = false;
+                            validAttacks.add(att);
+                        }
                     }
                 }
 
-                // 2: KickLeft, 3: KickRight
+                // 2: KickLeft, 3: KickRight (Biped rear legs & Quad front legs)
                 int[] legs = new int[] { KickAttackAction.LEFT, KickAttackAction.RIGHT };
                 int[] kickPo = new int[] { PhysicalOption.KICK_LEFT, PhysicalOption.KICK_RIGHT };
                 String[] kickNames = new String[] { "KICK_LEFT", "KICK_RIGHT" };
@@ -1746,18 +2227,20 @@ public final class RLTensorBuilder {
                     }
                 }
 
-                // 4: Push
-                ToHitData pushTh = PushAttackAction.toHit(game, shooter.getId(), target);
-                int pVal = pushTh.getValue();
-                if (pVal != TargetRoll.IMPOSSIBLE && pVal != TargetRoll.AUTOMATIC_FAIL && pVal <= 12) {
-                    RLActionMask.RLPhysicalMask att = new RLActionMask.RLPhysicalMask();
-                    att.action_type = PhysicalOption.PUSH_ATTACK;
-                    att.atk_kind_idx = 4;
-                    att.name = "PUSH";
-                    att.to_hit = pVal;
-                    att.base_damage = 0.0f;
-                    att.self_psr_risk = false;
-                    validAttacks.add(att);
+                // 4: Push (Biped Meks only)
+                if (!isQuad) {
+                    ToHitData pushTh = PushAttackAction.toHit(game, shooter.getId(), target);
+                    int pVal = pushTh.getValue();
+                    if (pVal != TargetRoll.IMPOSSIBLE && pVal != TargetRoll.AUTOMATIC_FAIL && pVal <= 12) {
+                        RLActionMask.RLPhysicalMask att = new RLActionMask.RLPhysicalMask();
+                        att.action_type = PhysicalOption.PUSH_ATTACK;
+                        att.atk_kind_idx = 4;
+                        att.name = "PUSH";
+                        att.to_hit = pVal;
+                        att.base_damage = 0.0f;
+                        att.self_psr_risk = false;
+                        validAttacks.add(att);
+                    }
                 }
 
                 if (!validAttacks.isEmpty()) {

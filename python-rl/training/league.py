@@ -546,6 +546,8 @@ def evaluate_head_to_head_rust(
     max_rounds: int = 30,
     snapshot_cache: Optional[SnapshotGPUCache] = None,
     infer_lock: Optional[threading.Lock] = None,
+    use_deployment: bool = False,
+    force_mix: str = "uniform",
 ) -> Dict[str, Any]:
     """
     Deterministic (`temp=0.0`), 50/50 mirrored head-to-head evaluation in `rust-sim` of
@@ -589,6 +591,8 @@ def evaluate_head_to_head_rust(
                 psi_prob=0.0,
                 seed=seed,
                 max_rounds=max_rounds,
+                use_deployment=use_deployment,
+                force_mix=force_mix,
             )
             obs_list = be.reset()
             while completed < num_matches:
@@ -641,6 +645,8 @@ def evaluate_head_to_head_rust(
                 psi_prob=0.0,
                 seed=seed,
                 max_rounds=max_rounds,
+                use_deployment=use_deployment,
+                force_mix=force_mix,
             )
             sides = [i % 2 for i in range(num_envs)]
             obs_list = be.reset()
@@ -933,9 +939,13 @@ class NashLeagueCoordinator:
         log_dir: Optional[Path] = None,
         seed: int = 42,
         max_rounds: int = 30,
+        use_deployment: bool = False,
+        force_mix: str = "uniform",
     ) -> None:
         self.board_paths = list(board_paths)
         self.mech_paths = list(mech_paths)
+        self.use_deployment = bool(use_deployment)
+        self.force_mix = str(force_mix)
         self.device = device
         self.roles = tuple(roles)
         if "main" not in self.roles:
@@ -1106,6 +1116,8 @@ class NashLeagueCoordinator:
                 psi_max_pool=64,
                 seed=self.seed + 1000 + r_idx * 313,
                 max_rounds=self.max_rounds,
+                use_deployment=self.use_deployment,
+                force_mix=self.force_mix,
             )
             worker = ImpalaActorWorker(
                 worker_id=r_idx,
@@ -1403,6 +1415,8 @@ class NashLeagueCoordinator:
                     max_rounds=self.max_rounds,
                     snapshot_cache=self.snapshot_cache,
                     infer_lock=self._shared_infer_lock,
+                    use_deployment=self.use_deployment,
+                    force_mix=self.force_mix,
                 )
                 self.eval_payoff.set_pair_counts("main", opp.name, h2h["wins"], h2h["losses"], h2h["draws"])
                 det_tac.add_inplace(h2h["tactical"])
@@ -1437,6 +1451,8 @@ class NashLeagueCoordinator:
                         max_rounds=self.max_rounds,
                         snapshot_cache=None,
                         infer_lock=self._shared_infer_lock,
+                        use_deployment=self.use_deployment,
+                        force_mix=self.force_mix,
                     )
                     self.eval_payoff.set_pair_counts(
                         opp.name,
@@ -1561,6 +1577,8 @@ class NashLeagueCoordinator:
                 bot_profile=self.bot_profile,
                 seed=9999,
                 max_rounds=self.max_rounds,
+                use_deployment=self.use_deployment,
+                force_mix=self.force_mix,
             )
             ev4_wr = -1.0
             ev5_wr = -1.0
@@ -1578,6 +1596,8 @@ class NashLeagueCoordinator:
                     bot_profile="princess",
                     seed=14444,
                     max_rounds=self.max_rounds,
+                    use_deployment=self.use_deployment,
+                    force_mix=self.force_mix,
                 )
                 ev4_wr = float(ev4["win_rate"])
                 extra_str += f" | [4v4-DEF={ev4_wr:.1%}]"
@@ -1594,6 +1614,8 @@ class NashLeagueCoordinator:
                     bot_profile="hard_tactical",
                     seed=15555,
                     max_rounds=self.max_rounds,
+                    use_deployment=self.use_deployment,
+                    force_mix=self.force_mix,
                 )
                 ev5_wr = float(ev5["win_rate"])
                 extra_str += f" | [5v5-HARD={ev5_wr:.1%}]"
@@ -1998,6 +2020,8 @@ class NashLeagueCoordinator:
                         bot_profile=self.bot_profile,
                         seed=9999,
                         max_rounds=self.max_rounds,
+                        use_deployment=self.use_deployment,
+                        force_mix=self.force_mix,
                     )
                     metrics["eval_win_rate"] = ev["win_rate"]
                     metrics["eval_score_rate"] = ev["score_rate"]
@@ -2015,6 +2039,8 @@ class NashLeagueCoordinator:
                             bot_profile="princess",
                             seed=14444,
                             max_rounds=self.max_rounds,
+                            use_deployment=self.use_deployment,
+                            force_mix=self.force_mix,
                         )
                         metrics["eval_4v4_def"] = ev4["win_rate"]
                         extra_str += f" | [4v4-DEF={ev4['win_rate']:.1%}]"
@@ -2031,6 +2057,8 @@ class NashLeagueCoordinator:
                             bot_profile="hard_tactical",
                             seed=15555,
                             max_rounds=self.max_rounds,
+                            use_deployment=self.use_deployment,
+                            force_mix=self.force_mix,
                         )
                         metrics["eval_5v5_hard"] = ev5["win_rate"]
                         extra_str += f" | [5v5-HARD={ev5['win_rate']:.1%}]"

@@ -88,6 +88,8 @@ def train_stage1_vs_bot(
     log_dir: Optional[Path] = None,
     seed: int = 42,
     max_rounds: int = 30,
+    use_deployment: bool = False,
+    force_mix: str = "uniform",
 ) -> Dict[str, Any]:
     """
     Purely model-free Pure 1-Pass Macro-Level IMPALA V-Trace vs. stationary opponent
@@ -142,6 +144,7 @@ def train_stage1_vs_bot(
                 random_map=False,
                 princess_suite=megamek_princess_suite,
                 start_match=a_idx * 16,
+                use_deployment=use_deployment,
             )
             be: BatchedEnvBackend = MegaMekSocketBackend(
                 schedule=sched,
@@ -168,6 +171,8 @@ def train_stage1_vs_bot(
                 psi_max_pool=64,
                 seed=seed + a_idx * 997,
                 max_rounds=max_rounds,
+                use_deployment=use_deployment,
+                force_mix=force_mix,
             )
         backends.append(be)
         workers.append(
@@ -293,6 +298,8 @@ def train_stage1_vs_bot(
                     bot_profile=bot_profile,
                     seed=7777 + upd,
                     max_rounds=max_rounds,
+                    use_deployment=use_deployment,
+                    force_mix=force_mix,
                 )
                 metrics["eval_win_rate"] = ev["win_rate"]
                 metrics["eval_score_rate"] = ev["score_rate"]
@@ -310,6 +317,8 @@ def train_stage1_vs_bot(
                         bot_profile="princess",
                         seed=14444 + upd,
                         max_rounds=max_rounds,
+                        use_deployment=use_deployment,
+                        force_mix=force_mix,
                     )
                     metrics["eval_4v4_def"] = ev4["win_rate"]
                     zs_str += f" | [4v4-DEF={ev4['win_rate']:.1%}]"
@@ -326,6 +335,8 @@ def train_stage1_vs_bot(
                         bot_profile="hard_tactical",
                         seed=15555 + upd,
                         max_rounds=max_rounds,
+                        use_deployment=use_deployment,
+                        force_mix=force_mix,
                     )
                     metrics["eval_5v5_hard"] = ev5["win_rate"]
                     zs_str += f" | [5v5-HARD={ev5['win_rate']:.1%}]"
@@ -422,6 +433,8 @@ def train_stage2_league(
     log_dir: Optional[Path] = None,
     seed: int = 42,
     max_rounds: int = 30,
+    use_deployment: bool = False,
+    force_mix: str = "uniform",
 ) -> Dict[str, Any]:
     """
     Stage 2 Self-Play League entrypoint delegating directly to `NashLeagueCoordinator`.
@@ -482,6 +495,8 @@ def train_stage2_league(
         log_dir=log_dir,
         seed=seed,
         max_rounds=max_rounds,
+        use_deployment=use_deployment,
+        force_mix=force_mix,
     )
     if tournament_only:
         return coord.run_tournament_checkpoint(

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "description": "Canonical shared StateGraph (combined-arms ground sigma-algebra), Canonical Weapon-Ordered ActionTree (with DECLARE_FIRE), and 3025 IntroTech ruleset contract shared across rust-sim, python-rl, and MegaMek Java.",
+  "description": "Canonical shared StateGraph (TRO 3025 Total Warfare Ground Combined Arms sigma-algebra: Biped/Quad Meks, Ground Combat Vehicles, Conventional Infantry + Deployment), Canonical Weapon-Ordered ActionTree (with DECLARE_FIRE & C6 TORSO_TWIST), and 3025 IntroTech ruleset contract shared across rust-sim, python-rl, and MegaMek Java.",
   "mek_location_order": [
     { "index": 0, "code": "HD", "name": "Head", "has_rear_armor": false },
     { "index": 1, "code": "CT", "name": "Center Torso", "has_rear_armor": true },
@@ -34,7 +34,7 @@
       ]
     },
     "unit": {
-      "dim": 89,
+      "dim": 99,
       "features": [
         { "index": 0, "name": "is_friendly", "formula": "1.0 if friendly else 0.0" },
         { "index": 1, "name": "x_norm", "formula": "2.0 * x / max(W - 1, 1) - 1.0" },
@@ -70,7 +70,7 @@
         { "index": 31, "name": "class_biped_mek", "formula": "1.0 if biped_mek else 0.0" },
         { "index": 32, "name": "class_vehicle", "formula": "1.0 if vehicle else 0.0" },
         { "index": 33, "name": "class_infantry", "formula": "1.0 if infantry else 0.0" },
-        { "index": 34, "name": "class_other", "formula": "1.0 if other else 0.0" },
+        { "index": 34, "name": "class_quad_mek", "formula": "1.0 if quad_mek else 0.0" },
         { "index": 35, "name": "height", "formula": "height / 3.0" },
         { "index": 36, "name": "armor_hd_ratio", "formula": "armor[HD] / max(o_armor[HD], 1)" },
         { "index": 37, "name": "armor_ct_ratio", "formula": "armor[CT] / max(o_armor[CT], 1)" },
@@ -93,7 +93,7 @@
         { "index": 54, "name": "internal_ll_ratio", "formula": "internal[LL] / max(o_internal[LL], 1)" },
         { "index": 55, "name": "initial_bv_norm", "formula": "initial_bv / 3000.0" },
         { "index": 56, "name": "crew_hits_norm", "formula": "min(pilot_hits, 6) / 6.0 (0.0 for Infantry/Vehicles without hit track)" },
-        { "index": 57, "name": "is_secondary_facing_locked", "formula": "1.0 if !can_change_secondary_facing (prone Mek, turretless Tank, or turret-locked Tank) else 0.0" },
+        { "index": 57, "name": "is_secondary_facing_locked", "formula": "1.0 if !can_change_secondary_facing (prone Mek, Quad Mek, turretless Tank, turret-locked Tank, or 360 Infantry) else 0.0" },
         { "index": 58, "name": "explosive_ammo_loc_0", "formula": "min(potential_explosion_dmg[loc 0: HD / Tank BODY], 200.0) / 200.0" },
         { "index": 59, "name": "explosive_ammo_loc_1", "formula": "min(potential_explosion_dmg[loc 1: CT / Tank FRONT], 200.0) / 200.0" },
         { "index": 60, "name": "explosive_ammo_loc_2", "formula": "min(potential_explosion_dmg[loc 2: RT / Tank RIGHT], 200.0) / 200.0" },
@@ -102,14 +102,14 @@
         { "index": 63, "name": "explosive_ammo_loc_5", "formula": "min(potential_explosion_dmg[loc 5: LA / Tank TURRET], 200.0) / 200.0" },
         { "index": 64, "name": "explosive_ammo_loc_6", "formula": "min(potential_explosion_dmg[loc 6: RL / Tank TURRET_2], 200.0) / 200.0" },
         { "index": 65, "name": "explosive_ammo_loc_7", "formula": "min(potential_explosion_dmg[loc 7: LL], 200.0) / 200.0" },
-        { "index": 66, "name": "armor_hd_abs", "formula": "min(max(armor[HD], 0), 75.0) / 50.0" },
-        { "index": 67, "name": "armor_ct_abs", "formula": "min(max(armor[CT], 0), 75.0) / 50.0" },
-        { "index": 68, "name": "armor_rt_abs", "formula": "min(max(armor[RT], 0), 75.0) / 50.0" },
-        { "index": 69, "name": "armor_lt_abs", "formula": "min(max(armor[LT], 0), 75.0) / 50.0" },
-        { "index": 70, "name": "armor_ra_abs", "formula": "min(max(armor[RA], 0), 75.0) / 50.0" },
-        { "index": 71, "name": "armor_la_abs", "formula": "min(max(armor[LA], 0), 75.0) / 50.0" },
-        { "index": 72, "name": "armor_rl_abs", "formula": "min(max(armor[RL], 0), 75.0) / 50.0" },
-        { "index": 73, "name": "armor_ll_abs", "formula": "min(max(armor[LL], 0), 75.0) / 50.0" },
+        { "index": 66, "name": "armor_hd_abs", "formula": "min(max(armor[HD], 0), 100.0) / 50.0" },
+        { "index": 67, "name": "armor_ct_abs", "formula": "min(max(armor[CT], 0), 100.0) / 50.0" },
+        { "index": 68, "name": "armor_rt_abs", "formula": "min(max(armor[RT], 0), 100.0) / 50.0" },
+        { "index": 69, "name": "armor_lt_abs", "formula": "min(max(armor[LT], 0), 100.0) / 50.0" },
+        { "index": 70, "name": "armor_ra_abs", "formula": "min(max(armor[RA], 0), 100.0) / 50.0" },
+        { "index": 71, "name": "armor_la_abs", "formula": "min(max(armor[LA], 0), 100.0) / 50.0" },
+        { "index": 72, "name": "armor_rl_abs", "formula": "min(max(armor[RL], 0), 100.0) / 50.0" },
+        { "index": 73, "name": "armor_ll_abs", "formula": "min(max(armor[LL], 0), 100.0) / 50.0" },
         { "index": 74, "name": "rear_armor_ct_abs", "formula": "min(max(rear_armor[CT], 0), 30.0) / 20.0" },
         { "index": 75, "name": "rear_armor_rt_abs", "formula": "min(max(rear_armor[RT], 0), 30.0) / 20.0" },
         { "index": 76, "name": "rear_armor_lt_abs", "formula": "min(max(rear_armor[LT], 0), 30.0) / 20.0" },
@@ -124,11 +124,21 @@
         { "index": 85, "name": "committed_round_heat", "formula": "min(movement_heat + heat_buildup + pending_weapon_heat, 45.0) / 30.0" },
         { "index": 86, "name": "hexes_moved_norm", "formula": "min(hexes_moved, 15.0) / 15.0" },
         { "index": 87, "name": "arm_fired_la", "formula": "1.0 if LA weapon fired/declared this round else 0.0" },
-        { "index": 88, "name": "arm_fired_ra", "formula": "1.0 if RA weapon fired/declared this round else 0.0" }
+        { "index": 88, "name": "arm_fired_ra", "formula": "1.0 if RA weapon fired/declared this round else 0.0" },
+        { "index": 89, "name": "move_mode_biped", "formula": "1.0 if BIPED else 0.0" },
+        { "index": 90, "name": "move_mode_quad", "formula": "1.0 if QUAD else 0.0" },
+        { "index": 91, "name": "move_mode_tracked", "formula": "1.0 if TRACKED else 0.0" },
+        { "index": 92, "name": "move_mode_wheeled", "formula": "1.0 if WHEELED else 0.0" },
+        { "index": 93, "name": "move_mode_hover", "formula": "1.0 if HOVER else 0.0" },
+        { "index": 94, "name": "move_mode_inf_leg", "formula": "1.0 if INF_LEG or INF_JUMP else 0.0" },
+        { "index": 95, "name": "move_mode_inf_motorized", "formula": "1.0 if INF_MOTORIZED else 0.0" },
+        { "index": 96, "name": "motive_penalty_norm", "formula": "min(motive_penalty, 6) / 6.0" },
+        { "index": 97, "name": "stabilizer_damage_frac", "formula": "damaged_weapon_locs / max(weapon_locs, 1)" },
+        { "index": 98, "name": "tank_crew_pen_norm", "formula": "min(driver_hit + commander_hit, 2) / 2.0" }
       ]
     },
     "weapon": {
-      "dim": 21,
+      "dim": 23,
       "features": [
         { "index": 0, "name": "min_range", "formula": "min_range / 24.0" },
         { "index": 1, "name": "short_range", "formula": "short_range / 24.0" },
@@ -150,7 +160,9 @@
         { "index": 17, "name": "loc_6_rl", "formula": "1.0 if location == 6 else 0.0" },
         { "index": 18, "name": "loc_7_ll", "formula": "1.0 if location == 7 else 0.0" },
         { "index": 19, "name": "is_rear_mounted", "formula": "1.0 if rear_mounted (Mek rear mount or Tank LOC_REAR hull mount) else 0.0" },
-        { "index": 20, "name": "tracks_secondary_facing", "formula": "1.0 if weapon arc rotates with secondary_facing (Mek torso/arm/head, Tank turret, Infantry 360) else 0.0 (Tank hull FRONT/LEFT/RIGHT/REAR or Mek leg mount)" }
+        { "index": 20, "name": "tracks_secondary_facing", "formula": "1.0 if weapon arc rotates with secondary_facing (Mek torso/arm/head, Tank turret, Infantry 360) else 0.0 (Tank hull FRONT/LEFT/RIGHT/REAR or Mek leg mount)" },
+        { "index": 21, "name": "is_anti_infantry_burst", "formula": "1.0 if anti-infantry burst weapon (Machine Gun, Flamer, Small Laser, or Infantry weapon) else 0.0" },
+        { "index": 22, "name": "is_infantry_weapon", "formula": "1.0 if conventional infantry squad-weighted weapon else 0.0" }
       ]
     }
   },
@@ -159,7 +171,7 @@
     "features": [
       { "index": 0, "name": "turn_norm", "formula": "min(turn_number, 300) / 300.0" },
       { "index": 1, "name": "round_norm", "formula": "round_number / 30.0" },
-      { "index": 2, "name": "phase_id_norm", "formula": "phase_id / 2.0 (0=Movement, 1=Weapon, 2=Physical)" },
+      { "index": 2, "name": "phase_id_norm", "formula": "phase_id / 3.0 (0=Deployment, 1=Movement, 2=Weapon, 3=Physical)" },
       { "index": 3, "name": "is_initiative_winner", "formula": "1.0 if active_player_won_initiative else 0.0" },
       { "index": 4, "name": "my_activations_left", "formula": "my_activations_left / 12.0" },
       { "index": 5, "name": "enemy_activations_left", "formula": "enemy_activations_left / 12.0" },
@@ -253,7 +265,7 @@
         "name": "SELECT_UNIT",
         "parent": "root (-1)",
         "next_parent": "self",
-        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0", "0"]
+        "continuous_features": ["phase / 3.0", "0", "0", "0", "0", "0", "0"]
       },
       {
         "id": 1,
@@ -274,7 +286,7 @@
         "name": "TORSO_TWIST",
         "parent": "DECLARE_FIRE",
         "next_parent": "self",
-        "continuous_features": ["twist (-1.0, 0.0, 1.0)", "0", "0", "0", "0", "0", "0"]
+        "continuous_features": ["sin(twist * pi / 3.0)", "cos(twist * pi / 3.0)", "twist / 3.0", "0", "0", "0", "0"]
       },
       {
         "id": 4,
@@ -316,21 +328,43 @@
         "name": "END_OR_HOLD_FIRE",
         "parent": "SELECT_UNIT",
         "next_parent": "terminal (-2)",
-        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0", "0"]
+        "continuous_features": ["phase / 3.0", "0", "0", "0", "0", "0", "0"]
       },
       {
         "id": 10,
         "name": "DECLARE_FIRE",
         "parent": "SELECT_UNIT",
         "next_parent": "self",
-        "continuous_features": ["phase / 2.0", "0", "0", "0", "0", "0", "0"]
+        "continuous_features": ["phase / 3.0", "0", "0", "0", "0", "0", "0"]
       }
     ]
+  },
+  "combined_arms_scope": {
+    "era": "TRO 3025 / IntroTech Ground Combined Arms",
+    "unit_classes": ["BipedMek", "QuadMek", "Vehicle (Tracked/Wheeled/Hover)", "Infantry (Foot/Motorized/Jump)"],
+    "deployment": {
+      "enabled": true,
+      "player1_zone": "START_W (x in [0, 3))",
+      "player2_zone": "START_E (x in [W-3, W))",
+      "depth": 3,
+      "alternating_turn_order": true
+    },
+    "backwards_movement": {
+      "enabled": true,
+      "rule": "Walk/Cruise backwards allowed with delta_elev == 0 (no running backwards)."
+    },
+    "quad_lateral_shift": {
+      "enabled": true,
+      "rule": "Quad Meks may sidestep 1 hex diagonally (+1 extra MP, unchanged facing)."
+    },
+    "tank_turret_twists": [-2, -1, 0, 1, 2, 3],
+    "deferred_to_track_b2": ["Indirect LRM + Spotting", "Charge / Ram / DFA", "Anti-Mek Leg / Swarm", "Buildings / Fire / Smoke", "VTOLs"],
+    "deferred_to_track_d_3050": ["Battle Armor", "MASC / Superchargers", "3050 Tech (DHS, XL, CASE, ER/Pulse/Gauss/Ultra/LB-X/Streak)"]
   },
   "introtech_scope": {
     "mtf_filter": {
       "rules_level": 1,
-      "config": "Biped",
+      "configs": ["Biped", "Quad"],
       "techbase": "Inner Sphere",
       "excluded_weapons": ["SRT 6"]
     },

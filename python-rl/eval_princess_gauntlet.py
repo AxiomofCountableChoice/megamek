@@ -205,11 +205,21 @@ def _build_replay_frame(
         s_ang = math.atan2(u[5], u[6])
         sec_facing = int(round(s_ang / (math.pi / 3.0))) % 6
 
+        is_dep = True
+        if str(payload.get("context", "")).startswith("DEPLOYMENT"):
+            is_dep = bool(u[30] > 0.5)
+        u_class = "QUAD" if (len(u) > 34 and u[34] > 0.5) else (
+            "TANK" if (len(u) > 32 and u[32] > 0.5) else (
+                "INF" if (len(u) > 33 and u[33] > 0.5) else "MEK"
+            )
+        )
         m = meta_list[i] if i < len(meta_list) and isinstance(meta_list[i], dict) else {}
         units_snap.append({
             "idx": i,
             "id": int(m.get("id", i)),
             "name": str(m.get("short_name") or m.get("name") or f"Unit#{i}"),
+            "unit_class": u_class,
+            "deployed": is_dep,
             "friendly": bool(u[0] > 0.5),
             "x": ux,
             "y": uy,
@@ -273,6 +283,15 @@ def _format_live_action_summary(
         return f"Unit#{idx}"
 
     src_i = int(action_dict.get("selected_entity_id", -1))
+    if ctx.startswith("DEPLOYMENT"):
+        pidx = int(action_dict.get("selected_path_index", -1))
+        paths = mask.get("valid_paths") or []
+        if 0 <= pidx < len(paths):
+            pm = paths[pidx]
+            di = int(pm.get("dest_index", 0))
+            hx, hy = di % max(width, 1), di // max(width, 1)
+            return f"{uname(src_i)} DEPLOY -> ({hx+1:02d}{hy+1:02d}) F={pm.get('dest_facing')}"
+        return f"{uname(src_i)} Deploy#{pidx}"
     if ctx.startswith("MOVEMENT"):
         pidx = int(action_dict.get("selected_path_index", -1))
         paths = mask.get("valid_paths") or []
@@ -623,7 +642,7 @@ def export_live_megamek_replay_html(
 
       // 3. Units
       (fr.units || []).forEach(u => {{
-        if (u.destroyed) return;
+        if (u.destroyed || u.deployed === false) return;
         const [cx, cy] = pxpy(u.x, u.y);
         const g = document.createElementNS(ns, "g");
         g.style.cursor = "pointer";
@@ -771,6 +790,8 @@ def run_single_megamek_match(
     ]
     if spec.princess_skill:
         cmd.extend(["-p2Skill", spec.princess_skill])
+    if spec.use_deployment:
+        cmd.append("-useDeployment")
     if spec.board_path:
         cmd.extend(["-board", spec.board_path])
     else:
@@ -867,12 +888,14 @@ def run_single_megamek_match(
                     mtf_p = mtf_by_stem.get(full_name)
                     if mtf_p is None:
                         continue
+                    u_dep = bool(em.get("deployed", True))
                     rust_units.append({
                         "id": int(em["id"]),
                         "mtf": mtf_p,
                         "player": 0 if int(em.get("owner_id", -1)) == my_pid else 1,
-                        "x": int(em["x"]),
-                        "y": int(em["y"]),
+                        "deployed": u_dep,
+                        "x": int(em["x"]) if em.get("x") is not None else 0,
+                        "y": int(em["y"]) if em.get("y") is not None else 0,
                         "elevation": int(em.get("elevation", 0)),
                         "facing": int(em.get("facing", 0)),
                         "secondary_facing": int(em.get("secondary_facing", em.get("facing", 0))),
@@ -889,6 +912,16 @@ def run_single_megamek_match(
                         "pilot_hits": int(em.get("pilot_hits", 0)),
                         "pilot_unconscious": bool(em.get("pilot_unconscious", False)),
                         "pilot_dead": bool(em.get("pilot_dead", False)),
+                        "turret_locked": bool(em.get("turret_locked", False)),
+                        "immobilized": bool(em.get("immobilized", False)),
+                        "motive_damage": int(em.get("motive_damage", 0)),
+                        "motive_penalty": int(em.get("motive_penalty", 0)),
+                        "tank_sensor_hits": int(em.get("tank_sensor_hits", 0)),
+                        "tank_engine_hit": bool(em.get("tank_engine_hit", False)),
+                        "tank_stabilizer_hit": list(em.get("tank_stabilizer_hit") or [False] * 8),
+                        "driver_hit": bool(em.get("driver_hit", False)),
+                        "commander_hit": bool(em.get("commander_hit", False)),
+                        "stunned_turns": int(em.get("stunned_turns", 0)),
                         "armor_front": [max(0, int(v)) for v in em.get("armor_front", [])],
                         "armor_rear": [max(0, int(v)) for v in em.get("armor_rear", [])],
                         "internal": [max(0, int(v)) for v in em.get("internal", [])],
@@ -897,7 +930,13 @@ def run_single_megamek_match(
                         "weapons_status": em.get("weapons_status", []),
                     })
                 ctx_p = str(payload.get("context", ""))
-                ph_p = "MOVEMENT" if ctx_p.startswith("MOVEMENT") else ("FIRING" if ctx_p.startswith("WEAPON") else "PHYSICAL")
+                ph_p = (
+                    "DEPLOYMENT" if ctx_p.startswith("DEPLOYMENT") else (
+                        "MOVEMENT" if ctx_p.startswith("MOVEMENT") else (
+                            "FIRING" if ctx_p.startswith("WEAPON") else "PHYSICAL"
+                        )
+                    )
+                )
                 init_me = bool(payload.get("initiative_winner_is_me", False))
                 rust_obs = rust_sim_mod.extract_obs_from_parity_json(
                     spec.board_path,
@@ -1105,8 +1144,9 @@ def main() -> None:
     )
     parser.add_argument("--checkpoint", type=Path, required=True, help="Path to .pt checkpoint")
     parser.add_argument("--ensemble-ckpts", type=str, default=None, help="Optional comma-separated extra checkpoints for Product-of-Experts ensemble")
-    parser.add_argument("--preset", choices=["fast", "standard", "extended"], default="extended")
-    parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4, 5], default=4)
+    parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
+    parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4, 5, 6], default=4)
+    parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--matches", type=int, default=6)
     parser.add_argument("--start-match", type=int, default=0, help="Starting global match index for multi-wave gauntlets")
     parser.add_argument("--workers", type=int, default=3)
@@ -1175,6 +1215,7 @@ def main() -> None:
         princess_suite=args.princess_suite,
         princess_skill=args.princess_skill,
         start_match=args.start_match,
+        use_deployment=args.use_deployment,
     )
     if args.princess_suite == "hard4":
         prof_desc = "HARD(4)"

@@ -297,7 +297,9 @@ public class RLDataPipeline {
         String occSig = computeBoardOccupancySignature(game);
         Map<Integer, List<RLTensorBuilder.CanonicalMove>> out = new HashMap<>();
         for (Entity u : roster.units) {
-            if (RLTensorBuilder.isUnitAlive(u) && !u.isImmobile()) {
+            if (RLTensorBuilder.isUnitAlive(u) && u.isDeployed()
+                    && !RLTensorBuilder.isEffectivelyImmobile(u)
+                    && !(u instanceof megamek.common.units.Tank tk && tk.getStunnedTurns() > 0)) {
                 out.put(u.getId(), getOrComputeCanonicalMoves(game, u, occSig));
             }
         }
@@ -365,9 +367,7 @@ public class RLDataPipeline {
             byte[] dataBytes = new byte[len];
             dis.readFully(dataBytes);
 
-            if (!"DEPLOYMENT".equals(actionContext)) {
-                turnCounter++;
-            }
+            turnCounter++;
 
             if (DEBUG_RL_SYNC) {
                 System.err.println("RL_SYNC_DEBUG [queryPython]: Received '" + actionContext + "' | Size: "
@@ -541,7 +541,7 @@ public class RLDataPipeline {
             for (Entity e : game.getEntitiesVector()) {
                 if (!RLTensorBuilder.isGroundCombatant(e)) continue;
                 if (e.getOwnerId() == p.getId()) {
-                    double unitInitBv = (e.getInitialBV() > 0) ? e.getInitialBV() : e.calculateBattleValue(true, true);
+                    double unitInitBv = RLTensorBuilder.baseInitialBv(e);
                     initBv += unitInitBv;
                     if (RLTensorBuilder.isUnitAlive(e)) {
                         bv += e.calculateBattleValue(true, true);
@@ -553,7 +553,7 @@ public class RLDataPipeline {
             for (Entity e : game.getOutOfGameEntitiesVector()) {
                 if (!RLTensorBuilder.isGroundCombatant(e)) continue;
                 if (e.getOwnerId() == p.getId()) {
-                    double unitInitBv = (e.getInitialBV() > 0) ? e.getInitialBV() : e.calculateBattleValue(true, true);
+                    double unitInitBv = RLTensorBuilder.baseInitialBv(e);
                     initBv += unitInitBv;
                     if (e.getRemovalCondition() == IEntityRemovalConditions.REMOVE_IN_RETREAT) {
                         vp -= (unitInitBv / 1000.0) * 2.0;
@@ -591,6 +591,17 @@ public class RLDataPipeline {
             return Collections.emptyList();
         }
         return RLTensorBuilder.extractSelectableIndices(roster, entities);
+    }
+
+    public List<RLTensorBuilder.DeployOption> buildDeploymentMask(
+            List<Entity> deployables, List<RLActionMask.RLPathMask> serializedMaskOut) {
+        Game game = (Game) baseClient.getGame();
+        if (game == null) {
+            serializedMaskOut.clear();
+            return Collections.emptyList();
+        }
+        RLTensorBuilder.CanonicalRoster roster = getCanonicalRoster();
+        return RLTensorBuilder.buildDeploymentMask(game, roster, deployables, serializedMaskOut);
     }
 
     public List<MovePath> buildMovementMask(List<Entity> movers, List<RLActionMask.RLPathMask> serializedMaskOut) {

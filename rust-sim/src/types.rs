@@ -247,11 +247,302 @@ impl MoveMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Phase {
-    Movement = 0,
-    Firing = 1,
-    Physical = 2,
-    Heat = 3,
-    Victory = 4,
+    Deployment = 0,
+    Movement = 1,
+    Firing = 2,
+    Physical = 3,
+    Heat = 4,
+    Victory = 5,
+}
+
+impl Phase {
+    /// Normalized phase ID (`phase / 3.0`) for `global_context[2]` and ActionTree nodes.
+    #[inline]
+    pub const fn norm_id(self) -> f32 {
+        match self {
+            Phase::Deployment => 0.0,
+            Phase::Movement => 1.0 / 3.0,
+            Phase::Firing => 2.0 / 3.0,
+            Phase::Physical => 1.0,
+            Phase::Heat => 1.0,
+            Phase::Victory => 1.0,
+        }
+    }
+}
+
+/// High-level ground unit class matching `unit.x[31..35]` one-hot ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum UnitClass {
+    BipedMek = 0,
+    Vehicle = 1,
+    Infantry = 2,
+    QuadMek = 3,
+}
+
+impl UnitClass {
+    #[inline]
+    pub const fn is_mek(self) -> bool {
+        matches!(self, UnitClass::BipedMek | UnitClass::QuadMek)
+    }
+
+    #[inline]
+    pub const fn is_quad(self) -> bool {
+        matches!(self, UnitClass::QuadMek)
+    }
+
+    #[inline]
+    pub const fn is_vehicle(self) -> bool {
+        matches!(self, UnitClass::Vehicle)
+    }
+
+    #[inline]
+    pub const fn is_infantry(self) -> bool {
+        matches!(self, UnitClass::Infantry)
+    }
+}
+
+/// Ground movement mode matching MegaMek `EntityMovementMode` and `unit.x[89..96]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum GroundMoveMode {
+    Biped = 0,
+    Quad = 1,
+    Tracked = 2,
+    Wheeled = 3,
+    Hover = 4,
+    InfLeg = 5,
+    InfMotorized = 6,
+    InfJump = 7,
+}
+
+impl GroundMoveMode {
+    /// Index into `unit.x[89..96]` (`InfJump` maps to `INF_LEG` + `jump_mp > 0`).
+    #[inline]
+    pub const fn feature_slot(self) -> usize {
+        match self {
+            GroundMoveMode::Biped => 0,
+            GroundMoveMode::Quad => 1,
+            GroundMoveMode::Tracked => 2,
+            GroundMoveMode::Wheeled => 3,
+            GroundMoveMode::Hover => 4,
+            GroundMoveMode::InfLeg | GroundMoveMode::InfJump => 5,
+            GroundMoveMode::InfMotorized => 6,
+        }
+    }
+
+    #[inline]
+    pub const fn tank_motive_type_mod(self) -> i32 {
+        match self {
+            GroundMoveMode::Tracked => 0,
+            GroundMoveMode::Wheeled => 2,
+            GroundMoveMode::Hover => 3,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub const fn vehicle_bv_type_mod(self) -> f64 {
+        match self {
+            GroundMoveMode::Tracked => 0.9,
+            GroundMoveMode::Wheeled => 0.8,
+            GroundMoveMode::Hover => 0.7,
+            _ => 0.6,
+        }
+    }
+
+    pub fn from_blk_motion(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tracked" => Some(GroundMoveMode::Tracked),
+            "wheeled" => Some(GroundMoveMode::Wheeled),
+            "hover" => Some(GroundMoveMode::Hover),
+            "leg" | "foot" | "inf_leg" => Some(GroundMoveMode::InfLeg),
+            "motorized" | "inf_motorized" => Some(GroundMoveMode::InfMotorized),
+            "jump" | "inf_jump" => Some(GroundMoveMode::InfJump),
+            _ => None,
+        }
+    }
+}
+
+/// Vehicle hit-location secondary effect matching `Tank.rollHitLocation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TankHitEffect {
+    None,
+    MotiveDamage,
+    Critical,
+}
+
+/// Vehicle critical hit outcomes matching `Tank.CRIT_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TankCrit {
+    None,
+    Driver,
+    WeaponJam,
+    WeaponDestroyed,
+    Stabilizer,
+    Sensor,
+    Commander,
+    CrewKilled,
+    CrewStunned,
+    Engine,
+    FuelTank,
+    Ammo,
+    TurretJam,
+    TurretLock,
+    TurretDestroyed,
+}
+
+/// Conventional Infantry platoon weapon types (TW IS Platoons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum InfantryWeaponKind {
+    AutoRifle = 0,
+    LaserRifle = 1,
+    HeavySrm = 2,
+    PortableMg = 3,
+    PortableFlamer = 4,
+    InfantryLrm = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InfantryWeaponSpec {
+    pub kind: InfantryWeaponKind,
+    pub name: &'static str,
+    pub infantry_damage: f64,
+    pub infantry_range: u8,
+    pub bv: f64,
+    pub is_support: bool,
+    pub is_burst: bool,
+    pub is_flamer: bool,
+    pub is_encumbering: bool,
+    pub explicit_short: u8,
+    pub explicit_med: u8,
+    pub explicit_long: u8,
+}
+
+impl InfantryWeaponKind {
+    pub const fn spec(self) -> InfantryWeaponSpec {
+        match self {
+            InfantryWeaponKind::AutoRifle => InfantryWeaponSpec {
+                kind: self,
+                name: "Auto-Rifle (Modern, Generic)",
+                infantry_damage: 0.52,
+                infantry_range: 1,
+                bv: 1.59,
+                is_support: false,
+                is_burst: false,
+                is_flamer: false,
+                is_encumbering: false,
+                explicit_short: 1,
+                explicit_med: 2,
+                explicit_long: 3,
+            },
+            InfantryWeaponKind::LaserRifle => InfantryWeaponSpec {
+                kind: self,
+                name: "Laser Rifle",
+                infantry_damage: 0.28,
+                infantry_range: 2,
+                bv: 1.43,
+                is_support: false,
+                is_burst: false,
+                is_flamer: false,
+                is_encumbering: false,
+                explicit_short: 0,
+                explicit_med: 0,
+                explicit_long: 6,
+            },
+            InfantryWeaponKind::HeavySrm => InfantryWeaponSpec {
+                kind: self,
+                name: "SRM Launcher (Heavy)",
+                infantry_damage: 0.57,
+                infantry_range: 2,
+                bv: 2.91,
+                is_support: true,
+                is_burst: false,
+                is_flamer: false,
+                is_encumbering: true,
+                explicit_short: 0,
+                explicit_med: 0,
+                explicit_long: 6,
+            },
+            InfantryWeaponKind::PortableMg => InfantryWeaponSpec {
+                kind: self,
+                name: "Machine Gun (Portable)",
+                infantry_damage: 0.65,
+                infantry_range: 1,
+                bv: 1.99,
+                is_support: true,
+                is_burst: true,
+                is_flamer: false,
+                is_encumbering: true,
+                explicit_short: 1,
+                explicit_med: 2,
+                explicit_long: 3,
+            },
+            InfantryWeaponKind::PortableFlamer => InfantryWeaponSpec {
+                kind: self,
+                name: "Flamer (Man-Portable)",
+                infantry_damage: 0.55,
+                infantry_range: 0,
+                bv: 0.50,
+                is_support: true,
+                is_burst: false,
+                is_flamer: true,
+                is_encumbering: true,
+                explicit_short: 0,
+                explicit_med: 0,
+                explicit_long: 0,
+            },
+            InfantryWeaponKind::InfantryLrm => InfantryWeaponSpec {
+                kind: self,
+                name: "LRM Launcher (Corean Farshot)",
+                infantry_damage: 0.48,
+                infantry_range: 3,
+                bv: 3.44,
+                is_support: true,
+                is_burst: false,
+                is_flamer: false,
+                is_encumbering: true,
+                explicit_short: 0,
+                explicit_med: 0,
+                explicit_long: 9,
+            },
+        }
+    }
+
+    pub fn from_blk_name(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "infantryassaultrifle" | "auto-rifle (modern, generic)" | "auto rifle" | "auto-rifle"
+            | "infantry automatic rifle" | "infantryautorifle" | "infantry auto rifle" => {
+                Some(InfantryWeaponKind::AutoRifle)
+            }
+            "laser rifle" | "infantrylaserrifle" => Some(InfantryWeaponKind::LaserRifle),
+            "infantryheavysrm" | "srm launcher (heavy)" | "infantry heavy srm launcher"
+            | "srm launcher (hvy, one-shot)" => Some(InfantryWeaponKind::HeavySrm),
+            "machine gun (portable)" | "infantrymgportable" | "infantry mg portable"
+            | "infantrymg" => Some(InfantryWeaponKind::PortableMg),
+            "flamer (man-portable)" | "infantryportableflamer" | "portable flamer"
+            | "flamer (man-pack)" => Some(InfantryWeaponKind::PortableFlamer),
+            "infantrylrm" | "lrm launcher (corean farshot)" | "lrm launcher"
+            | "lrm launcher (farshot)" => Some(InfantryWeaponKind::InfantryLrm),
+            _ => None,
+        }
+    }
+
+    /// Exact MegaMek `InfantryWeapon.getShortRange/getMediumRange/getLongRange` for tensor parity.
+    /// Note: `LaserRifle`, `HeavySrm`, `PortableFlamer`, `InfantryLrm` leave short/med at `0` in MegaMek!
+    #[inline]
+    pub const fn tensor_ranges(self) -> (u8, u8, u8) {
+        let s = self.spec();
+        (s.explicit_short, s.explicit_med, s.explicit_long)
+    }
+
+    /// Combat short/med/long bracket boundaries from `infantry_range`.
+    #[inline]
+    pub const fn combat_long_range(self) -> u8 {
+        self.spec().infantry_range * 3
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -526,7 +817,16 @@ impl WeaponKind {
         self.spec().ammo_per_ton > 0
     }
 
-    /// Parse weapon kind from MegaMek `.mtf` equipment line (case-insensitive, stripped).
+    /// True if weapon deals anti-infantry burst dice damage (TW p. 215 / `WeaponType.WEAPON_BURST_*`).
+    #[inline]
+    pub const fn is_anti_infantry_burst(self) -> bool {
+        matches!(
+            self,
+            WeaponKind::SmallLaser | WeaponKind::Flamer | WeaponKind::MachineGun
+        )
+    }
+
+    /// Parse weapon kind from MegaMek `.mtf` or `.blk` equipment line (case-insensitive, stripped).
     pub fn from_mtf_name(raw: &str) -> Option<Self> {
         let s = raw.trim();
         // Strip rear marker like "(R)" before matching
@@ -537,23 +837,41 @@ impl WeaponKind {
             .trim();
         let lower = clean.to_ascii_lowercase();
         match lower.as_str() {
-            "small laser" | "issmalllaser" | "small laser (r)" => Some(WeaponKind::SmallLaser),
-            "medium laser" | "ismediumlaser" | "medium laser (r)" => Some(WeaponKind::MediumLaser),
-            "large laser" | "islargelaser" | "large laser (r)" => Some(WeaponKind::LargeLaser),
-            "ppc" | "isppc" | "particle cannon" => Some(WeaponKind::Ppc),
-            "flamer" | "isflamer" => Some(WeaponKind::Flamer),
-            "machine gun" | "ismachinegun" | "mg" => Some(WeaponKind::MachineGun),
-            "autocannon/2" | "ac/2" | "isac2" => Some(WeaponKind::Ac2),
-            "autocannon/5" | "ac/5" | "isac5" => Some(WeaponKind::Ac5),
-            "autocannon/10" | "ac/10" | "isac10" => Some(WeaponKind::Ac10),
-            "autocannon/20" | "ac/20" | "isac20" => Some(WeaponKind::Ac20),
-            "lrm 5" | "lrm-5" | "islrm5" => Some(WeaponKind::Lrm5),
-            "lrm 10" | "lrm-10" | "islrm10" => Some(WeaponKind::Lrm10),
-            "lrm 15" | "lrm-15" | "islrm15" => Some(WeaponKind::Lrm15),
-            "lrm 20" | "lrm-20" | "islrm20" => Some(WeaponKind::Lrm20),
-            "srm 2" | "srm-2" | "issrm2" => Some(WeaponKind::Srm2),
-            "srm 4" | "srm-4" | "issrm4" => Some(WeaponKind::Srm4),
-            "srm 6" | "srm-6" | "issrm6" => Some(WeaponKind::Srm6),
+            "small laser" | "issmalllaser" | "small laser (r)" | "is small laser" => {
+                Some(WeaponKind::SmallLaser)
+            }
+            "medium laser" | "ismediumlaser" | "medium laser (r)" | "is medium laser" => {
+                Some(WeaponKind::MediumLaser)
+            }
+            "large laser" | "islargelaser" | "large laser (r)" | "is large laser" => {
+                Some(WeaponKind::LargeLaser)
+            }
+            "ppc" | "isppc" | "is ppc" | "particle cannon" => Some(WeaponKind::Ppc),
+            "flamer" | "isflamer" | "is flamer" | "vehicle flamer" | "isvehicleflamer" => {
+                Some(WeaponKind::Flamer)
+            }
+            "machine gun" | "ismachinegun" | "is machine gun" | "mg" => {
+                Some(WeaponKind::MachineGun)
+            }
+            "autocannon/2" | "ac/2" | "isac2" | "is ac/2" | "is autocannon/2" => {
+                Some(WeaponKind::Ac2)
+            }
+            "autocannon/5" | "ac/5" | "isac5" | "is ac/5" | "is autocannon/5" => {
+                Some(WeaponKind::Ac5)
+            }
+            "autocannon/10" | "ac/10" | "isac10" | "is ac/10" | "is autocannon/10" => {
+                Some(WeaponKind::Ac10)
+            }
+            "autocannon/20" | "ac/20" | "isac20" | "is ac/20" | "is autocannon/20" => {
+                Some(WeaponKind::Ac20)
+            }
+            "lrm 5" | "lrm-5" | "islrm5" | "is lrm 5" | "is lrm-5" => Some(WeaponKind::Lrm5),
+            "lrm 10" | "lrm-10" | "islrm10" | "is lrm 10" | "is lrm-10" => Some(WeaponKind::Lrm10),
+            "lrm 15" | "lrm-15" | "islrm15" | "is lrm 15" | "is lrm-15" => Some(WeaponKind::Lrm15),
+            "lrm 20" | "lrm-20" | "islrm20" | "is lrm 20" | "is lrm-20" => Some(WeaponKind::Lrm20),
+            "srm 2" | "srm-2" | "issrm2" | "is srm 2" | "is srm-2" => Some(WeaponKind::Srm2),
+            "srm 4" | "srm-4" | "issrm4" | "is srm 4" | "is srm-4" => Some(WeaponKind::Srm4),
+            "srm 6" | "srm-6" | "issrm6" | "is srm 6" | "is srm-6" => Some(WeaponKind::Srm6),
             _ => None,
         }
     }
@@ -618,7 +936,7 @@ pub const fn prob_2d6_gte(target: i32) -> f32 {
     }
 }
 
-/// Exact MegaMek `Compute.clusterHitsTable` for rack sizes `1..=20` and 2d6 rolls `2..=12`.
+/// Exact MegaMek `Compute.clusterHitsTable` for rack/trooper sizes `1..=30` and 2d6 rolls `2..=12`.
 pub const fn cluster_hits(rack_size: u8, roll_2d6: u8) -> u8 {
     let r = if roll_2d6 < 2 {
         0usize
@@ -627,31 +945,41 @@ pub const fn cluster_hits(rack_size: u8, roll_2d6: u8) -> u8 {
     } else {
         (roll_2d6 - 2) as usize
     };
-    const TABLE: [[u8; 11]; 20] = [
-        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],     // 1
-        [1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2],     // 2
-        [1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3],     // 3
-        [1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4],     // 4
-        [1, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5],     // 5
-        [2, 2, 3, 3, 4, 4, 4, 5, 5, 6, 6],     // 6
-        [2, 2, 3, 4, 4, 4, 4, 6, 6, 7, 7],     // 7
-        [2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8],     // 8
-        [3, 3, 4, 5, 5, 5, 5, 7, 7, 9, 9],     // 9
-        [3, 3, 4, 6, 6, 6, 6, 8, 8, 10, 10],   // 10
-        [4, 4, 5, 7, 7, 7, 7, 9, 9, 11, 11],   // 11
-        [4, 4, 5, 8, 8, 8, 8, 10, 10, 12, 12], // 12
-        [4, 4, 5, 8, 8, 8, 8, 11, 11, 13, 13], // 13
-        [5, 5, 6, 9, 9, 9, 9, 11, 11, 14, 14], // 14
-        [5, 5, 6, 9, 9, 9, 9, 12, 12, 15, 15], // 15
+    const TABLE: [[u8; 11]; 30] = [
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],       // 1
+        [1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2],       // 2
+        [1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3],       // 3
+        [1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4],       // 4
+        [1, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5],       // 5
+        [2, 2, 3, 3, 4, 4, 4, 5, 5, 6, 6],       // 6
+        [2, 2, 3, 4, 4, 4, 4, 6, 6, 7, 7],       // 7
+        [2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8],       // 8
+        [3, 3, 4, 5, 5, 5, 5, 7, 7, 9, 9],       // 9
+        [3, 3, 4, 6, 6, 6, 6, 8, 8, 10, 10],     // 10
+        [4, 4, 5, 7, 7, 7, 7, 9, 9, 11, 11],     // 11
+        [4, 4, 5, 8, 8, 8, 8, 10, 10, 12, 12],   // 12
+        [4, 4, 5, 8, 8, 8, 8, 11, 11, 13, 13],   // 13
+        [5, 5, 6, 9, 9, 9, 9, 11, 11, 14, 14],   // 14
+        [5, 5, 6, 9, 9, 9, 9, 12, 12, 15, 15],   // 15
         [5, 5, 7, 10, 10, 10, 10, 13, 13, 16, 16], // 16
         [5, 5, 7, 10, 10, 10, 10, 14, 14, 17, 17], // 17
         [6, 6, 8, 11, 11, 11, 11, 14, 14, 18, 18], // 18
         [6, 6, 8, 11, 11, 11, 11, 15, 15, 19, 19], // 19
         [6, 6, 9, 12, 12, 12, 12, 16, 16, 20, 20], // 20
+        [7, 7, 9, 13, 13, 13, 13, 17, 17, 21, 21], // 21
+        [7, 7, 9, 14, 14, 14, 14, 18, 18, 22, 22], // 22
+        [7, 7, 10, 15, 15, 15, 15, 19, 19, 23, 23], // 23
+        [8, 8, 10, 16, 16, 16, 16, 20, 20, 24, 24], // 24
+        [8, 8, 10, 16, 16, 16, 16, 21, 21, 25, 25], // 25
+        [9, 9, 11, 17, 17, 17, 17, 21, 21, 26, 26], // 26
+        [9, 9, 11, 17, 17, 17, 17, 22, 22, 27, 27], // 27
+        [9, 9, 11, 17, 17, 17, 17, 23, 23, 28, 28], // 28
+        [10, 10, 12, 18, 18, 18, 18, 23, 23, 29, 29], // 29
+        [10, 10, 12, 18, 18, 18, 18, 24, 24, 30, 30], // 30
     ];
     if rack_size == 0 {
         0
-    } else if rack_size <= 20 {
+    } else if rack_size <= 30 {
         TABLE[(rack_size - 1) as usize][r]
     } else {
         rack_size
@@ -750,6 +1078,251 @@ pub const fn hit_location_kick(side: HitSide, roll_1d6: u8) -> (Location, bool) 
         HitSide::Left => (Location::LeftLeg, false),
         HitSide::Right => (Location::RightLeg, false),
     }
+}
+
+/// Exact MegaMek `QuadMek.innerRollHitLocation` for `HIT_NORMAL` / `HIT_PARTIAL_COVER`.
+/// Note: On Quads, `RightArm` = Front Right Leg (`FRL`), `LeftArm` = Front Left Leg (`FLL`).
+pub const fn quad_hit_location_normal(side: HitSide, roll_2d6: u8) -> (Location, bool, bool) {
+    match side {
+        HitSide::Front => match roll_2d6 {
+            2 => (Location::CenterTorso, false, true),
+            3 => (Location::LeftLeg, false, false),
+            4 | 5 => (Location::LeftArm, false, false),
+            6 => (Location::LeftTorso, false, false),
+            7 => (Location::CenterTorso, false, false),
+            8 => (Location::RightTorso, false, false),
+            9 | 10 => (Location::RightArm, false, false),
+            11 => (Location::RightLeg, false, false),
+            _ => (Location::Head, false, false),
+        },
+        HitSide::Rear => match roll_2d6 {
+            2 => (Location::CenterTorso, true, true),
+            3 => (Location::LeftArm, true, false),
+            4 | 5 => (Location::LeftLeg, true, false),
+            6 => (Location::LeftTorso, true, false),
+            7 => (Location::CenterTorso, true, false),
+            8 => (Location::RightTorso, true, false),
+            9 | 10 => (Location::RightLeg, true, false),
+            11 => (Location::RightArm, true, false),
+            _ => (Location::Head, true, false),
+        },
+        HitSide::Left => match roll_2d6 {
+            2 => (Location::LeftTorso, false, true),
+            3 => (Location::RightArm, false, false),
+            4 | 5 => (Location::LeftArm, false, false),
+            6 => (Location::RightTorso, false, false),
+            7 => (Location::LeftTorso, false, false),
+            8 => (Location::CenterTorso, false, false),
+            9 | 10 => (Location::LeftLeg, false, false),
+            11 => (Location::RightLeg, false, false),
+            _ => (Location::Head, false, false),
+        },
+        HitSide::Right => match roll_2d6 {
+            2 => (Location::RightTorso, false, true),
+            3 => (Location::LeftArm, false, false),
+            4 | 5 => (Location::RightArm, false, false),
+            6 => (Location::CenterTorso, false, false),
+            7 => (Location::RightTorso, false, false),
+            8 => (Location::LeftTorso, false, false),
+            9 | 10 => (Location::RightLeg, false, false),
+            11 => (Location::LeftLeg, false, false),
+            _ => (Location::Head, false, false),
+        },
+    }
+}
+
+/// Exact MegaMek `QuadMek.innerRollHitLocation` for `HIT_PUNCH` (1d6).
+pub const fn quad_hit_location_punch(side: HitSide, roll_1d6: u8) -> (Location, bool) {
+    match side {
+        HitSide::Front => match roll_1d6 {
+            1 => (Location::LeftArm, false),
+            2 => (Location::LeftTorso, false),
+            3 => (Location::CenterTorso, false),
+            4 => (Location::RightTorso, false),
+            5 => (Location::RightArm, false),
+            _ => (Location::Head, false),
+        },
+        HitSide::Rear => match roll_1d6 {
+            1 => (Location::LeftLeg, true),
+            2 => (Location::LeftTorso, true),
+            3 => (Location::CenterTorso, true),
+            4 => (Location::RightTorso, true),
+            5 => (Location::RightLeg, true),
+            _ => (Location::Head, true),
+        },
+        HitSide::Left => match roll_1d6 {
+            1 | 2 => (Location::LeftTorso, false),
+            3 => (Location::CenterTorso, false),
+            4 => (Location::LeftArm, false),
+            5 => (Location::LeftLeg, false),
+            _ => (Location::Head, false),
+        },
+        HitSide::Right => match roll_1d6 {
+            1 | 2 => (Location::RightTorso, false),
+            3 => (Location::CenterTorso, false),
+            4 => (Location::RightArm, false),
+            5 => (Location::RightLeg, false),
+            _ => (Location::Head, false),
+        },
+    }
+}
+
+/// Exact MegaMek `QuadMek.innerRollHitLocation` for `HIT_KICK` (1d6).
+pub const fn quad_hit_location_kick(side: HitSide, roll_1d6: u8) -> (Location, bool) {
+    let left = roll_1d6 <= 3;
+    match side {
+        HitSide::Front => (if left { Location::LeftArm } else { Location::RightArm }, false),
+        HitSide::Rear => (if left { Location::LeftLeg } else { Location::RightLeg }, false),
+        HitSide::Left => (if left { Location::LeftLeg } else { Location::LeftArm }, false),
+        HitSide::Right => (if left { Location::RightArm } else { Location::RightLeg }, false),
+    }
+}
+
+/// Exact MegaMek `Tank.rollHitLocation` (`Tank.java:1165-1280`).
+/// Uses canonical `Location` indices matching MegaMek `Tank.LOC_*`:
+/// `CenterTorso=1 (FRONT), RightTorso=2 (RIGHT), LeftTorso=3 (LEFT), RightArm=4 (REAR), LeftArm=5 (TURRET)`.
+pub const fn tank_hit_location(
+    side: HitSide,
+    has_turret: bool,
+    roll_2d6: u8,
+) -> (Location, TankHitEffect) {
+    let base_loc = match side {
+        HitSide::Front => Location::CenterTorso, // Tank.LOC_FRONT = 1
+        HitSide::Right => Location::RightTorso,  // Tank.LOC_RIGHT = 2
+        HitSide::Left => Location::LeftTorso,    // Tank.LOC_LEFT = 3
+        HitSide::Rear => Location::RightArm,     // Tank.LOC_REAR = 4
+    };
+    let is_side = matches!(side, HitSide::Left | HitSide::Right);
+    let is_rear = matches!(side, HitSide::Rear);
+    match roll_2d6 {
+        2 => (base_loc, TankHitEffect::Critical),
+        3 | 4 => (base_loc, TankHitEffect::MotiveDamage),
+        5 => {
+            let loc = if is_side {
+                Location::CenterTorso // FRONT
+            } else {
+                Location::LeftTorso // LEFT (for both front & rear in Tank.java:1194-1199)
+            };
+            (loc, TankHitEffect::MotiveDamage)
+        }
+        6 | 7 => (base_loc, TankHitEffect::None),
+        8 => {
+            if is_side {
+                (base_loc, TankHitEffect::Critical)
+            } else {
+                (base_loc, TankHitEffect::None)
+            }
+        }
+        9 => {
+            let loc = if is_side {
+                Location::RightArm // REAR
+            } else if is_rear {
+                Location::RightTorso // RIGHT
+            } else {
+                Location::LeftTorso // LEFT
+            };
+            (loc, TankHitEffect::MotiveDamage)
+        }
+        10 | 11 => {
+            if has_turret {
+                (Location::LeftArm, TankHitEffect::None) // TURRET = 5
+            } else {
+                (base_loc, TankHitEffect::None)
+            }
+        }
+        _ => {
+            // 12
+            if has_turret {
+                (Location::LeftArm, TankHitEffect::Critical) // TURRET = 5
+            } else {
+                (base_loc, TankHitEffect::Critical)
+            }
+        }
+    }
+}
+
+/// Exact `Entity.getMotiveSideMod` (`Entity.java:12576-12589`).
+#[inline]
+pub const fn tank_motive_side_mod(side: HitSide) -> i32 {
+    match side {
+        HitSide::Front => 0,
+        HitSide::Rear => 1,
+        HitSide::Left | HitSide::Right => 2,
+    }
+}
+
+/// Exact TW Vehicle Motive Damage table (`2d6 + side_mod + type_mod`):
+/// returns damage level `0` (none), `1` (minor), `2` (moderate), `3` (heavy), `4` (immobilized).
+#[inline]
+pub const fn tank_motive_damage_level(modified_roll: i32) -> u8 {
+    match modified_roll {
+        ..=7 => 0,
+        8..=9 => 1,
+        10..=11 => 2,
+        12..=13 => 3,
+        _ => 4,
+    }
+}
+
+/// Exact MegaMek `Compute.getInfantryRangeMods` (`Compute.java:1770-1885`).
+/// Returns `None` if out of range, else `Some(range_mod)`.
+pub const fn infantry_range_mod(distance: u32, infantry_range: u8) -> Option<i32> {
+    match infantry_range {
+        0 => {
+            if distance == 0 {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        1 => match distance {
+            0 => Some(-2),
+            1 => Some(0),
+            2 => Some(2),
+            3 => Some(4),
+            _ => None,
+        },
+        2 => match distance {
+            0 => Some(-2),
+            1..=2 => Some(0),
+            3..=4 => Some(2),
+            5..=6 => Some(4),
+            _ => None,
+        },
+        3 => match distance {
+            0 => Some(-2),
+            1..=3 => Some(0),
+            4..=6 => Some(2),
+            7..=9 => Some(4),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Exact Classic BattleTech Quad Mech internal structure table (20..=100 tons):
+/// All 4 legs (`RA, LA, RL, LL`) use the Leg internal structure value (`QuadMek.java:436`).
+pub const fn internal_structure_for_quad_tonnage(tonnage: u16) -> [i16; 8] {
+    let mut is = internal_structure_for_tonnage(tonnage);
+    is[Location::RightArm.idx()] = is[Location::RightLeg.idx()];
+    is[Location::LeftArm.idx()] = is[Location::LeftLeg.idx()];
+    is
+}
+
+/// Exact Vehicle internal structure (`ceil(tonnage / 10)` per location, `Tank.autoSetInternal`).
+/// Locations: `BODY(0)=0, FRONT(1)=v, RIGHT(2)=v, LEFT(3)=v, REAR(4)=v, TURRET(5)=v if has_turret else 0`.
+pub const fn internal_structure_for_vehicle(tonnage: u16, has_turret: bool) -> [i16; 8] {
+    let v = ((tonnage + 9) / 10) as i16;
+    [
+        0,
+        v,
+        v,
+        v,
+        v,
+        if has_turret { v } else { 0 },
+        0,
+        0,
+    ]
 }
 
 /// Determining Critical Hits table (Total Warfare p. 123): 2..7 -> 0, 8..9 -> 1, 10..11 -> 2, 12 -> 3.

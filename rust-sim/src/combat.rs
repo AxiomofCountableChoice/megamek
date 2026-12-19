@@ -10,8 +10,10 @@ use crate::los::calculate_los;
 use crate::rng::RngSource;
 use crate::types::{
     cluster_hits, crit_count_for_roll, hit_location_kick, hit_location_normal, hit_location_punch,
-    target_movement_modifier, CritSlotKind, Facing, HitSide, HitTable, Location, MoveMode,
-    SystemCrit, WeaponKind,
+    infantry_range_mod, quad_hit_location_kick, quad_hit_location_normal, quad_hit_location_punch,
+    tank_hit_location, tank_motive_damage_level, tank_motive_side_mod, target_movement_modifier,
+    CritSlotKind, Facing, HitSide, HitTable, Location, MoveMode, SystemCrit, TankCrit,
+    TankHitEffect, UnitClass, WeaponKind,
 };
 use crate::unit::Unit;
 
@@ -142,31 +144,50 @@ pub fn calc_weapon_to_hit(
     if attacker.team == target.team {
         return ToHitResult::impossible("Cannot target friendly unit");
     }
-    if attacker.is_immobile() {
-        return ToHitResult::impossible("Attacker is shut down or unconscious");
+    match attacker.unit_class {
+        UnitClass::BipedMek | UnitClass::QuadMek => {
+            if attacker.is_immobile() {
+                return ToHitResult::impossible("Attacker is shut down or unconscious");
+            }
+            if attacker.sensor_hits() >= 2 {
+                return ToHitResult::impossible("Attacker sensors destroyed");
+            }
+        }
+        UnitClass::Vehicle => {
+            if attacker.stunned_turns > 0 || attacker.pilot_dead {
+                return ToHitResult::impossible("Attacker crew stunned or dead");
+            }
+            if attacker.sensor_hits() >= 4 {
+                return ToHitResult::impossible("Attacker sensors destroyed");
+            }
+        }
+        UnitClass::Infantry => {
+            if attacker.infantry_shooting_strength() == 0 {
+                return ToHitResult::impossible("No surviving troopers");
+            }
+        }
     }
     if weapon_idx >= attacker.weapons.len() {
         return ToHitResult::impossible("Invalid weapon index");
     }
-    if attacker.sensor_hits() >= 2 {
-        return ToHitResult::impossible("Attacker sensors destroyed");
-    }
 
     let w = &attacker.weapons[weapon_idx];
     let spec = w.kind.spec();
+    let is_infantry_wpn = w.infantry_weapon.is_some();
 
     if w.destroyed
+        || w.jammed
         || attacker.location_destroyed[w.location.idx()]
         || w.second_location
             .map(|sl| attacker.location_destroyed[sl.idx()])
             .unwrap_or(false)
     {
-        return ToHitResult::impossible("Weapon destroyed");
+        return ToHitResult::impossible("Weapon destroyed or jammed");
     }
     if w.fired_this_round {
         return ToHitResult::impossible("Weapon already fired this round");
     }
-    if spec.uses_ammo() && attacker.ammo_shots_for(w.kind) == 0 {
+    if !is_infantry_wpn && spec.uses_ammo() && attacker.ammo_shots_for(w.kind) == 0 {
         return ToHitResult::impossible("Out of ammo");
     }
 
@@ -176,22 +197,29 @@ pub fn calc_weapon_to_hit(
         return ToHitResult::impossible("Target in same hex");
     }
 
-    // Firing arc check (`Mek.getWeaponArc` + `Mek.isSecondaryArcWeapon`)
+    // Firing arc check (`Mek`/`QuadMek`/`Tank`/`Infantry` `getWeaponArc` + `isSecondaryArcWeapon`)
     let arc = attacker.weapon_arc(weapon_idx);
     let arc_facing = attacker.weapon_facing(weapon_idx);
     if !is_in_arc(attacker.pos, arc_facing, target.pos, arc) {
         return ToHitResult::impossible("Target not in firing arc");
     }
 
-    // Underwater & range check (`Compute.getRangeMods`)
-    let weapon_underwater = attacker.is_location_wet(board, w.location);
+    // Underwater & range check (`Compute.getRangeMods` / `Compute.getInfantryRangeMods`)
+    let weapon_underwater =
+        attacker.unit_class.is_mek() && attacker.is_location_wet(board, w.location);
     let target_hex = board.get(target.pos);
     let target_water = target_hex.map(|h| h.water).unwrap_or(0);
     let target_top = target.elevation + target.height();
     let target_in_partial_water = target_water > 0 && target.elevation < 0 && target_top >= 0;
     let target_underwater = target_water > 0 && target.elevation < 0 && target_top < 0;
 
-    let (min_r, short_r, med_r, long_r) = if weapon_underwater {
+    let (min_r, short_r, med_r, long_r) = if let Some(iw) = w.infantry_weapon {
+        if target_underwater {
+            return ToHitResult::impossible("Target underwater, but not weapon");
+        }
+        let ir = iw.spec().infantry_range;
+        (0, ir, ir * 2, ir * 3)
+    } else if weapon_underwater {
         let Some(wr) = underwater_ranges(w.kind) else {
             return ToHitResult::impossible("Weapon cannot fire underwater");
         };
@@ -205,39 +233,53 @@ pub fn calc_weapon_to_hit(
         (spec.min_range, spec.short_range, spec.med_range, spec.long_range)
     };
 
-    // LOS check (MegaMek checks LOS before out-of-range)
+    // LOS check (height == 0 for Tanks, Infantry, and prone Meks; height == 1 for standing Meks)
     let los = calculate_los(
         board,
         attacker.pos,
         attacker.elevation,
-        attacker.prone,
+        attacker.height() == 0,
         target.pos,
         target.elevation,
-        target.prone,
+        target.height() == 0,
     );
     if !los.can_see {
         return ToHitResult::impossible("No line of sight");
     }
 
-    if dist > long_r as u16 {
+    if let Some(iw) = w.infantry_weapon {
+        if infantry_range_mod(dist as u32, iw.spec().infantry_range).is_none() {
+            return ToHitResult::auto_fail("Target out of range");
+        }
+    } else if dist > long_r as u16 {
         return ToHitResult::auto_fail("Target out of range");
     }
 
     // Attacker prone checks (`Compute.getProneMods`, Compute.java:2437-2486)
-    if attacker.prone {
-        if attacker.location_destroyed[Location::RightArm.idx()]
-            || attacker.location_destroyed[Location::LeftArm.idx()]
-        {
-            return ToHitResult::impossible("Prone Mech missing an arm cannot fire");
-        }
-        if w.location.is_leg() {
-            return ToHitResult::impossible("Prone Mech cannot fire leg-mounted weapon");
-        }
-        if (w.location.is_arm()
-            || w.second_location.map(|l| l.is_arm()).unwrap_or(false))
-            && other_arm_fired_while_prone
-        {
-            return ToHitResult::impossible("Prone Mech already firing from other arm");
+    if attacker.prone && attacker.unit_class.is_mek() {
+        if attacker.unit_class == UnitClass::BipedMek {
+            if attacker.location_destroyed[Location::RightArm.idx()]
+                || attacker.location_destroyed[Location::LeftArm.idx()]
+            {
+                return ToHitResult::impossible("Prone Mech missing an arm cannot fire");
+            }
+            if w.location.is_leg() {
+                return ToHitResult::impossible("Prone Mech cannot fire leg-mounted weapon");
+            }
+            if (w.location.is_arm()
+                || w.second_location.map(|l| l.is_arm()).unwrap_or(false))
+                && other_arm_fired_while_prone
+            {
+                return ToHitResult::impossible("Prone Mech already firing from other arm");
+            }
+        } else {
+            // Quad prone: cannot fire leg-mounted weapons (none on Goliath/Scorpion), needs >= 3 intact legs
+            if attacker.location_is_leg(w.location) {
+                return ToHitResult::impossible("Prone Quad cannot fire leg-mounted weapon");
+            }
+            if attacker.destroyed_leg_count() > 1 {
+                return ToHitResult::impossible("Prone Quad missing 2+ legs cannot fire");
+            }
         }
     }
 
@@ -257,18 +299,20 @@ pub fn calc_weapon_to_hit(
         upper_cover: false,
     };
 
-    // 1. Attacker movement
-    let amod = attacker_movement_modifier(attacker.moved_this_round);
-    if amod != 0 {
-        res.add_mod(amod, "attacker movement");
+    // 1. Attacker movement (`Compute.java:2797`: Infantry get 0 attacker movement mod!)
+    if attacker.unit_class != UnitClass::Infantry {
+        let amod = attacker_movement_modifier(attacker.moved_this_round);
+        if amod != 0 {
+            res.add_mod(amod, "attacker movement");
+        }
     }
 
     // 2. Attacker prone (+2)
-    if attacker.prone {
+    if attacker.prone && attacker.unit_class.is_mek() {
         res.add_mod(2, "attacker is prone");
     }
 
-    // 3. Secondary target (+1 forward torso arc, +2 non-forward arc)
+    // 3. Secondary target (+1 forward arc, +2 non-forward arc)
     if is_secondary_target {
         let in_fwd = is_in_arc(
             attacker.pos,
@@ -280,40 +324,62 @@ pub fn calc_weapon_to_hit(
         res.add_mod(smod, "secondary target");
     }
 
-    // 4. Attacker heat firing modifier
+    // 4. Attacker heat firing modifier (Meks only)
     let hmod = attacker.heat_fire_modifier();
     if hmod != 0 {
         res.add_mod(hmod, "heat");
     }
 
-    // 5. Attacker actuator & sensor damage (`Compute.getDamageWeaponMods`)
-    let act_loc = if w.second_location.is_some() {
-        match w.location {
-            Location::LeftTorso => Location::LeftArm,
-            Location::RightTorso => Location::RightArm,
-            other => other,
+    // 5. Attacker actuator, stabilizer & sensor damage (`Compute.getDamageWeaponMods`)
+    match attacker.unit_class {
+        UnitClass::BipedMek => {
+            let act_loc = if w.second_location.is_some() {
+                match w.location {
+                    Location::LeftTorso => Location::LeftArm,
+                    Location::RightTorso => Location::RightArm,
+                    other => other,
+                }
+            } else {
+                w.location
+            };
+            if act_loc.is_arm() {
+                if attacker.bad_system_crits(SystemCrit::Shoulder, act_loc) > 0 {
+                    res.add_mod(4, "shoulder actuator destroyed");
+                } else {
+                    let mut act_hits = 0i32;
+                    if attacker.bad_system_crits(SystemCrit::UpperArm, act_loc) > 0 {
+                        act_hits += 1;
+                    }
+                    if attacker.bad_system_crits(SystemCrit::LowerArm, act_loc) > 0 {
+                        act_hits += 1;
+                    }
+                    if act_hits > 0 {
+                        res.add_mod(act_hits, "destroyed arm actuators");
+                    }
+                }
+            }
+            if attacker.sensor_hits() > 0 {
+                res.add_mod(2, "attacker sensors damaged");
+            }
         }
-    } else {
-        w.location
-    };
-    if act_loc.is_arm() {
-        if attacker.bad_system_crits(SystemCrit::Shoulder, act_loc) > 0 {
-            res.add_mod(4, "shoulder actuator destroyed");
-        } else {
-            let mut act_hits = 0i32;
-            if attacker.bad_system_crits(SystemCrit::UpperArm, act_loc) > 0 {
-                act_hits += 1;
-            }
-            if attacker.bad_system_crits(SystemCrit::LowerArm, act_loc) > 0 {
-                act_hits += 1;
-            }
-            if act_hits > 0 {
-                res.add_mod(act_hits, "destroyed arm actuators");
+        UnitClass::QuadMek => {
+            if attacker.sensor_hits() > 0 {
+                res.add_mod(2, "attacker sensors damaged");
             }
         }
-    }
-    if attacker.sensor_hits() > 0 {
-        res.add_mod(2, "attacker sensors damaged");
+        UnitClass::Vehicle => {
+            if attacker.tank_stabilizer_hit[w.location.idx()] {
+                // Exact ComputeAttackerToHitMods.java:366-369: doubles attacker movement modifier!
+                let stab_mod = attacker_movement_modifier(attacker.moved_this_round);
+                if stab_mod != 0 {
+                    res.add_mod(stab_mod, "stabiliser damage");
+                }
+            }
+            if attacker.tank_sensor_hits > 0 {
+                res.add_mod(attacker.tank_sensor_hits as i32, "attacker sensors damaged");
+            }
+        }
+        UnitClass::Infantry => {}
     }
 
     // 6. Target prone (`-2` adjacent, `+1` at range > 1)
@@ -325,8 +391,8 @@ pub fn calc_weapon_to_hit(
         }
     }
 
-    // 7. Target movement modifier (TMM) — note immobile targets have TMM 0 + immobile -4
-    if target.is_immobile() {
+    // 7. Target movement modifier (TMM) — immobile targets have TMM 0 + immobile -4 (not for Infantry)
+    if target.is_immobile() && target.unit_class != UnitClass::Infantry {
         res.add_mod(-4, "target immobile");
     } else {
         let tmm = target_movement_modifier(
@@ -338,8 +404,14 @@ pub fn calc_weapon_to_hit(
         }
     }
 
-    // 8. Range bracket + minimum range (`Compute.getRangeMods`)
-    if dist <= short_r as u16 {
+    // 8. Range bracket + minimum range (`Compute.getRangeMods` / `Compute.getInfantryRangeMods`)
+    if let Some(iw) = w.infantry_weapon {
+        if let Some(rmod) = infantry_range_mod(dist as u32, iw.spec().infantry_range) {
+            if rmod != 0 {
+                res.add_mod(rmod, "infantry range");
+            }
+        }
+    } else if dist <= short_r as u16 {
         if min_r > 0 && dist <= min_r as u16 {
             let min_pen = (min_r as i32 - dist as i32) + 1;
             res.add_mod(min_pen, "minimum range");
@@ -425,12 +497,15 @@ pub fn apply_pilot_damage(
     }
 }
 
-/// Roll a Piloting Skill Roll (`Compute.getBasePilotingRoll` + extra_mod) matching Total Warfare.
+/// Roll a Piloting Skill Roll (`Compute.getBasePilotingRoll` + extra_mod) matching Total Warfare
+/// for both Biped and Quad BattleMechs (`QuadMek.java:460-520`).
 pub fn compute_base_psr_tn(unit: &Unit) -> (i32, bool) {
-    // Auto-fail if pilot unconscious/dead, both legs gone, or gyro destroyed (for standing checks)
-    let legs_gone = (unit.location_destroyed[Location::LeftLeg.idx()] as u8)
-        + (unit.location_destroyed[Location::RightLeg.idx()] as u8);
-    if unit.pilot_unconscious || unit.pilot_dead || legs_gone >= 2 {
+    if !unit.unit_class.is_mek() {
+        return (2, false);
+    }
+    let legs_gone = unit.destroyed_leg_count();
+    let max_fail_legs = if unit.unit_class == UnitClass::QuadMek { 3 } else { 2 };
+    if unit.pilot_unconscious || unit.pilot_dead || legs_gone >= max_fail_legs {
         return (99, true);
     }
     let mut tn = unit.piloting as i32;
@@ -440,19 +515,46 @@ pub fn compute_base_psr_tn(unit: &Unit) -> (i32, bool) {
     } else if gh >= 2 {
         return (99, true);
     }
-    if legs_gone == 1 {
-        tn += 5;
-    }
-    for leg in [Location::LeftLeg, Location::RightLeg] {
-        if unit.location_destroyed[leg.idx()] {
-            continue;
+    if unit.unit_class == UnitClass::QuadMek {
+        if legs_gone == 0 {
+            tn -= 2; // Quad 4-leg stability bonus
+        } else if legs_gone == 2 {
+            tn += 5;
         }
-        if unit.bad_system_crits(SystemCrit::Hip, leg) > 0 {
-            tn += 2;
-        } else {
-            for act in [SystemCrit::UpperLeg, SystemCrit::LowerLeg, SystemCrit::Foot] {
-                if unit.has_system(act, leg) && !unit.has_working_system(act, leg) {
-                    tn += 1;
+        for leg in [
+            Location::RightLeg,
+            Location::LeftLeg,
+            Location::RightArm,
+            Location::LeftArm,
+        ] {
+            if unit.location_destroyed[leg.idx()] {
+                continue;
+            }
+            if unit.bad_system_crits(SystemCrit::Hip, leg) > 0 {
+                tn += 2;
+            } else {
+                for act in [SystemCrit::UpperLeg, SystemCrit::LowerLeg, SystemCrit::Foot] {
+                    if unit.has_system(act, leg) && !unit.has_working_system(act, leg) {
+                        tn += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        if legs_gone == 1 {
+            tn += 5;
+        }
+        for leg in [Location::LeftLeg, Location::RightLeg] {
+            if unit.location_destroyed[leg.idx()] {
+                continue;
+            }
+            if unit.bad_system_crits(SystemCrit::Hip, leg) > 0 {
+                tn += 2;
+            } else {
+                for act in [SystemCrit::UpperLeg, SystemCrit::LowerLeg, SystemCrit::Foot] {
+                    if unit.has_system(act, leg) && !unit.has_working_system(act, leg) {
+                        tn += 1;
+                    }
                 }
             }
         }
@@ -460,7 +562,7 @@ pub fn compute_base_psr_tn(unit: &Unit) -> (i32, bool) {
     (tn, false)
 }
 
-/// Roll a PSR and apply a fall if failed. Returns true if passed.
+/// Roll a PSR and apply a fall if failed. Returns true if passed (always true for Vehicles/Infantry).
 pub fn roll_psr(
     board: &Board,
     unit: &mut Unit,
@@ -469,7 +571,7 @@ pub fn roll_psr(
     rng: &mut impl RngSource,
     reports: &mut Vec<String>,
 ) -> bool {
-    if !unit.is_alive() || unit.prone {
+    if !unit.is_alive() || unit.prone || !unit.unit_class.is_mek() {
         return true;
     }
     let (base_tn, auto_fail) = compute_base_psr_tn(unit);
@@ -544,7 +646,11 @@ pub fn apply_fall(
         let cluster = rem.min(5);
         rem -= cluster;
         let loc_roll = rng.d6_2();
-        let (loc, rear, tac) = hit_location_normal(hit_side, loc_roll);
+        let (loc, rear, tac) = if unit.unit_class == UnitClass::QuadMek {
+            quad_hit_location_normal(hit_side, loc_roll)
+        } else {
+            hit_location_normal(hit_side, loc_roll)
+        };
         apply_damage(unit, loc, rear, cluster, tac, false, rng, reports);
         // Prone in water: hull breach check on wet location (TW p. 78)
         if water > 0 && unit.is_alive() && !unit.location_destroyed[loc.idx()] {
@@ -721,7 +827,7 @@ pub fn apply_damage_with_psrs(
                 unit.short_name,
                 cur_loc.abbr()
             ));
-            let was_leg = cur_loc.is_leg();
+            let was_leg = unit.location_is_leg(cur_loc);
             // TW p. 123 / TWGameManager.damageEntity: destroying a non-vital location via internal
             // damage still rolls a critical hit check on that location before transferring overflow
             // (so ammo in the destroyed location can still explode!).
@@ -738,13 +844,22 @@ pub fn apply_damage_with_psrs(
                 );
             }
             unit.destroy_location(cur_loc);
-            if was_leg && unit.is_alive() {
+            if was_leg && unit.is_alive() && unit.unit_class == UnitClass::BipedMek {
                 if let Some(psrs) = pending_psrs.as_deref_mut() {
                     psrs.push(PendingPsr {
                         unit_id: unit.id,
                         extra_mod: 0,
                         auto_fail: true,
                         reason: "leg destroyed",
+                    });
+                }
+            } else if was_leg && unit.is_alive() && unit.unit_class == UnitClass::QuadMek {
+                if let Some(psrs) = pending_psrs.as_deref_mut() {
+                    psrs.push(PendingPsr {
+                        unit_id: unit.id,
+                        extra_mod: 0,
+                        auto_fail: unit.destroyed_leg_count() >= 2,
+                        reason: "quad leg destroyed",
                     });
                 }
             }
@@ -1082,7 +1197,333 @@ pub fn apply_single_weapon_hit_with_psrs(
     apply_single_weapon_hit_aimed(target, to_hit, dmg, None, pending_psrs, rng, reports);
 }
 
-/// Exact MegaMek `Mek.innerRollHitLocation` with optional aimed shot against immobile target (`Mek.java:1980-1986`).
+/// Exact MegaMek `Tank.getCriticalEffect` (`Tank.java:1827-2050`) + effect application.
+pub fn resolve_tank_critical(
+    target: &mut Unit,
+    loc: Location,
+    rng: &mut impl RngSource,
+    reports: &mut Vec<String>,
+) {
+    if !target.is_alive() || target.unit_class != UnitClass::Vehicle {
+        return;
+    }
+    let roll = rng.d6_2();
+    if roll < 6 {
+        return;
+    }
+    let has_unjammed_wpn = |u: &Unit, l: Location| {
+        u.weapons
+            .iter()
+            .any(|w| w.location == l && !w.destroyed && !w.jammed)
+    };
+    let has_any_wpn = |u: &Unit, l: Location| {
+        u.weapons.iter().any(|w| w.location == l && !w.destroyed)
+    };
+    let has_loc_wpn = |u: &Unit, l: Location| u.weapons.iter().any(|w| w.location == l);
+    let has_live_ammo = |u: &Unit| u.ammo_bins.iter().any(|b| !b.destroyed && b.shots_left > 0);
+
+    let mut chosen = TankCrit::None;
+    for pass in 0..2 {
+        let mut r = if pass == 0 { roll } else { 6 };
+        // Fall-through table matching `Tank.getCriticalEffect`
+        if loc == Location::CenterTorso {
+            // Tank.LOC_FRONT = 1
+            while r <= 12 {
+                match r {
+                    6 if !target.pilot_dead => {
+                        chosen = if !target.driver_hit {
+                            TankCrit::Driver
+                        } else if !target.commander_hit {
+                            TankCrit::CrewStunned
+                        } else {
+                            TankCrit::CrewKilled
+                        };
+                        break;
+                    }
+                    7 if has_unjammed_wpn(target, loc) => {
+                        chosen = TankCrit::WeaponJam;
+                        break;
+                    }
+                    8 if !target.tank_stabilizer_hit[loc.idx()] && has_loc_wpn(target, loc) => {
+                        chosen = TankCrit::Stabilizer;
+                        break;
+                    }
+                    9 if target.tank_sensor_hits < 4 => {
+                        chosen = TankCrit::Sensor;
+                        break;
+                    }
+                    10 if !target.pilot_dead => {
+                        chosen = if !target.commander_hit {
+                            TankCrit::Commander
+                        } else if !target.driver_hit {
+                            TankCrit::CrewStunned
+                        } else {
+                            TankCrit::CrewKilled
+                        };
+                        break;
+                    }
+                    11 if has_any_wpn(target, loc) => {
+                        chosen = TankCrit::WeaponDestroyed;
+                        break;
+                    }
+                    12 if !target.pilot_dead => {
+                        chosen = TankCrit::CrewKilled;
+                        break;
+                    }
+                    _ => r += 1,
+                }
+            }
+        } else if loc == Location::RightArm {
+            // Tank.LOC_REAR = 4
+            while r <= 12 {
+                match r {
+                    6 if has_unjammed_wpn(target, loc) => {
+                        chosen = TankCrit::WeaponJam;
+                        break;
+                    }
+                    8 if !target.tank_stabilizer_hit[loc.idx()] && has_loc_wpn(target, loc) => {
+                        chosen = TankCrit::Stabilizer;
+                        break;
+                    }
+                    9 if has_any_wpn(target, loc) => {
+                        chosen = TankCrit::WeaponDestroyed;
+                        break;
+                    }
+                    10 if !target.tank_engine_hit => {
+                        chosen = TankCrit::Engine;
+                        break;
+                    }
+                    11 if has_live_ammo(target) => {
+                        chosen = TankCrit::Ammo;
+                        break;
+                    }
+                    12 => {
+                        if !target.is_ice_engine && !target.tank_engine_hit {
+                            chosen = TankCrit::Engine;
+                        } else if target.is_ice_engine {
+                            chosen = TankCrit::FuelTank;
+                        }
+                        break;
+                    }
+                    _ => r += 1,
+                }
+            }
+        } else if loc == Location::LeftArm {
+            // Tank.LOC_TURRET = 5
+            while r <= 12 {
+                match r {
+                    6 if !target.tank_stabilizer_hit[loc.idx()] && has_loc_wpn(target, loc) => {
+                        chosen = TankCrit::Stabilizer;
+                        break;
+                    }
+                    7 if !target.turret_locked => {
+                        chosen = TankCrit::TurretJam;
+                        break;
+                    }
+                    8 if has_unjammed_wpn(target, loc) => {
+                        chosen = TankCrit::WeaponJam;
+                        break;
+                    }
+                    9 if !target.turret_locked => {
+                        chosen = TankCrit::TurretLock;
+                        break;
+                    }
+                    10 if has_any_wpn(target, loc) => {
+                        chosen = TankCrit::WeaponDestroyed;
+                        break;
+                    }
+                    11 if has_live_ammo(target) => {
+                        chosen = TankCrit::Ammo;
+                        break;
+                    }
+                    12 => {
+                        chosen = TankCrit::TurretDestroyed;
+                        break;
+                    }
+                    _ => r += 1,
+                }
+            }
+        } else {
+            // Tank.LOC_RIGHT (2) / LOC_LEFT (3)
+            while r <= 12 {
+                match r {
+                    7 if has_unjammed_wpn(target, loc) => {
+                        chosen = TankCrit::WeaponJam;
+                        break;
+                    }
+                    8 if !target.pilot_dead => {
+                        chosen = if target.commander_hit && target.driver_hit {
+                            TankCrit::CrewKilled
+                        } else {
+                            TankCrit::CrewStunned
+                        };
+                        break;
+                    }
+                    9 if !target.tank_stabilizer_hit[loc.idx()] && has_loc_wpn(target, loc) => {
+                        chosen = TankCrit::Stabilizer;
+                        break;
+                    }
+                    10 if has_any_wpn(target, loc) => {
+                        chosen = TankCrit::WeaponDestroyed;
+                        break;
+                    }
+                    11 if !target.tank_engine_hit => {
+                        chosen = TankCrit::Engine;
+                        break;
+                    }
+                    12 => {
+                        if !target.is_ice_engine && !target.tank_engine_hit {
+                            chosen = TankCrit::Engine;
+                        } else if target.is_ice_engine {
+                            chosen = TankCrit::FuelTank;
+                        }
+                        break;
+                    }
+                    _ => r += 1,
+                }
+            }
+        }
+        if chosen != TankCrit::None {
+            break;
+        }
+    }
+
+    match chosen {
+        TankCrit::None => {}
+        TankCrit::Driver => {
+            target.driver_hit = true;
+            reports.push(format!("{} Tank CRIT: Driver Hit!", target.short_name));
+        }
+        TankCrit::Commander => {
+            target.commander_hit = true;
+            reports.push(format!("{} Tank CRIT: Commander Hit!", target.short_name));
+        }
+        TankCrit::CrewStunned => {
+            target.stunned_turns = target.stunned_turns.max(2);
+            reports.push(format!("{} Tank CRIT: Crew Stunned!", target.short_name));
+        }
+        TankCrit::CrewKilled => {
+            target.pilot_dead = true;
+            target.destroyed = true;
+            reports.push(format!("{} Tank CRIT: Crew Killed -> DESTROYED!", target.short_name));
+        }
+        TankCrit::WeaponJam => {
+            if let Some(w) = target
+                .weapons
+                .iter_mut()
+                .find(|w| w.location == loc && !w.destroyed && !w.jammed)
+            {
+                w.jammed = true;
+                reports.push(format!("{} Tank CRIT: Weapon Jammed!", target.short_name));
+            }
+        }
+        TankCrit::WeaponDestroyed => {
+            if let Some(w) = target
+                .weapons
+                .iter_mut()
+                .find(|w| w.location == loc && !w.destroyed)
+            {
+                w.destroyed = true;
+                reports.push(format!("{} Tank CRIT: Weapon Destroyed!", target.short_name));
+            }
+        }
+        TankCrit::Stabilizer => {
+            target.tank_stabilizer_hit[loc.idx()] = true;
+            reports.push(format!("{} Tank CRIT: Stabilizer Hit!", target.short_name));
+        }
+        TankCrit::Sensor => {
+            target.tank_sensor_hits = (target.tank_sensor_hits + 1).min(4);
+            reports.push(format!("{} Tank CRIT: Sensor Hit!", target.short_name));
+        }
+        TankCrit::TurretJam | TankCrit::TurretLock => {
+            target.turret_locked = true;
+            reports.push(format!("{} Tank CRIT: Turret Locked!", target.short_name));
+        }
+        TankCrit::TurretDestroyed => {
+            target.turret_locked = true;
+            target.armor_front[Location::LeftArm.idx()] = 0;
+            for w in &mut target.weapons {
+                if w.location == Location::LeftArm {
+                    w.destroyed = true;
+                }
+            }
+            reports.push(format!("{} Tank CRIT: Turret Blown Off!", target.short_name));
+        }
+        TankCrit::Engine => {
+            target.tank_engine_hit = true;
+            target.immobilized = true;
+            reports.push(format!("{} Tank CRIT: Engine Hit -> IMMOBILIZED!", target.short_name));
+        }
+        TankCrit::Ammo | TankCrit::FuelTank => {
+            target.destroyed = true;
+            reports.push(format!(
+                "{} Tank CRIT: {:?} EXPLOSION -> DESTROYED!",
+                target.short_name, chosen
+            ));
+        }
+    }
+}
+
+/// Apply direct damage to a Conventional Infantry platoon matching `Compute.directBlowInfantryDamage`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_infantry_damage(
+    board: &Board,
+    target: &mut Unit,
+    raw_dmg: i32,
+    weapon_kind: Option<WeaponKind>,
+    is_infantry_attacker: bool,
+    rng: &mut impl RngSource,
+    reports: &mut Vec<String>,
+) {
+    if !target.is_alive() || target.unit_class != UnitClass::Infantry {
+        return;
+    }
+    let hex = board.get(target.pos);
+    let in_open = hex.map(|h| h.woods == 0 && !h.rough).unwrap_or(true);
+
+    let base_troopers: f64 = if is_infantry_attacker {
+        raw_dmg.max(0) as f64
+    } else if let Some(wk) = weapon_kind {
+        match wk {
+            WeaponKind::MachineGun => rng.d6_2() as f64,
+            WeaponKind::Flamer => {
+                (rng.d6_2() as i32 + rng.d6_2() as i32) as f64
+            }
+            WeaponKind::SmallLaser => rng.d6() as f64,
+            wk if wk.spec().is_cluster => (raw_dmg as f64) / 5.0,
+            _ => (raw_dmg as f64) / 10.0,
+        }
+    } else {
+        // Physical attack vs infantry: ceil(dmg / 10)
+        (raw_dmg as f64) / 10.0
+    };
+
+    let scaled = if in_open {
+        base_troopers * 2.0
+    } else {
+        base_troopers
+    };
+    let casualties = scaled.ceil().max(0.0) as i32;
+    if casualties <= 0 {
+        return;
+    }
+    target.internal[0] = (target.internal[0] - casualties).max(0);
+    target.weight_tons = target.current_weight_tons();
+    reports.push(format!(
+        "{} takes {} trooper casualties ({} remaining){}.",
+        target.short_name,
+        casualties,
+        target.internal[0],
+        if in_open { " [2x open]" } else { "" }
+    ));
+    if target.internal[0] <= 0 {
+        target.destroyed = true;
+        target.pilot_dead = true;
+        reports.push(format!("{} platoon ELIMINATED!", target.short_name));
+    }
+}
+
+/// Exact hit-location & damage dispatch for BipedMek, QuadMek, Vehicle, and Infantry targets.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_single_weapon_hit_aimed(
     target: &mut Unit,
@@ -1093,6 +1534,69 @@ pub fn apply_single_weapon_hit_aimed(
     rng: &mut impl RngSource,
     reports: &mut Vec<String>,
 ) {
+    if !target.is_alive() || dmg <= 0 {
+        return;
+    }
+
+    // Combat Vehicle damage & motive/crit resolution (`Tank.java:1165-1280`)
+    if target.unit_class == UnitClass::Vehicle {
+        let r = rng.d6_2();
+        let (loc, effect) = tank_hit_location(to_hit.hit_side, target.has_turret, r);
+        target.damage_taken_this_phase += dmg;
+        let mut internal_dmg = dmg;
+        if target.armor_front[loc.idx()] > 0 {
+            let absorbed = target.armor_front[loc.idx()].min(dmg);
+            target.armor_front[loc.idx()] -= absorbed;
+            internal_dmg = dmg - absorbed;
+        }
+        let mut trigger_crit = effect == TankHitEffect::Critical;
+        if internal_dmg > 0 {
+            target.internal[loc.idx()] = (target.internal[loc.idx()] - internal_dmg).max(0);
+            if target.internal[loc.idx()] <= 0 {
+                reports.push(format!(
+                    "{} {} internal breached -> VEHICLE DESTROYED!",
+                    target.short_name,
+                    loc.abbr()
+                ));
+                target.destroy_location(loc);
+                return;
+            }
+            trigger_crit = true;
+        }
+        if effect == TankHitEffect::MotiveDamage && target.is_alive() {
+            let m_roll = rng.d6_2() as i32
+                + tank_motive_side_mod(to_hit.hit_side)
+                + target.move_mode.tank_motive_type_mod();
+            let level = tank_motive_damage_level(m_roll);
+            if level > 0 {
+                target.apply_tank_motive_damage(level);
+                reports.push(format!(
+                    "{} suffers motive damage level {} (roll {}) -> MP={}",
+                    target.short_name,
+                    level,
+                    m_roll,
+                    target.effective_walk_mp()
+                ));
+            }
+        }
+        if trigger_crit && target.is_alive() {
+            resolve_tank_critical(target, loc, rng, reports);
+        }
+        return;
+    }
+
+    // Infantry fallback (direct trooper damage when called outside batch helper)
+    if target.unit_class == UnitClass::Infantry {
+        let casualties = ((dmg as f64) / 10.0).ceil().max(1.0) as i32;
+        target.internal[0] = (target.internal[0] - casualties).max(0);
+        target.weight_tons = target.current_weight_tons();
+        if target.internal[0] <= 0 {
+            target.destroyed = true;
+            target.pilot_dead = true;
+        }
+        return;
+    }
+
     if let Some(aim_loc) = aimed_location {
         let aim_roll = rng.d6_2();
         if (6..=8).contains(&aim_roll) {
@@ -1101,31 +1605,43 @@ pub fn apply_single_weapon_hit_aimed(
             return;
         }
     }
+    let is_quad = target.unit_class == UnitClass::QuadMek;
     match to_hit.hit_table {
         HitTable::Punch => {
             let r = rng.d6();
-            let (loc, rear) = hit_location_punch(to_hit.hit_side, r);
+            let (loc, rear) = if is_quad {
+                quad_hit_location_punch(to_hit.hit_side, r)
+            } else {
+                hit_location_punch(to_hit.hit_side, r)
+            };
             apply_damage_with_psrs(target, loc, rear, dmg, false, false, pending_psrs, rng, reports);
         }
         HitTable::Kick => {
             let r = rng.d6();
-            let (loc, rear) = hit_location_kick(to_hit.hit_side, r);
+            let (loc, rear) = if is_quad {
+                quad_hit_location_kick(to_hit.hit_side, r)
+            } else {
+                hit_location_kick(to_hit.hit_side, r)
+            };
             apply_damage_with_psrs(target, loc, rear, dmg, false, false, pending_psrs, rng, reports);
         }
         HitTable::Normal | HitTable::PartialCover => {
             let r = rng.d6_2();
-            let (loc, rear, tac) = hit_location_normal(to_hit.hit_side, r);
+            let (loc, rear, tac) = if is_quad {
+                quad_hit_location_normal(to_hit.hit_side, r)
+            } else {
+                hit_location_normal(to_hit.hit_side, r)
+            };
             if to_hit.partial_cover {
-                if to_hit.upper_cover && !loc.is_leg() {
-                    // Underwater shot vs mech standing in depth-1 water: upper-body hits blocked by water surface
+                let is_leg = target.location_is_leg(loc);
+                if to_hit.upper_cover && !is_leg {
                     reports.push(format!(
                         "  Hit on {} blocked by water surface cover.",
                         loc.abbr()
                     ));
                     return;
                 }
-                if !to_hit.upper_cover && loc.is_leg() {
-                    // Standard partial cover blocks hits to legs!
+                if !to_hit.upper_cover && is_leg {
                     reports.push(format!(
                         "  Hit on {} absorbed by partial cover.",
                         loc.abbr()
@@ -1151,7 +1667,7 @@ pub fn resolve_phase_psrs(
     for u in units.iter_mut() {
         let dmg_phase = u.damage_taken_this_phase;
         u.damage_taken_this_phase = 0;
-        if !u.is_alive() || u.prone {
+        if !u.is_alive() || u.prone || !u.unit_class.is_mek() {
             continue;
         }
         let mut rolls: Vec<(i32, bool, &'static str)> = pending_psrs
@@ -1233,6 +1749,9 @@ pub fn resolve_firing_batch(
         target_id: u32,
         weapon_idx: usize,
         kind: WeaponKind,
+        is_infantry_wpn: bool,
+        infantry_shooters: u8,
+        infantry_dmg_per_trooper: f64,
         to_hit: ToHitResult,
         hit_roll: u8,
         aimed_location: Option<Location>,
@@ -1242,8 +1761,10 @@ pub fn resolve_firing_batch(
     for atk in attacks {
         if let Some(tw) = atk.torso_twist {
             if let Some(ai) = units.iter().position(|u| u.id == atk.attacker_id) {
-                let f = units[ai].facing;
-                units[ai].secondary_facing = f.rotate(tw);
+                if units[ai].can_change_secondary_facing() {
+                    let f = units[ai].facing;
+                    units[ai].secondary_facing = f.rotate(tw);
+                }
             }
         }
     }
@@ -1273,29 +1794,33 @@ pub fn resolve_firing_batch(
         }
 
         let w_kind = units[ai].weapons[atk.weapon_idx].kind;
+        let is_infantry_wpn = units[ai].weapons[atk.weapon_idx].infantry_weapon.is_some();
+        let inf_shooters = units[ai].infantry_shooting_strength();
+        let inf_dpt = units[ai].infantry_damage_per_trooper;
         let w_loc = units[ai].weapons[atk.weapon_idx].location;
         let w_second_loc = units[ai].weapons[atk.weapon_idx].second_location;
         let spec = w_kind.spec();
 
         units[ai].weapons[atk.weapon_idx].fired_this_round = true;
-        units[ai].heat_buildup += spec.heat;
-        if spec.uses_ammo() {
+        if units[ai].unit_class.is_mek() {
+            units[ai].heat_buildup += spec.heat;
+            if w_loc == Location::LeftArm || w_second_loc == Some(Location::LeftArm) {
+                units[ai].arm_fired_this_round[0] = true;
+            }
+            if w_loc == Location::RightArm || w_second_loc == Some(Location::RightArm) {
+                units[ai].arm_fired_this_round[1] = true;
+            }
+            if w_loc == Location::LeftLeg {
+                units[ai].leg_fired_this_round[0] = true;
+            }
+            if w_loc == Location::RightLeg {
+                units[ai].leg_fired_this_round[1] = true;
+            }
+        }
+        if !is_infantry_wpn && spec.uses_ammo() {
             units[ai].consume_ammo(w_kind);
         }
-        if w_loc == Location::LeftArm || w_second_loc == Some(Location::LeftArm) {
-            units[ai].arm_fired_this_round[0] = true;
-        }
-        if w_loc == Location::RightArm || w_second_loc == Some(Location::RightArm) {
-            units[ai].arm_fired_this_round[1] = true;
-        }
-        if w_loc == Location::LeftLeg {
-            units[ai].leg_fired_this_round[0] = true;
-        }
-        if w_loc == Location::RightLeg {
-            units[ai].leg_fired_this_round[1] = true;
-        }
 
-        // `WeaponHandler` ctor always rolls 2d6 (`rollGunnerySkill`) for every handler
         let hit_roll = rng.d6_2();
         prepared.push(PreparedShot {
             ai,
@@ -1304,6 +1829,9 @@ pub fn resolve_firing_batch(
             target_id: atk.target_id,
             weapon_idx: atk.weapon_idx,
             kind: w_kind,
+            is_infantry_wpn,
+            infantry_shooters: inf_shooters,
+            infantry_dmg_per_trooper: inf_dpt,
             to_hit,
             hit_roll,
             aimed_location: atk.aimed_location,
@@ -1319,23 +1847,85 @@ pub fn resolve_firing_batch(
         let t_name = units[shot.ti].short_name.clone();
         let spec = shot.kind.spec();
 
-        if shot.to_hit.auto_fail || shot.to_hit.value > 12 || (shot.hit_roll as i32) < shot.to_hit.value {
+        if shot.to_hit.auto_fail
+            || shot.to_hit.value > 12
+            || (shot.hit_roll as i32) < shot.to_hit.value
+        {
             reports.push(format!(
-                "{} fires {:?} at {} (needs {}, rolled {} -> MISS).",
-                a_name, shot.kind, t_name, shot.to_hit.value, shot.hit_roll
+                "{} fires {} at {} (needs {}, rolled {} -> MISS).",
+                a_name,
+                if shot.is_infantry_wpn {
+                    "Infantry"
+                } else {
+                    spec.name
+                },
+                t_name,
+                shot.to_hit.value,
+                shot.hit_roll
             ));
             outcomes.push((shot.attacker_id, shot.target_id, shot.weapon_idx, false));
             continue;
         }
 
         reports.push(format!(
-            "{} fires {:?} at {} (needs {}, rolled {} -> HIT!).",
-            a_name, shot.kind, t_name, shot.to_hit.value, shot.hit_roll
+            "{} fires {} at {} (needs {}, rolled {} -> HIT!).",
+            a_name,
+            if shot.is_infantry_wpn {
+                "Infantry"
+            } else {
+                spec.name
+            },
+            t_name,
+            shot.to_hit.value,
+            shot.hit_roll
         ));
         outcomes.push((shot.attacker_id, shot.target_id, shot.weapon_idx, true));
 
         let target = &mut units[shot.ti];
-        if spec.is_lrm() {
+        if shot.is_infantry_wpn {
+            // Exact TW Infantry Weapon Handler (`InfantryWeaponHandler.java:103-118`)
+            let cluster_roll = rng.d6_2();
+            let troopers_hit = cluster_hits(shot.infantry_shooters, cluster_roll);
+            let total_dmg =
+                ((troopers_hit as f64) * shot.infantry_dmg_per_trooper).round() as i32;
+            if total_dmg > 0 {
+                if target.unit_class == UnitClass::Infantry {
+                    apply_infantry_damage(board, target, total_dmg, None, true, rng, reports);
+                } else {
+                    let mut rem = total_dmg;
+                    while rem > 0 && target.is_alive() {
+                        let group = rem.min(2);
+                        rem -= group;
+                        apply_single_weapon_hit_with_psrs(
+                            target,
+                            &shot.to_hit,
+                            group,
+                            Some(&mut pending_psrs),
+                            rng,
+                            reports,
+                        );
+                    }
+                }
+            }
+        } else if target.unit_class == UnitClass::Infantry {
+            // Non-infantry weapon hitting Infantry (`Compute.directBlowInfantryDamage`)
+            let raw_dmg = if spec.is_lrm() {
+                cluster_hits(spec.rack_size, rng.d6_2()) as i32
+            } else if spec.is_srm() {
+                (cluster_hits(spec.rack_size, rng.d6_2()) as i32) * 2
+            } else {
+                spec.damage
+            };
+            apply_infantry_damage(
+                board,
+                target,
+                raw_dmg,
+                Some(shot.kind),
+                false,
+                rng,
+                reports,
+            );
+        } else if spec.is_lrm() {
             let cluster_roll = rng.d6_2();
             let missiles = cluster_hits(spec.rack_size, cluster_roll) as i32;
             let mut rem = missiles;

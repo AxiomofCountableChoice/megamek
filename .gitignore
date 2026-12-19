@@ -104,6 +104,8 @@ units.cache
 runs/
 rl_*_dataset/
 python-rl/data/
+python-rl/venv/
+python-rl/runs/
 python-rl/model_objects/
 .pytest_cache/
 rust-sim/target/

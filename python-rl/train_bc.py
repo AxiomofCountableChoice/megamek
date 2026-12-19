@@ -38,6 +38,7 @@ from training.common import (
     parse_stages,
     parse_team_sizes,
     save_checkpoint_atomic,
+    warm_start_expand_checkpoint,
 )
 
 
@@ -45,7 +46,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 0 Behavioral Cloning (BC) Trainer")
     parser.add_argument("--source", choices=["rust", "megamek"], default="rust")
     parser.add_argument("--ablate", action="store_true", help="Run HGT stage ablation instead of BC training")
-    parser.add_argument("--preset", choices=["fast", "standard", "extended"], default="extended")
+    parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
+    parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
+    parser.add_argument("--force-mix", choices=["uniform", "combined_arms"], default="uniform")
     parser.add_argument("--team-size", type=int, default=2)
     parser.add_argument(
         "--team-sizes",
@@ -74,6 +77,12 @@ def main() -> None:
     parser.add_argument("--eval-matches", type=int, default=64)
     parser.add_argument("--dataset-dir", type=Path, default=SCRIPT_DIR / "data" / "bc_trajectories")
     parser.add_argument("--load", type=Path, default=None)
+    parser.add_argument(
+        "--warm-start-from",
+        type=Path,
+        default=None,
+        help="Optional narrower-schema checkpoint (e.g. 89/21 -> 99/23) to curriculum warm-start expand",
+    )
     parser.add_argument("--checkpoint", type=Path, default=SCRIPT_DIR / "model_objects" / "bc_agent.pt")
     parser.add_argument("--max-rounds", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
@@ -109,7 +118,9 @@ def main() -> None:
         )
         return
 
-    if args.load is not None and args.load.is_file():
+    if args.warm_start_from is not None and args.warm_start_from.is_file():
+        agent, _ = warm_start_expand_checkpoint(args.warm_start_from, device)
+    elif args.load is not None and args.load.is_file():
         agent, _ = load_checkpoint(args.load, device)
         print(f"Loaded initial weights from {args.load}", flush=True)
     else:
@@ -156,6 +167,8 @@ def main() -> None:
         winners_only=args.winners_only,
         seed=args.seed,
         max_rounds=args.max_rounds,
+        use_deployment=args.use_deployment,
+        force_mix=args.force_mix,
     )
     print(f"Generated {len(bc_dataset)} BC samples in {time.perf_counter() - t0:.2f}s.", flush=True)
 
@@ -210,6 +223,8 @@ def main() -> None:
             bot_profile=args.bot_profile,
             seed=8888,
             max_rounds=args.max_rounds,
+            use_deployment=args.use_deployment,
+            force_mix=args.force_mix,
         )
         print(
             f"  >>> Post-BC EVAL vs Rust Bot ({int(ev0['matches'])} matches): "

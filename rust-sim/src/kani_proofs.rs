@@ -7,7 +7,9 @@ use crate::combat::attacker_movement_modifier;
 use crate::heat::movement_heat;
 use crate::types::{
     cluster_hits, heat_scale_effects, hit_location_kick, hit_location_normal, hit_location_punch,
-    target_movement_modifier, Coords, Facing, HitSide, Location, MoveMode,
+    infantry_range_mod, quad_hit_location_kick, quad_hit_location_normal, quad_hit_location_punch,
+    tank_hit_location, tank_motive_damage_level, tank_motive_side_mod, target_movement_modifier,
+    Coords, Facing, GroundMoveMode, HitSide, Location, MoveMode,
 };
 
 #[kani::proof]
@@ -53,7 +55,7 @@ fn prove_damage_transfer_dag_acyclic_and_terminates() {
 #[kani::proof]
 fn prove_cluster_hits_monotonic_and_bounded() {
     let rack: u8 = kani::any();
-    kani::assume(rack >= 1 && rack <= 20);
+    kani::assume(rack >= 1 && rack <= 30);
     let r1: u8 = kani::any();
     let r2: u8 = kani::any();
     kani::assume(r1 >= 2 && r1 <= 12);
@@ -64,6 +66,58 @@ fn prove_cluster_hits_monotonic_and_bounded() {
     assert!(h1 >= 1 && h1 <= rack);
     assert!(h2 >= 1 && h2 <= rack);
     assert!(h1 <= h2);
+}
+
+#[kani::proof]
+fn prove_quad_tank_and_infantry_tables_bounded() {
+    let side_idx: u8 = kani::any();
+    kani::assume(side_idx < 4);
+    let side = match side_idx {
+        0 => HitSide::Front,
+        1 => HitSide::Left,
+        2 => HitSide::Right,
+        _ => HitSide::Rear,
+    };
+    let r2: u8 = kani::any();
+    kani::assume(r2 >= 2 && r2 <= 12);
+    let r1: u8 = kani::any();
+    kani::assume(r1 >= 1 && r1 <= 6);
+
+    // Quad hit tables
+    let (qloc, qrear, qtac) = quad_hit_location_normal(side, r2);
+    assert!(qloc.idx() < 8);
+    assert_eq!(qrear, matches!(side, HitSide::Rear));
+    assert_eq!(qtac, r2 == 2);
+    let (qploc, _) = quad_hit_location_punch(side, r1);
+    assert!(qploc.idx() < 8);
+    let (qkloc, _) = quad_hit_location_kick(side, r1);
+    assert!(matches!(
+        qkloc,
+        Location::LeftArm | Location::RightArm | Location::LeftLeg | Location::RightLeg
+    ));
+
+    // Tank hit table & motive damage level
+    let has_turret: bool = kani::any();
+    let (tloc, _) = tank_hit_location(side, has_turret, r2);
+    assert!(tloc.idx() >= 1 && tloc.idx() <= 5);
+    if !has_turret {
+        assert_ne!(tloc, Location::LeftArm);
+    }
+    let m_mod = tank_motive_side_mod(side);
+    assert!(m_mod >= 0 && m_mod <= 2);
+    let lvl_low = tank_motive_damage_level(r2 as i32);
+    let lvl_hi = tank_motive_damage_level(r2 as i32 + m_mod + GroundMoveMode::Hover.tank_motive_type_mod());
+    assert!(lvl_low <= lvl_hi && lvl_hi <= 4);
+
+    // Infantry range modifiers monotonic in distance
+    let ir: u8 = kani::any();
+    kani::assume(ir <= 3);
+    let d: u32 = kani::any();
+    kani::assume(d <= 12);
+    if let Some(rm) = infantry_range_mod(d, ir) {
+        assert!(rm >= -2 && rm <= 4);
+        assert!(d <= (ir as u32) * 3);
+    }
 }
 
 #[kani::proof]

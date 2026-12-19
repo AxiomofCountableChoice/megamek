@@ -94,9 +94,10 @@ public class RLBotClient extends BotClient {
         List<Entity> selectable = new java.util.ArrayList<>();
         for (Entity e : myUnits) {
             if (e.isSelectableThisTurn()) {
-                // Immobile/shutdown units only have a single legal no-op move; resolve immediately
+                // Immobile/shutdown/stunned units only have a single legal no-op move; resolve immediately
                 // so they never pollute the ActionTree with depth-2 Pass nodes or steal healthy units' turns.
-                if (e.isImmobile()) {
+                if (RLTensorBuilder.isEffectivelyImmobile(e)
+                        || (e instanceof megamek.common.units.Tank tk && tk.getStunnedTurns() > 0)) {
                     return new MovePath(game, e);
                 }
                 selectable.add(e);
@@ -252,8 +253,10 @@ public class RLBotClient extends BotClient {
             List<Entity> shooters = new java.util.ArrayList<>();
             for (Entity e : getEntitiesOwned()) {
                 if (e != null && e.isSelectableThisTurn() && !e.isDone()) {
-                    // Shutdown / unconscious units cannot fire; resolve immediately matching rust-sim eligibility
-                    if (e.isShutDown() || (e.getCrew() != null && e.getCrew().isUnconscious())) {
+                    // Shutdown / unconscious / stunned / blind Tank units cannot fire; resolve immediately
+                    if (e.isShutDown() || (e.getCrew() != null && e.getCrew().isUnconscious())
+                            || (e instanceof megamek.common.units.Tank tk
+                            && (tk.getStunnedTurns() > 0 || tk.getSensorHits() >= 4))) {
                         sendAttackData(e.getId(), new Vector<>(0));
                         return;
                     }
@@ -309,14 +312,16 @@ public class RLBotClient extends BotClient {
                         shooter = game.getEntitiesVector().get(response.selected_entity_id);
                     }
                 }
-                if (shooter == null && !shooters.isEmpty()) {
-                    shooter = shooters.get(0); // Fallback
+                if (shooter == null || !shooters.contains(shooter)) {
+                    shooter = shooters.isEmpty() ? null : shooters.get(0); // Strict selectable fallback
                 }
 
                 if (shooter != null) {
-                    if (response.twist != null && response.twist != 0) {
+                    if (response.twist != null && RLTensorBuilder.canChangeSecondaryFacing(shooter)) {
                         int newFacing = megamek.client.bot.princess.FireControl.correctFacing(shooter.getFacing() + response.twist);
-                        actions.add(new megamek.common.actions.TorsoTwistAction(shooter.getId(), newFacing));
+                        if (newFacing != shooter.getSecondaryFacing()) {
+                            actions.add(new megamek.common.actions.TorsoTwistAction(shooter.getId(), newFacing));
+                        }
                     }
 
                     RLTensorBuilder.CanonicalRoster roster = dataPipeline.getCanonicalRoster();
@@ -419,7 +424,63 @@ public class RLBotClient extends BotClient {
 
     @Override
     protected void calculateDeployment() throws Exception {
-        dataPipeline.queryPython("DEPLOYMENT", new HashMap<>(), RLActionResponse.class);
+        var turn = getMyTurn();
+        List<Entity> deployables = new ArrayList<>();
+        for (Entity e : getEntitiesOwned()) {
+            if (e != null && !e.isDeployed() && RLTensorBuilder.isUnitAlive(e)
+                    && (turn == null || turn.isValidEntity(e, game))) {
+                deployables.add(e);
+            }
+        }
+        if (deployables.isEmpty()) {
+            int firstNum = game.getFirstDeployableEntityNum(turn);
+            if (firstNum != Entity.NONE) {
+                Entity e = game.getEntity(firstNum);
+                if (e != null) {
+                    deployables.add(e);
+                }
+            }
+        }
+        if (deployables.isEmpty()) {
+            sendDone(true);
+            return;
+        }
+
+        try {
+            RLActionMask maskData = new RLActionMask();
+            maskData.selectable_entities = dataPipeline.extractSelectableIndices(deployables);
+            List<RLActionMask.RLPathMask> serializedMask = new ArrayList<>();
+            List<RLTensorBuilder.DeployOption> deployOpts = dataPipeline.buildDeploymentMask(deployables, serializedMask);
+            if (deployOpts.isEmpty()) {
+                sendDone(true);
+                return;
+            }
+            maskData.valid_paths = serializedMask;
+
+            RLActionResponse response = dataPipeline.queryPython("DEPLOYMENT_INFERENCE", maskData, RLActionResponse.class);
+            RLTensorBuilder.DeployOption chosen = null;
+            if (response != null && response.selected_path_index != null) {
+                int idx = response.selected_path_index;
+                if (idx >= 0 && idx < deployOpts.size()) {
+                    chosen = deployOpts.get(idx);
+                }
+            }
+            if (chosen == null) {
+                chosen = deployOpts.get(0);
+            }
+            int boardId = game.getBoard(chosen.unit).getBoardId();
+            if (dataPipeline != null) {
+                dataPipeline.appendReportLine(String.format("[Deploy] %s (ID %d) -> (%d, %d) Facing %d",
+                        chosen.unit.getShortName(), chosen.unit.getId(),
+                        chosen.dest.getX(), chosen.dest.getY(), chosen.finalFacing));
+            }
+            deploy(chosen.unit.getId(), chosen.dest, boardId, chosen.finalFacing, chosen.deployElevation,
+                    new Vector<>(), false);
+            return;
+        } catch (Throwable t) {
+            System.err.println("RL_SYNC_DEBUG [calculateDeployment]: FATAL THROWABLE: " + t.toString());
+            t.printStackTrace(System.err);
+        }
         sendDone(true);
     }
 
@@ -437,9 +498,15 @@ public class RLBotClient extends BotClient {
                 return null;
             }
 
+            List<RLActionMask.RLTargetMask> validTargets = dataPipeline.buildPhysicalMask(shooters);
+            if (validTargets.isEmpty()) {
+                // Tanks, Infantry, and Meks with no adjacent legal physical targets pass cleanly
+                return new PhysicalOption(shooters.get(0));
+            }
+
             RLActionMask maskData = new RLActionMask();
             maskData.selectable_entities = dataPipeline.extractSelectableIndices(shooters);
-            maskData.valid_targets = dataPipeline.buildPhysicalMask(shooters);
+            maskData.valid_targets = validTargets;
 
             RLActionResponse response = dataPipeline.queryPython("PHYSICAL_INFERENCE", maskData, RLActionResponse.class);
             

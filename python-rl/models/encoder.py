@@ -39,7 +39,7 @@ DEFAULT_METADATA = (
     ],
 )
 
-DEFAULT_FEATURE_DIMS = {"hex": 16, "unit": 89, "weapon": 21}
+DEFAULT_FEATURE_DIMS = {"hex": 16, "unit": 99, "weapon": 23}
 DEFAULT_CONTEXT_DIM = 12
 DEFAULT_EDGE_ATTR_DIMS = {
     ("unit", "LOSTarget", "unit"): 7,

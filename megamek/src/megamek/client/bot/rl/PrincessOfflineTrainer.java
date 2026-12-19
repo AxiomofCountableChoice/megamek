@@ -48,6 +48,7 @@ public class PrincessOfflineTrainer {
         boolean selfPlay = false;
         boolean bcDataGen = false;
         boolean randomMap = false;
+        boolean useDeployment = false;
         boolean waitForSpectator = false;
         boolean autoStartSpectator = false;
         String boardFile = "";
@@ -83,6 +84,8 @@ public class PrincessOfflineTrainer {
                 autoGen = true; // selfPlay implies we auto-generate the match
             } else if (args[i].equalsIgnoreCase("-randomMap")) {
                 randomMap = true;
+            } else if (args[i].equalsIgnoreCase("-useDeployment")) {
+                useDeployment = true;
             } else if (args[i].equalsIgnoreCase("-waitForSpectator")) {
                 waitForSpectator = true;
             } else if (args[i].equalsIgnoreCase("-autoStart")) {
@@ -377,63 +380,66 @@ public class PrincessOfflineTrainer {
                         
                         player1.setTeam(1);
                         player2.setTeam(2);
+                        player1.setStartingPos(megamek.common.board.Board.START_W);
+                        player1.setStartOffset(0);
+                        player1.setStartWidth(3);
+                        player2.setStartingPos(megamek.common.board.Board.START_E);
+                        player2.setStartOffset(0);
+                        player2.setStartWidth(3);
 
-                        System.out.println("Forces created.");
+                        System.out.println("Forces created (useDeployment=" + useDeployment + ").");
 
-                    // Assign Forces (disable auto-eject on Meks, avoid overlapping spawn hexes, face center)
+                    // Assign Forces (disable auto-eject on Meks; either leave undeployed for TW DEPLOYMENT or validate terrain)
                     java.util.Set<megamek.common.board.Coords> usedSpawns = new java.util.HashSet<>();
                     if (!p1Meks.isEmpty()) {
                         for (String mekFile : p1Meks.split(",")) {
-                            System.out.println("Parsing P1 mek: " + mekFile);
+                            System.out.println("Parsing P1 unit: " + mekFile);
                             megamek.common.units.Entity ent = null;
                             try {
                                 ent = new megamek.common.loaders.MekFileParser(new File(mekFile.trim().replace("\"", ""))).getEntity();
                             } catch (Exception e) {
-                                System.out.println("Exception parsing Mek: " + e.getMessage());
+                                System.out.println("Exception parsing Unit: " + e.getMessage());
                             }
                             if (ent != null) {
                                 if (ent instanceof megamek.common.units.Mek mekEnt) {
                                     mekEnt.setAutoEject(false);
                                 }
+                                ent.setGame(game);
                                 ent.setOwner(player1);
-                                ent.setDeployed(true);
-                                megamek.common.board.Coords spawn = null;
-                                for (int tries = 0; tries < 64; tries++) {
-                                    int x = megamek.common.compute.Compute.randomInt(Math.min(4, game.getBoard().getWidth()));
-                                    int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
-                                    megamek.common.board.Coords cand = new megamek.common.board.Coords(x, y);
-                                    if (!usedSpawns.contains(cand)) {
-                                        spawn = cand;
-                                        usedSpawns.add(cand);
-                                        break;
-                                    }
-                                }
-                                if (spawn == null) {
-                                    spawn = new megamek.common.board.Coords(0, usedSpawns.size() % game.getBoard().getHeight());
-                                }
-                                ent.setPosition(spawn);
-                                megamek.common.Hex spawnHex = game.getBoard().getHex(spawn);
-                                if (spawnHex != null && spawnHex.terrainLevel(megamek.common.units.Terrains.WATER) > 0) {
-                                    ent.setElevation(-spawnHex.terrainLevel(megamek.common.units.Terrains.WATER));
-                                }
-                                ent.setFacing(1);
-                                ent.setSecondaryFacing(1, false);
+                                ent.setStartingPos(megamek.common.board.Board.START_W);
+                                ent.setStartingOffset(0);
+                                ent.setStartingWidth(3);
                                 ent.setId(game.getNextEntityId());
+                                if (useDeployment) {
+                                    ent.setDeployed(false);
+                                    ent.setDeployRound(0);
+                                    int f1Facing = (ent instanceof megamek.common.units.Infantry) ? 0 : 1;
+                                    ent.setFacing(f1Facing);
+                                    ent.setSecondaryFacing(f1Facing, false);
+                                } else {
+                                    ent.setDeployed(true);
+                                    megamek.common.board.Coords spawn = pickValidPredeployHex(game, ent, true, usedSpawns);
+                                    ent.setPosition(spawn);
+                                    ent.setElevation(RLTensorBuilder.computeDeployElevation(game.getBoard(), ent, spawn));
+                                    int f1Facing = (ent instanceof megamek.common.units.Infantry) ? 0 : 1;
+                                    ent.setFacing(f1Facing);
+                                    ent.setSecondaryFacing(f1Facing, false);
+                                }
                                 game.addEntity(ent);
                                 game.getForces().addEntity(ent, f1Id);
                             } else {
-                                System.out.println("WARNING: P1 Mek parsed as NULL: " + mekFile);
+                                System.out.println("WARNING: P1 Unit parsed as NULL: " + mekFile);
                             }
                         }
                     }
                     if (!p2Meks.isEmpty()) {
                         for (String mekFile : p2Meks.split(",")) {
-                            System.out.println("Parsing P2 mek: " + mekFile);
+                            System.out.println("Parsing P2 unit: " + mekFile);
                             megamek.common.units.Entity ent = null;
                             try {
                                 ent = new megamek.common.loaders.MekFileParser(new File(mekFile.trim().replace("\"", ""))).getEntity();
                             } catch (Exception e) {
-                                System.out.println("Exception parsing Mek: " + e.getMessage());
+                                System.out.println("Exception parsing Unit: " + e.getMessage());
                             }
                             if (ent != null) {
                                 if (ent instanceof megamek.common.units.Mek mekEnt) {
@@ -445,34 +451,31 @@ public class PrincessOfflineTrainer {
                                         ent.getCrew().setPiloting(p2Piloting, slot);
                                     }
                                 }
+                                ent.setGame(game);
                                 ent.setOwner(player2);
-                                ent.setDeployed(true);
-                                megamek.common.board.Coords spawn = null;
-                                for (int tries = 0; tries < 64; tries++) {
-                                    int x = game.getBoard().getWidth() - 1 - megamek.common.compute.Compute.randomInt(Math.min(4, game.getBoard().getWidth()));
-                                    int y = megamek.common.compute.Compute.randomInt(game.getBoard().getHeight());
-                                    megamek.common.board.Coords cand = new megamek.common.board.Coords(x, y);
-                                    if (!usedSpawns.contains(cand)) {
-                                        spawn = cand;
-                                        usedSpawns.add(cand);
-                                        break;
-                                    }
-                                }
-                                if (spawn == null) {
-                                    spawn = new megamek.common.board.Coords(game.getBoard().getWidth() - 1, usedSpawns.size() % game.getBoard().getHeight());
-                                }
-                                ent.setPosition(spawn);
-                                megamek.common.Hex spawnHex = game.getBoard().getHex(spawn);
-                                if (spawnHex != null && spawnHex.terrainLevel(megamek.common.units.Terrains.WATER) > 0) {
-                                    ent.setElevation(-spawnHex.terrainLevel(megamek.common.units.Terrains.WATER));
-                                }
-                                ent.setFacing(4);
-                                ent.setSecondaryFacing(4, false);
+                                ent.setStartingPos(megamek.common.board.Board.START_E);
+                                ent.setStartingOffset(0);
+                                ent.setStartingWidth(3);
                                 ent.setId(game.getNextEntityId());
+                                if (useDeployment) {
+                                    ent.setDeployed(false);
+                                    ent.setDeployRound(0);
+                                    int f2Facing = (ent instanceof megamek.common.units.Infantry) ? 0 : 4;
+                                    ent.setFacing(f2Facing);
+                                    ent.setSecondaryFacing(f2Facing, false);
+                                } else {
+                                    ent.setDeployed(true);
+                                    megamek.common.board.Coords spawn = pickValidPredeployHex(game, ent, false, usedSpawns);
+                                    ent.setPosition(spawn);
+                                    ent.setElevation(RLTensorBuilder.computeDeployElevation(game.getBoard(), ent, spawn));
+                                    int f2Facing = (ent instanceof megamek.common.units.Infantry) ? 0 : 4;
+                                    ent.setFacing(f2Facing);
+                                    ent.setSecondaryFacing(f2Facing, false);
+                                }
                                 game.addEntity(ent);
                                 game.getForces().addEntity(ent, f2Id);
                             } else {
-                                System.out.println("WARNING: P2 Mek parsed as NULL: " + mekFile);
+                                System.out.println("WARNING: P2 Unit parsed as NULL: " + mekFile);
                             }
                         }
                     }
@@ -612,7 +615,9 @@ public class PrincessOfflineTrainer {
                     
                     int lobbyWaitSeconds = 0;
                     int maxLobbyWait = waitForSpectator ? 600 : 60;
-                    while (!server.getGame().getPhase().isInitiative() && !server.getGame().getPhase().isMovement()) {
+                    while (!server.getGame().getPhase().isInitiative()
+                            && !server.getGame().getPhase().isDeployment()
+                            && !server.getGame().getPhase().isMovement()) {
                         System.out.println("CURRENT PHASE: " + server.getGame().getPhase().name());
                         System.out.println("isEmptyLobby? (Phase isLounge: " + server.getGame().getPhase().isLounge() + ", Objects: " + server.getGame().getInGameObjects().size() + ")");
                         for (megamek.common.Player p : server.getGame().getPlayersList()) {
@@ -748,6 +753,43 @@ public class PrincessOfflineTrainer {
                 System.exit(0);
             }
         }
+    }
+
+    private static megamek.common.board.Coords pickValidPredeployHex(
+            megamek.common.game.Game game,
+            megamek.common.units.Entity ent,
+            boolean westSide,
+            java.util.Set<megamek.common.board.Coords> usedSpawns) {
+        megamek.common.board.Board b = game.getBoard();
+        int w = b.getWidth();
+        int h = b.getHeight();
+        int depth = Math.min(3, w);
+        for (int tries = 0; tries < 256; tries++) {
+            int x = westSide
+                    ? megamek.common.compute.Compute.randomInt(depth)
+                    : (w - 1 - megamek.common.compute.Compute.randomInt(depth));
+            int y = megamek.common.compute.Compute.randomInt(h);
+            megamek.common.board.Coords cand = new megamek.common.board.Coords(x, y);
+            if (usedSpawns.contains(cand)) continue;
+            if (RLTensorBuilder.isGroundHexProhibited(b, ent, cand)) continue;
+            int elev = RLTensorBuilder.computeDeployElevation(b, ent, cand);
+            if (ent.isLocationProhibited(cand, elev)) continue;
+            usedSpawns.add(cand);
+            return cand;
+        }
+        // Deterministic scan across edge zone if random sampling missed
+        int xStart = westSide ? 0 : Math.max(0, w - depth);
+        int xEnd = westSide ? depth : w;
+        for (int y = 0; y < h; y++) {
+            for (int x = xStart; x < xEnd; x++) {
+                megamek.common.board.Coords cand = new megamek.common.board.Coords(x, y);
+                if (usedSpawns.contains(cand)) continue;
+                if (RLTensorBuilder.isGroundHexProhibited(b, ent, cand)) continue;
+                usedSpawns.add(cand);
+                return cand;
+            }
+        }
+        return new megamek.common.board.Coords(westSide ? 0 : Math.max(0, w - 1), usedSpawns.size() % Math.max(1, h));
     }
 
     /**

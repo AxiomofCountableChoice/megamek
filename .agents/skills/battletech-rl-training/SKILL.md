@@ -11,8 +11,9 @@ This workspace skill encodes the empirically verified engineering practices and 
 - **Trajectory Generation vs. Validation Split:** Generate **all** training trajectories (`1v1..5v5`) strictly inside `rust-sim/` (`VecBattleTechEnv`, with exact **$R_{180}$ odd-q board-orientation augmentation**). Reserve live headless MegaMek strictly for Layer 2–4 parity verification (`test_schema_parity.py`) and held-out Princess validation gauntlets (`eval_princess_gauntlet.py`).
 - **Lean Symmetry-Preserving Model Sizing (`C_6` + `SE(2)` Geometric HGT + `AttentionPooledCritic`):**
   - Default production scale: `d=256, K=48, hgt_stages=(4,2), num_heads=4, num_val_queries=4` $= 14.84\text{M}$ parameters (`12.33M` Encoder, `1.98M` Actor, `0.53M` Critic).
-  - Complete $\sigma$-algebra schema (`1.0`): `hex:16` (centered `[-1,1]`), `unit:89` (abs armor/IS + `committed_round_heat` + `hexes_moved_norm` + `arm_fired_la/ra`), `weapon:21` (8-dim location one-hot), `global_context:12` (`min(turn,300)/300`), `action:18` (`MOVE_PATH` `ends_prone`), plus $SE(2)$-invariant `edge_attr` on `LOSTarget` (7) and `LOSThreat`/`threatenedByLOS` (4).
+  - Complete $\sigma$-algebra schema (`1.0`, Track B TRO 3025 Ground Combined Arms + Alternating Deployment): `hex:16` (centered `[-1,1]`), `unit:99` (abs armor/IS + `committed_round_heat` + `hexes_moved_norm` + `arm_fired_la/ra` + 7-dim `EntityMovementMode` one-hot + 3 Tank damage observables `[motive_penalty/4, stabilizer_damage_frac, crew_injured]`), `weapon:23` (8-dim location one-hot + `is_anti_infantry_burst`, `is_infantry_weapon`), `global_context:12` (`phase_id/3.0` for `DEPLOYMENT/MOVEMENT/FIRING/PHYSICAL`, `min(turn,300)/300`), `action:18` ($C_6$ `TORSO_TWIST` `{-2..+3}` for turreted Vehicles + `MOVE_PATH` `ends_prone`), plus $SE(2)$-invariant `edge_attr` on `LOSTarget` (7) and `LOSThreat`/`threatenedByLOS` (4).
   - Never revert to flattened `(K+1)*d` multi-head Critic ensembles or ad-hoc multi-checkpoint PoE ensembling; one reproducible pipeline must output one standalone checkpoint.
+  - **Curriculum Warm-Start Expansion (`--warm-start-from`):** When adding new `unit`/`weapon` observables without changing hidden dims, zero-init expand only the new columns of `encoder.node_proj.{unit,weapon}` (`warm_start_expand_checkpoint` in `training/common.py`) so prior Pure-Mech knowledge transfers cleanly (`83.7%` val Top-1 after just 3 BC epochs, retaining `81.25%` Pure-Mech `5v5 hard4` WR with zero catastrophic forgetting).
 - **Binary Firing ActionTree (`DECLARE_FIRE`):**
   - Firing Phase branches as `SELECT_UNIT → {END_OR_HOLD_FIRE, DECLARE_FIRE} → valid non-empty TORSO_TWISTs → SELECT_PRIMARY_TARGET → canonical weapon slots` (`action.x: 18`, `global_context: 12`).
   - `DECLARE_FIRE` is emitted iff $\ge 1$ twist has $\ge 1$ ready weapon with `to_hit <= 12`, preventing Hold-Fire probability splitting across twists even at `beam_width=1`.
@@ -71,18 +72,23 @@ This workspace skill encodes the empirically verified engineering practices and 
 5. **Zero Orphan JVMs:** After any gauntlet wave, confirm `pgrep -af megamek.MegaMek || true` returns empty.
 6. **Command Templates (`<= 240s` wave):**
    ```bash
-   # Primary Gate: 4v4 / 5v5 Harder Princess (Equal 4/5 Skills)
+   # Primary Gate: 4v4 / 5v5 Combined Arms + Alternating Deployment (Equal 4/5 Skills)
    python-rl/venv/bin/python3 python-rl/eval_princess_gauntlet.py \
-     --checkpoint python-rl/model_objects/rl_d256.pt \
-     --preset extended --team-size 4 --matches 12 --workers 6 \
-     --device cuda --beam-width 1 --princess-suite hard4 --max-rounds 30 --timeout 220
+     --checkpoint python-rl/model_objects/rl_d256_ca_nash.pt \
+     --preset combined_arms --use-deployment --team-size 5 --matches 12 --workers 4 \
+     --device cuda --beam-width 1 --princess-suite hard4 --max-rounds 30 --timeout 260
 
-   # Secondary Anti-Brittleness Stress Test: Veteran 3/4 Princess
+   # Non-Regression Gate: Pure-Mech 5v5 Harder Princess (Equal 4/5 Skills)
    python-rl/venv/bin/python3 python-rl/eval_princess_gauntlet.py \
-     --checkpoint python-rl/model_objects/rl_d256.pt \
-     --preset extended --team-size 4 --matches 8 --workers 4 \
-     --device cuda --beam-width 1 --princess-profile DEFAULT_HARD --princess-skill 3/4 \
-     --max-rounds 30 --timeout 220
+     --checkpoint python-rl/model_objects/rl_d256_ca_nash.pt \
+     --preset extended --team-size 5 --matches 16 --workers 4 \
+     --device cuda --beam-width 1 --princess-suite hard4 --max-rounds 30 --timeout 260
+
+   # Live Headful GUI Exhibition (5v5 Combined Arms + Alternating Deployment)
+   python-rl/venv/bin/python3 python-rl/watch_live_match.py \
+     --checkpoint python-rl/model_objects/rl_d256_ca_nash.pt \
+     --preset combined_arms --use-deployment --team-size 5 \
+     --princess-profile DEFAULT_HARD --turn-delay-ms 650
    ```
 
 ## 4. Verification Checklist Before Any Commit

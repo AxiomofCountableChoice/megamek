@@ -80,8 +80,9 @@ def main() -> None:
         default=SCRIPT_DIR / "model_objects" / "rl_d256_nash.pt",
         help="Path to trained MegaMekAgent checkpoint (.pt)",
     )
-    parser.add_argument("--preset", choices=["fast", "standard", "extended"], default="extended")
-    parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4, 5], default=5)
+    parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
+    parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4, 5, 6], default=5)
+    parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--match-idx", type=int, default=2, help="Match index from mirrored schedule (controls board & lances)")
     parser.add_argument(
         "--princess-profile",
@@ -136,6 +137,7 @@ def main() -> None:
         princess_profile=args.princess_profile,
         princess_skill=args.princess_skill,
         start_match=args.match_idx,
+        use_deployment=args.use_deployment,
     )
     spec = sched[0]
     p1_names = [Path(p).stem for p in spec.p1_mechs]
@@ -171,6 +173,8 @@ def main() -> None:
     ]
     if args.princess_skill:
         server_cmd.extend(["-p2Skill", args.princess_skill])
+    if spec.use_deployment:
+        server_cmd.append("-useDeployment")
     if spec.board_path:
         server_cmd.extend(["-board", spec.board_path])
     else:
@@ -352,7 +356,13 @@ def main() -> None:
                 replay_frames.append(frame)
 
             win_prob_pct = 50.0 * (1.0 + max(-1.0, min(1.0, v_mean)))
-            phase_lbl = "MOVE    " if ctx.startswith("MOVEMENT") else ("FIRING  " if ctx.startswith("WEAPON") else "PHYSICAL")
+            phase_lbl = (
+                "DEPLOY  " if ctx.startswith("DEPLOYMENT") else (
+                    "MOVE    " if ctx.startswith("MOVEMENT") else (
+                        "FIRING  " if ctx.startswith("WEAPON") else "PHYSICAL"
+                    )
+                )
+            )
             print(
                 f"  [Rnd {rnd:02d} | {phase_lbl}] V={v_mean:+.2f} (~{win_prob_pct:4.0f}% win) | "
                 f"{frame['action_summary']} ({ms:.1f} ms)",

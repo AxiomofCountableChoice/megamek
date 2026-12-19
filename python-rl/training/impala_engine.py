@@ -272,7 +272,7 @@ def extract_tactical_telemetry(
             act_x = obs.get("action_x")
             parents = obs.get("parent_idx")
 
-            if phase == 0:
+            if phase == 1:
                 # Movement phase: TMM + conditioned Cover/Woods utilization
                 chosen_hex_node = -1
                 chosen_path_node = -1
@@ -302,7 +302,7 @@ def extract_tactical_telemetry(
                             ):
                                 tel.cover_taken += 1
 
-            elif phase == 1:
+            elif phase == 2:
                 if not bool(np.any(atypes == dec_id)):
                     continue
                 tel.firing_turns += 1
@@ -355,9 +355,9 @@ def extract_tactical_telemetry(
             gc = getattr(obs, "global_context", None)
             if gc is None:
                 continue
-            phase = int(round(float(gc[0, 2].item()) * 2.0))
+            phase = int(round(float(gc[0, 2].item()) * 3.0))
             atypes = obs["action"].action_type_id
-            if phase == 1 and bool((atypes == dec_id).any().item()):
+            if phase == 2 and bool((atypes == dec_id).any().item()):
                 tel.firing_turns += 1
                 fired_any = False
                 for idx in path:

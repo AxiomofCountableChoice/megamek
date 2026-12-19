@@ -60,10 +60,14 @@ import megamek.common.rolls.TargetRoll;
 import megamek.common.units.BipedMek;
 import megamek.common.units.EjectedCrew;
 import megamek.common.units.Entity;
+import megamek.common.units.EntityMovementMode;
 import megamek.common.units.EntityMovementType;
+import megamek.common.units.Infantry;
 import megamek.common.units.Mek;
 import megamek.common.units.Tank;
 import megamek.common.units.Terrains;
+import megamek.common.weapons.attacks.InfantryAttack;
+import megamek.common.weapons.infantry.InfantryWeapon;
 import megamek.server.Server;
 import megamek.server.totalWarfare.TWGameManager;
 
@@ -202,10 +206,11 @@ public class RLParityOracle {
         }
         return switch (cmd) {
             case "ping" -> handlePing();
-            case "parse_mtf" -> handleParseMtf(req);
+            case "parse_mtf", "parse_unit" -> handleParseMtf(req);
             case "parse_board" -> handleParseBoard(req);
             case "calc_los" -> handleCalcLos(req);
             case "calc_paths" -> handleCalcPaths(req);
+            case "calc_deployment" -> handleCalcDeployment(req);
             case "calc_weapon_to_hit" -> handleCalcWeaponToHit(req);
             case "calc_physical_to_hit" -> handleCalcPhysicalToHit(req);
             case "resolve_atomic_phase" -> handleResolveAtomicPhase(req);
@@ -255,12 +260,33 @@ public class RLParityOracle {
         res.put("weight", e.getWeight());
         res.put("is_mek", e instanceof Mek);
         res.put("is_biped", e instanceof BipedMek);
+        res.put("is_quad", e instanceof Mek && e.entityIsQuad());
+        res.put("is_tank", e instanceof Tank);
+        res.put("is_infantry", e instanceof Infantry);
+        res.put("move_mode", e.getMovementMode() != null ? e.getMovementMode().name() : "NONE");
+        res.put("has_turret", (e instanceof Tank tk) && !tk.hasNoTurret());
+        if (e instanceof Infantry inf) {
+            res.put("infantry_damage_per_trooper", inf.getDamagePerTrooper());
+            res.put("infantry_shooting_strength", inf.getShootingStrength());
+            InfantryWeapon pw = inf.getPrimaryWeapon();
+            InfantryWeapon sw = inf.getSecondaryWeapon();
+            int infRange = 0;
+            if (inf.getSecondaryWeaponsPerSquad() > 0 && sw != null) {
+                infRange = sw.getInfantryRange();
+            } else if (pw != null) {
+                infRange = pw.getInfantryRange();
+            }
+            res.put("infantry_range", infRange);
+        }
         res.put("is_clan", e.isClan());
         res.put("tech_level", e.getTechLevel());
         res.put("tech_level_name", TechConstants.getLevelName(e.getTechLevel()));
         res.put("walk_mp", e.getOriginalWalkMP());
         res.put("run_mp", e.getOriginalRunMP());
         res.put("jump_mp", e.getOriginalJumpMP());
+        res.put("eff_walk_mp", e.getWalkMP());
+        res.put("eff_run_mp", e.getRunMP());
+        res.put("eff_jump_mp", e.getJumpMP());
         res.put("heat_sinks", (e instanceof Mek mek) ? mek.heatSinks() : 0);
         res.put("heat_capacity", e.getHeatCapacity());
         res.put("bv", e.calculateBattleValue(true, true));
@@ -283,7 +309,7 @@ public class RLParityOracle {
         res.put("internal", internal);
 
         List<Map<String, Object>> weapons = new ArrayList<>();
-        for (WeaponMounted wm : e.getWeaponList()) {
+        for (WeaponMounted wm : RLTensorBuilder.canonicalWeaponList(e)) {
             WeaponType wt = wm.getType();
             Map<String, Object> w = new LinkedHashMap<>();
             w.put("eq_num", e.getEquipmentNum(wm));
@@ -299,8 +325,8 @@ public class RLParityOracle {
             w.put("long_range", wt.getLongRange());
             w.put("rack_size", wt.getRackSize());
             w.put("ammo_type", wt.getAmmoType() != null ? wt.getAmmoType().name() : "NA");
-            w.put("is_cluster", wt.getDamage() == WeaponType.DAMAGE_BY_CLUSTER_TABLE
-                    || wt.getRackSize() > 1);
+            w.put("is_cluster", !(wt instanceof InfantryWeapon)
+                    && (wt.getDamage() == WeaponType.DAMAGE_BY_CLUSTER_TABLE || wt.getRackSize() > 1));
             weapons.add(w);
         }
         weapons.sort(Comparator.comparingInt(a -> (Integer) a.get("eq_num")));
@@ -429,8 +455,14 @@ public class RLParityOracle {
 
         Player p0 = new Player(0, "Player0");
         p0.setTeam(1);
+        p0.setStartingPos(Board.START_W);
+        p0.setStartOffset(0);
+        p0.setStartWidth(3);
         Player p1 = new Player(1, "Player1");
         p1.setTeam(2);
+        p1.setStartingPos(Board.START_E);
+        p1.setStartOffset(0);
+        p1.setStartWidth(3);
         game.addPlayer(0, p0);
         game.addPlayer(1, p1);
         game.setRoundCount(req.get("round") instanceof Number n ? n.intValue() : 1);
@@ -439,7 +471,8 @@ public class RLParityOracle {
         List<Map<String, Object>> unitSpecs = (List<Map<String, Object>>) req.get("units");
         if (unitSpecs != null) {
             for (Map<String, Object> us : unitSpecs) {
-                Entity e = parseEntity((String) us.get("mtf"));
+                String unitPath = us.get("path") instanceof String s ? s : (String) us.get("mtf");
+                Entity e = parseEntity(unitPath);
                 int pristineBv = e.calculateBattleValue(true, true);
                 int id = ((Number) us.get("id")).intValue();
                 int ownerIdx = us.get("player") instanceof Number n ? n.intValue() : 0;
@@ -447,11 +480,26 @@ public class RLParityOracle {
                 e.setId(id);
                 e.setOwner(owner);
                 e.setGame(game);
-                e.setDeployed(true);
+                e.setStartingPos(ownerIdx == 0 ? Board.START_W : Board.START_E);
+                e.setStartingOffset(0);
+                e.setStartingWidth(3);
 
-                int x = ((Number) us.get("x")).intValue();
-                int y = ((Number) us.get("y")).intValue();
-                e.setPosition(new Coords(x, y));
+                boolean deployed = !Boolean.FALSE.equals(us.get("deployed"));
+                e.setDeployed(deployed);
+
+                if (deployed && us.get("x") instanceof Number xn && us.get("y") instanceof Number yn) {
+                    int x = xn.intValue();
+                    int y = yn.intValue();
+                    e.setPosition(new Coords(x, y));
+                    if (us.get("elevation") instanceof Number elev) {
+                        e.setElevation(elev.intValue());
+                    } else {
+                        e.setElevation(RLTensorBuilder.computeDeployElevation(game.getBoard(), e, new Coords(x, y)));
+                    }
+                } else {
+                    e.setPosition(null);
+                    e.setElevation(0);
+                }
 
                 int facing = us.get("facing") instanceof Number n ? n.intValue() : 0;
                 int secFacing = us.get("secondary_facing") instanceof Number n ? n.intValue() : facing;
@@ -463,16 +511,6 @@ public class RLParityOracle {
                 }
                 if (Boolean.TRUE.equals(us.get("shutdown"))) {
                     e.setShutDown(true);
-                }
-                if (us.get("elevation") instanceof Number elev) {
-                    e.setElevation(elev.intValue());
-                } else {
-                    Hex hex = game.getBoard().getHex(x, y);
-                    if (hex != null && hex.terrainLevel(Terrains.WATER) > 0) {
-                        e.setElevation(-hex.terrainLevel(Terrains.WATER));
-                    } else {
-                        e.setElevation(0);
-                    }
                 }
                 if (us.get("heat") instanceof Number hVal) {
                     e.heat = hVal.intValue();
@@ -511,6 +549,36 @@ public class RLParityOracle {
                     if (us.get("stunned_turns") instanceof Number stVal) {
                         tk.setStunnedTurns(stVal.intValue());
                     }
+                    if (us.get("motive_damage") instanceof Number mdVal) {
+                        tk.setMotiveDamage(mdVal.intValue());
+                    }
+                    if (us.get("motive_penalty") instanceof Number mpVal) {
+                        tk.setMotivePenalty(mpVal.intValue());
+                    }
+                    if (Boolean.TRUE.equals(us.get("immobilized"))) {
+                        tk.immobilize();
+                        tk.applyDamage();
+                    }
+                    if (us.get("tank_sensor_hits") instanceof Number shVal) {
+                        tk.setSensorHits(shVal.intValue());
+                    }
+                    if (Boolean.TRUE.equals(us.get("tank_engine_hit"))) {
+                        tk.engineHit();
+                        tk.applyDamage();
+                    }
+                    if (us.get("tank_stabilizer_hit") instanceof List<?> stList) {
+                        for (int loc = 0; loc < Math.min(tk.locations(), stList.size()); loc++) {
+                            if (Boolean.TRUE.equals(stList.get(loc))) {
+                                tk.setStabiliserHit(loc);
+                            }
+                        }
+                    }
+                    if (Boolean.TRUE.equals(us.get("driver_hit"))) {
+                        tk.setDriverHit(true);
+                    }
+                    if (Boolean.TRUE.equals(us.get("commander_hit"))) {
+                        tk.setCommanderHit(true);
+                    }
                 }
                 if (us.get("armor_front") instanceof List<?> afList) {
                     for (int loc = 0; loc < Math.min(e.locations(), afList.size()); loc++) {
@@ -530,6 +598,12 @@ public class RLParityOracle {
                     for (int loc = 0; loc < Math.min(e.locations(), intList.size()); loc++) {
                         int iv = ((Number) intList.get(loc)).intValue();
                         if (iv <= 0) {
+                            if (e instanceof Tank && loc == Tank.LOC_BODY) {
+                                continue;
+                            }
+                            if (e instanceof Infantry && loc != Infantry.LOC_INFANTRY) {
+                                continue;
+                            }
                             e.destroyLocation(loc);
                             if (e instanceof Mek) {
                                 if (loc == Mek.LOC_RIGHT_TORSO) {
@@ -543,7 +617,7 @@ public class RLParityOracle {
                             e.setInternal(iv, loc);
                         }
                     }
-                    if (anyDestroyed) {
+                    if (anyDestroyed || e instanceof Infantry) {
                         e.applyDamage();
                     }
                 }
@@ -748,6 +822,30 @@ public class RLParityOracle {
         return true;
     }
 
+    private Map<String, Object> handleCalcDeployment(Map<String, Object> req) throws Exception {
+        Game game = buildHydratedGame(req);
+        game.setPhase(GamePhase.DEPLOYMENT);
+        int unitId = ((Number) req.get("unit_id")).intValue();
+        Entity unit = game.getEntity(unitId);
+        if (unit == null) {
+            throw new IllegalArgumentException("Unit entity not found: " + unitId);
+        }
+        List<RLTensorBuilder.DeployOption> opts = RLTensorBuilder.computeDeploymentOptions(game, unit);
+        List<Map<String, Object>> serialized = new ArrayList<>(opts.size());
+        for (RLTensorBuilder.DeployOption opt : opts) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("dest_x", opt.dest.getX());
+            m.put("dest_y", opt.dest.getY());
+            m.put("final_facing", opt.finalFacing);
+            m.put("deploy_elevation", opt.deployElevation);
+            serialized.add(m);
+        }
+        Map<String, Object> res = okMap();
+        res.put("unit_id", unitId);
+        res.put("options", serialized);
+        return res;
+    }
+
     private Map<String, Object> handleCalcWeaponToHit(Map<String, Object> req) throws Exception {
         Game game = buildHydratedGame(req);
         game.setPhase(GamePhase.FIRING);
@@ -909,6 +1007,10 @@ public class RLParityOracle {
         GamePhase gp;
         String context;
         switch (phaseStr) {
+            case "DEPLOYMENT", "DEPLOYMENT_INFERENCE" -> {
+                gp = GamePhase.DEPLOYMENT;
+                context = "DEPLOYMENT_INFERENCE";
+            }
             case "MOVEMENT", "MOVEMENT_INFERENCE" -> {
                 gp = GamePhase.MOVEMENT;
                 context = "MOVEMENT_INFERENCE";
@@ -976,7 +1078,9 @@ public class RLParityOracle {
         RLTensorBuilder.CanonicalRoster roster = RLTensorBuilder.collectCanonicalRoster(game);
         Map<Integer, List<RLTensorBuilder.CanonicalMove>> movesById = new HashMap<>();
         for (Entity u : roster.units) {
-            if (RLTensorBuilder.isUnitAlive(u) && !u.isImmobile()) {
+            if (RLTensorBuilder.isUnitAlive(u) && u.isDeployed()
+                    && !RLTensorBuilder.isEffectivelyImmobile(u)
+                    && !(u instanceof Tank tk && tk.getStunnedTurns() > 0)) {
                 movesById.put(u.getId(), RLTensorBuilder.computeCanonicalMoves(game, u));
             }
         }
@@ -1012,7 +1116,11 @@ public class RLParityOracle {
 
         RLActionMask maskData = new RLActionMask();
         maskData.selectable_entities = RLTensorBuilder.extractSelectableIndices(roster, selectable);
-        if (gp == GamePhase.MOVEMENT) {
+        if (gp == GamePhase.DEPLOYMENT) {
+            List<RLActionMask.RLPathMask> pmOut = new ArrayList<>();
+            RLTensorBuilder.buildDeploymentMask(game, roster, selectable, pmOut);
+            maskData.valid_paths = pmOut;
+        } else if (gp == GamePhase.MOVEMENT) {
             List<RLActionMask.RLPathMask> pmOut = new ArrayList<>();
             RLTensorBuilder.buildMovementMask(roster, selectable, movesById, pmOut);
             maskData.valid_paths = pmOut;

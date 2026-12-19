@@ -26,7 +26,7 @@ from rust_env_adapter import collate_rust_obs_batch
 
 
 def default_training_assets(preset: str = "standard") -> Tuple[List[str], List[str]]:
-    """Return official `16x17` IntroTech boards & iconic 3025 BattleMechs."""
+    """Return official `16x17` IntroTech boards & TRO 3025 units (pure-Mech or Ground Combined Arms)."""
     boards = [
         MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Grassland 3.board",
         MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Desert 2.board",
@@ -35,8 +35,10 @@ def default_training_assets(preset: str = "standard") -> Tuple[List[str], List[s
         MM_DATA_DIR / "boards" / "GrassLands" / "16x17 Grasslands Lakes.board",
     ]
     base = MM_DATA_DIR / "mekfiles" / "meks" / "3039u"
+    veh = MM_DATA_DIR / "mekfiles" / "vehicles" / "3039u"
+    inf = MM_DATA_DIR / "mekfiles" / "infantry" / "TW" / "IS Platoons"
     if preset == "fast":
-        mechs = [
+        units = [
             base / "Hunchback HBK-4G.mtf",
             base / "Centurion CN9-A.mtf",
             base / "Wolverine WVR-6R.mtf",
@@ -44,7 +46,7 @@ def default_training_assets(preset: str = "standard") -> Tuple[List[str], List[s
         ]
         boards = boards[:3]
     elif preset == "extended":
-        mechs = [
+        units = [
             base / "Hunchback HBK-4G.mtf",
             base / "Centurion CN9-A.mtf",
             base / "Wolverine WVR-6R.mtf",
@@ -58,8 +60,47 @@ def default_training_assets(preset: str = "standard") -> Tuple[List[str], List[s
             base / "Griffin GRF-1N.mtf",
             base / "Panther PNT-9R.mtf",
         ]
+    elif preset == "combined_arms":
+        units = [
+            # 12 Biped BattleMechs
+            base / "Hunchback HBK-4G.mtf",
+            base / "Centurion CN9-A.mtf",
+            base / "Wolverine WVR-6R.mtf",
+            base / "Shadow Hawk SHD-2H.mtf",
+            base / "Awesome AWS-8Q.mtf",
+            base / "Catapult CPLT-C1.mtf",
+            base / "Jenner JR7-D.mtf",
+            base / "Warhammer WHM-6R.mtf",
+            base / "Atlas AS7-D.mtf",
+            base / "Thunderbolt TDR-5S.mtf",
+            base / "Griffin GRF-1N.mtf",
+            base / "Panther PNT-9R.mtf",
+            # 2 Quad BattleMechs
+            base / "Goliath GOL-1H.mtf",
+            base / "Scorpion SCP-1N.mtf",
+            # 12 Ground Combat Vehicles (Tracked / Wheeled / Hover, Turreted & Turretless)
+            veh / "Manticore Heavy Tank.blk",
+            veh / "Demolisher Heavy Tank (Mk. II).blk",
+            veh / "Bulldog Medium Tank.blk",
+            veh / "Scorpion Light Tank.blk",
+            veh / "Schrek PPC Carrier.blk",
+            veh / "LRM Carrier.blk",
+            veh / "SRM Carrier.blk",
+            veh / "Hetzer Wheeled Assault Gun.blk",
+            veh / "Vedette Medium Tank.blk",
+            veh / "Striker Light Tank.blk",
+            veh / "Pegasus Scout Hover Tank.blk",
+            veh / "Saladin Assault Hover Tank.blk",
+            # 6 Conventional Ranged Infantry Platoons (Foot / Motorized / Jump)
+            inf / "Foot Platoon (Rifle).blk",
+            inf / "Foot Platoon (Laser).blk",
+            inf / "Motorized Platoon (SRM).blk",
+            inf / "Motorized Platoon (MG).blk",
+            inf / "Jump Platoon (Laser).blk",
+            inf / "Jump Platoon (SRM).blk",
+        ]
     else:
-        mechs = [
+        units = [
             base / "Hunchback HBK-4G.mtf",
             base / "Centurion CN9-A.mtf",
             base / "Wolverine WVR-6R.mtf",
@@ -69,7 +110,7 @@ def default_training_assets(preset: str = "standard") -> Tuple[List[str], List[s
             base / "Jenner JR7-D.mtf",
             base / "Warhammer WHM-6R.mtf",
         ]
-    return [str(p) for p in boards], [str(p) for p in mechs]
+    return [str(p) for p in boards], [str(p) for p in units]
 
 
 def parse_stages(s: str) -> Tuple[int, ...]:
@@ -164,6 +205,75 @@ def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dic
     return agent, ckpt
 
 
+def warm_start_expand_checkpoint(
+    src_path: Path,
+    device: torch.device,
+    target_feature_dims: Optional[Dict[str, int]] = None,
+) -> Tuple[MegaMekAgent, Dict[str, Any]]:
+    """
+    Curriculum warm-start loader expanding only input projection dims (e.g., `unit: 89 -> 99`,
+    `weapon: 21 -> 23`) while copying all remaining encoder/Perceiver/decoder/critic weights
+    verbatim. New input `Linear` columns are strictly zero-initialized and new `LayerNorm`
+    entries are identity-initialized (`weight=1, bias=0`) for smooth initial policy transfer.
+    """
+    from models.encoder import DEFAULT_FEATURE_DIMS
+
+    ckpt = torch.load(src_path, map_location=device, weights_only=False)
+    dst_dims = dict(DEFAULT_FEATURE_DIMS if target_feature_dims is None else target_feature_dims)
+    agent = MegaMekAgent(
+        hidden_dim=int(ckpt.get("hidden_dim", 256)),
+        action_feature_dim=int(ckpt.get("action_feature_dim", 18)),
+        num_latent_queries=int(ckpt.get("num_latent_queries", 48)),
+        hgt_stages=tuple(ckpt.get("hgt_stages", (4, 2))),
+        num_heads=int(ckpt.get("num_heads", 4)),
+        num_val_queries=int(ckpt.get("num_val_queries", 4)),
+        feature_dims=dst_dims,
+        context_dim=ckpt.get("context_dim"),
+        schema_version=str(ckpt.get("schema_version", "1.0")),
+    ).to(device)
+
+    src_sd = ckpt["model_state_dict"]
+    dst_sd = agent.state_dict()
+    expanded_keys: List[str] = []
+
+    for k, dst_t in dst_sd.items():
+        if k not in src_sd:
+            raise KeyError(f"Warm-start checkpoint missing expected key '{k}'")
+        src_t = src_sd[k].to(device=dst_t.device, dtype=dst_t.dtype)
+        if src_t.shape == dst_t.shape:
+            dst_sd[k] = src_t
+            continue
+        # Only allow clean trailing-dimension expansion on encoder.node_proj.{unit,weapon}.{0,1}
+        if k.startswith("encoder.node_proj.") and src_t.ndim == dst_t.ndim:
+            if src_t.ndim == 1 and dst_t.shape[0] > src_t.shape[0]:
+                new_t = torch.ones_like(dst_t) if k.endswith(".weight") else torch.zeros_like(dst_t)
+                new_t[: src_t.shape[0]] = src_t
+                dst_sd[k] = new_t
+                expanded_keys.append(f"{k}: {tuple(src_t.shape)} -> {tuple(dst_t.shape)}")
+                continue
+            if (
+                src_t.ndim == 2
+                and src_t.shape[0] == dst_t.shape[0]
+                and dst_t.shape[1] > src_t.shape[1]
+            ):
+                new_t = torch.zeros_like(dst_t)
+                new_t[:, : src_t.shape[1]] = src_t
+                dst_sd[k] = new_t
+                expanded_keys.append(f"{k}: {tuple(src_t.shape)} -> {tuple(dst_t.shape)}")
+                continue
+        raise RuntimeError(
+            f"Incompatible shape on warm-start key '{k}': src={tuple(src_t.shape)} vs dst={tuple(dst_t.shape)}"
+        )
+
+    agent.load_state_dict(dst_sd)
+    print(
+        f"Warm-start expanded {src_path.name} -> feature_dims={dst_dims} "
+        f"({len(expanded_keys)} expanded tensors: {', '.join(expanded_keys)})",
+        flush=True,
+    )
+    return agent, ckpt
+
+
 @torch.no_grad()
 def evaluate_vs_rust_bot(
     agent: MegaMekAgent,
@@ -178,6 +288,8 @@ def evaluate_vs_rust_bot(
     bot_profile: str = "princess",
     seed: int = 7777,
     max_rounds: int = 30,
+    use_deployment: bool = False,
+    force_mix: str = "uniform",
 ) -> Dict[str, float]:
     """
     Evaluate `agent` against the native Rust tactical heuristic bot over `num_matches`
@@ -197,6 +309,8 @@ def evaluate_vs_rust_bot(
         seed=seed,
         max_rounds=max_rounds,
         team_sizes=list(team_sizes) if team_sizes else None,
+        use_deployment=bool(use_deployment),
+        force_mix=str(force_mix),
     )
     vec.set_bot_profile(bot_profile)
     vec.set_shaping_weights(0.0, 0.0)
@@ -257,6 +371,7 @@ def export_policy_vs_bot_replay(
     device: torch.device,
     seed: int = 2026,
     max_rounds: int = 20,
+    use_deployment: bool = False,
 ) -> Dict[str, Any]:
     """Play one full recorded match (P0 = trained agent, P1 = Rust bot) & render HTML replay."""
     import rust_sim  # type: ignore
@@ -275,6 +390,7 @@ def export_policy_vs_bot_replay(
         seed=seed,
         max_rounds=max_rounds,
         record_replay=True,
+        use_deployment=bool(use_deployment),
     )
     obs = env.obs()
     done = False

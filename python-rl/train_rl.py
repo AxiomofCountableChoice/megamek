@@ -30,6 +30,7 @@ from training.common import (
     load_checkpoint,
     parse_stages,
     parse_team_sizes,
+    warm_start_expand_checkpoint,
 )
 from training.rl_loops import train_stage1_vs_bot, train_stage2_league
 
@@ -53,7 +54,9 @@ def main() -> None:
     parser.add_argument("--backend", choices=["rust", "megamek"], default="rust")
     parser.add_argument("--max-lag", type=int, default=1, help="0=strict sync on-policy, 1=1-step prefetch async")
     parser.add_argument("--num-actors", type=int, default=1, help="Number of concurrent Stage 1 actor threads")
-    parser.add_argument("--preset", choices=["fast", "standard", "extended"], default="extended")
+    parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
+    parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
+    parser.add_argument("--force-mix", choices=["uniform", "combined_arms"], default="uniform")
     parser.add_argument("--team-size", type=int, default=4)
     parser.add_argument(
         "--team-sizes",
@@ -166,6 +169,7 @@ def main() -> None:
     parser.add_argument("--eval-5v5", action="store_true")
     parser.add_argument("--checkpoint", type=Path, default=SCRIPT_DIR / "model_objects" / "rl_agent.pt")
     parser.add_argument("--load", type=Path, default=None)
+    parser.add_argument("--warm-start-from", type=Path, default=None, help="Expand narrower checkpoint (89/21 -> 99/23)")
     parser.add_argument("--log-dir", type=Path, default=None)
     parser.add_argument("--export-replay", type=Path, default=None)
     parser.add_argument("--max-rounds", type=int, default=30)
@@ -180,7 +184,9 @@ def main() -> None:
     ts_desc = f"multi{team_sizes}" if team_sizes else f"{args.team_size}v{args.team_size}"
 
     loaded_opt_state = None
-    if args.load is not None and args.load.is_file():
+    if args.warm_start_from is not None and args.warm_start_from.is_file():
+        agent, _ = warm_start_expand_checkpoint(args.warm_start_from, device)
+    elif args.load is not None and args.load.is_file():
         agent, loaded_ckpt = load_checkpoint(args.load, device)
         if args.resume_optimizer:
             loaded_opt_state = loaded_ckpt.get("optimizer_state_dict")
@@ -224,6 +230,8 @@ def main() -> None:
                 bot_profile=args.bot_profile,
                 seed=args.seed + 1,
                 max_rounds=args.max_rounds,
+                use_deployment=args.use_deployment,
+                force_mix=args.force_mix,
             )
         train_stage1_vs_bot(
             agent=agent,
@@ -271,6 +279,8 @@ def main() -> None:
             log_dir=args.log_dir,
             seed=args.seed,
             max_rounds=args.max_rounds,
+            use_deployment=args.use_deployment,
+            force_mix=args.force_mix,
         )
 
     if args.stage in ("league", "full"):
@@ -341,6 +351,8 @@ def main() -> None:
             log_dir=args.log_dir,
             seed=args.seed + 100,
             max_rounds=args.max_rounds,
+            use_deployment=args.use_deployment,
+            force_mix=args.force_mix,
         )
         print(
             f"Stage 2 League complete: DetElo={res_l['det_main_elo']:.1f}±{1.96 * res_l['det_main_elo_se']:.1f} "
@@ -360,6 +372,7 @@ def main() -> None:
             args.export_replay,
             device=device,
             max_rounds=args.max_rounds,
+            use_deployment=args.use_deployment,
         )
         print(f"Exported Policy vs Rust Bot HTML replay: {info}", flush=True)
 

@@ -35,8 +35,11 @@ import megamek.common.moves.MovePath;
 import megamek.common.moves.MoveStep;
 import megamek.common.rolls.TargetRoll;
 import megamek.common.units.Entity;
+import megamek.common.units.Infantry;
 import megamek.common.units.Mek;
+import megamek.common.units.Tank;
 import megamek.common.units.Targetable;
+import megamek.common.weapons.attacks.InfantryAttack;
 
 /**
  * Shared canonical JSON-friendly serialization helpers used by both
@@ -90,6 +93,46 @@ public final class ParityStateSerializer {
         m.put("destroyed", e.isDestroyed());
         m.put("immobile", e.isImmobile());
         m.put("done", e.isDone());
+        m.put("deployed", e.isDeployed());
+        m.put("move_mode", e.getMovementMode() != null ? e.getMovementMode().name() : "NONE");
+        String uClass = "BipedMek";
+        if (e instanceof Mek) {
+            uClass = e.entityIsQuad() ? "QuadMek" : "BipedMek";
+        } else if (e instanceof Tank) {
+            uClass = "Vehicle";
+        } else if (e instanceof Infantry) {
+            uClass = "Infantry";
+        }
+        m.put("unit_class", uClass);
+        if (e instanceof Tank tk) {
+            m.put("has_turret", !tk.hasNoTurret());
+            m.put("turret_locked", !tk.hasNoTurret() && tk.isTurretLocked(tk.getLocTurret()));
+            m.put("immobilized", tk.isImmobile());
+            m.put("motive_damage", tk.getMotiveDamage());
+            m.put("motive_penalty", tk.getMotivePenalty());
+            m.put("tank_sensor_hits", tk.getSensorHits());
+            m.put("tank_engine_hit", tk.isEngineHit());
+            List<Boolean> stab = new ArrayList<>(8);
+            for (int loc = 0; loc < 8; loc++) {
+                stab.add(loc < tk.locations() && tk.isStabiliserHit(loc));
+            }
+            m.put("tank_stabilizer_hit", stab);
+            m.put("driver_hit", tk.isDriverHit());
+            m.put("commander_hit", tk.isCommanderHit());
+            m.put("stunned_turns", tk.getStunnedTurns());
+        } else {
+            m.put("has_turret", false);
+            m.put("turret_locked", false);
+            m.put("immobilized", false);
+            m.put("motive_damage", 0);
+            m.put("motive_penalty", 0);
+            m.put("tank_sensor_hits", 0);
+            m.put("tank_engine_hit", false);
+            m.put("tank_stabilizer_hit", List.of(false, false, false, false, false, false, false, false));
+            m.put("driver_hit", false);
+            m.put("commander_hit", false);
+            m.put("stunned_turns", 0);
+        }
 
         m.put("heat", e.getHeat());
         m.put("heat_buildup", e.heatBuildup);
@@ -160,6 +203,9 @@ public final class ParityStateSerializer {
 
         List<Map<String, Object>> weaponsStatus = new ArrayList<>();
         for (WeaponMounted wm : e.getWeaponList()) {
+            if (wm.getType() instanceof InfantryAttack) {
+                continue;
+            }
             Map<String, Object> wMap = new LinkedHashMap<>();
             wMap.put("eq_num", e.getEquipmentNum(wm));
             wMap.put("name", wm.getName());

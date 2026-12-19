@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::bv::{calculate_mech_bv, run_mp_from_walk};
 use crate::types::{
-    internal_structure_for_tonnage, CritSlot, CritSlotKind, Location, SystemCrit, WeaponKind,
+    internal_structure_for_quad_tonnage, internal_structure_for_tonnage, CritSlot, CritSlotKind,
+    Location, SystemCrit, WeaponKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,7 @@ pub struct MechTemplate {
     pub model: String,
     pub short_name: String,
     pub config: String,
+    pub is_quad: bool,
     pub techbase: String,
     pub rules_level: u8,
     pub role: String,
@@ -176,10 +178,10 @@ impl MechTemplate {
                     "ct armor" => armor_front[Location::CenterTorso.idx()] = val.parse().unwrap_or(0),
                     "rt armor" => armor_front[Location::RightTorso.idx()] = val.parse().unwrap_or(0),
                     "lt armor" => armor_front[Location::LeftTorso.idx()] = val.parse().unwrap_or(0),
-                    "ra armor" => armor_front[Location::RightArm.idx()] = val.parse().unwrap_or(0),
-                    "la armor" => armor_front[Location::LeftArm.idx()] = val.parse().unwrap_or(0),
-                    "rl armor" => armor_front[Location::RightLeg.idx()] = val.parse().unwrap_or(0),
-                    "ll armor" => armor_front[Location::LeftLeg.idx()] = val.parse().unwrap_or(0),
+                    "ra armor" | "frl armor" => armor_front[Location::RightArm.idx()] = val.parse().unwrap_or(0),
+                    "la armor" | "fll armor" => armor_front[Location::LeftArm.idx()] = val.parse().unwrap_or(0),
+                    "rl armor" | "rrl armor" => armor_front[Location::RightLeg.idx()] = val.parse().unwrap_or(0),
+                    "ll armor" | "rll armor" => armor_front[Location::LeftLeg.idx()] = val.parse().unwrap_or(0),
                     "rtc armor" => armor_rear[0] = val.parse().unwrap_or(0),
                     "rtr armor" => armor_rear[1] = val.parse().unwrap_or(0),
                     "rtl armor" => armor_rear[2] = val.parse().unwrap_or(0),
@@ -196,7 +198,12 @@ impl MechTemplate {
             return Err(format!("Unsupported/missing Mech weight: {}", weight));
         }
 
-        let internal = internal_structure_for_tonnage(weight);
+        let is_quad = config.eq_ignore_ascii_case("Quad");
+        let internal = if is_quad {
+            internal_structure_for_quad_tonnage(weight)
+        } else {
+            internal_structure_for_tonnage(weight)
+        };
         let run_mp = run_mp_from_walk(walk_mp);
 
         // Parse critical slot tables into weapons, ammo_bins, and crits
@@ -207,8 +214,13 @@ impl MechTemplate {
         for loc in Location::ALL {
             let loc_idx = loc.idx();
             let slots = &raw_crits[loc_idx];
+            let max_loc_slots = if is_quad && loc.is_arm() {
+                6
+            } else {
+                loc.num_crit_slots()
+            };
             let mut slot_i = 0usize;
-            while slot_i < slots.len() && slot_i < loc.num_crit_slots() {
+            while slot_i < slots.len() && slot_i < max_loc_slots {
                 let entry = slots[slot_i].trim();
                 let lower = entry.to_ascii_lowercase();
 
@@ -344,7 +356,7 @@ impl MechTemplate {
         if rules_level != 1 {
             unsupported_reason.get_or_insert_with(|| format!("rules_level: {}", rules_level));
         }
-        if !config.eq_ignore_ascii_case("Biped") {
+        if !config.eq_ignore_ascii_case("Biped") && !config.eq_ignore_ascii_case("Quad") {
             unsupported_reason.get_or_insert_with(|| format!("config: {}", config));
         }
         if !techbase.eq_ignore_ascii_case("Inner Sphere") {
@@ -382,6 +394,7 @@ impl MechTemplate {
             model,
             short_name,
             config,
+            is_quad,
             techbase,
             rules_level,
             role,
@@ -424,10 +437,10 @@ fn parse_location_header(line: &str) -> Option<Location> {
         "center torso:" => Some(Location::CenterTorso),
         "right torso:" => Some(Location::RightTorso),
         "left torso:" => Some(Location::LeftTorso),
-        "right arm:" => Some(Location::RightArm),
-        "left arm:" => Some(Location::LeftArm),
-        "right leg:" => Some(Location::RightLeg),
-        "left leg:" => Some(Location::LeftLeg),
+        "right arm:" | "front right leg:" => Some(Location::RightArm),
+        "left arm:" | "front left leg:" => Some(Location::LeftArm),
+        "right leg:" | "rear right leg:" => Some(Location::RightLeg),
+        "left leg:" | "rear left leg:" => Some(Location::LeftLeg),
         _ => None,
     }
 }

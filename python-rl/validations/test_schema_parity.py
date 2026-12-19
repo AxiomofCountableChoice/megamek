@@ -73,7 +73,7 @@ def oracle():
 def parity_assets() -> Dict[str, Path]:
     mechs = MM_DATA_DIR / "mekfiles" / "meks" / "3039u"
     vehs = MM_DATA_DIR / "mekfiles" / "vehicles" / "3039u"
-    infs = MM_DATA_DIR / "mekfiles" / "infantry" / "MHAF"
+    infs = MM_DATA_DIR / "mekfiles" / "infantry" / "TW" / "IS Platoons"
     return {
         "grassland_3": MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Grassland 3.board",
         "desert_2": MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Desert 2.board",
@@ -87,9 +87,13 @@ def parity_assets() -> Dict[str, Path]:
         "aws_8q": mechs / "Awesome AWS-8Q.mtf",
         "cplt_c1": mechs / "Catapult CPLT-C1.mtf",
         "whm_6r": mechs / "Warhammer WHM-6R.mtf",
+        "goliath": mechs / "Goliath GOL-1H.mtf",
+        "scorpion_quad": mechs / "Scorpion SCP-1N.mtf",
         "manticore": vehs / "Manticore Heavy Tank.blk",
         "hetzer": vehs / "Hetzer Wheeled Assault Gun.blk",
-        "infantry": infs / "Foot Triplus Contubernium (MHAF) (Rifle).blk",
+        "pegasus": vehs / "Pegasus Scout Hover Tank.blk",
+        "infantry": infs / "Foot Platoon (Rifle).blk",
+        "jump_srm": infs / "Jump Platoon (SRM).blk",
     }
 
 
@@ -629,8 +633,8 @@ def test_oracle_tensor_parity_scenarios(oracle: OracleClient, parity_assets: Dic
         g_java, g_rust, _, _ = _extract_java_and_rust_graphs(oracle, scen)
         assert_graphs_parity(g_java, g_rust, label=name, atol=1e-6)
         assert g_java["hex"].x.shape[1] == 16
-        assert g_java["unit"].x.shape[1] == 89
-        assert g_java["weapon"].x.shape[1] == 21
+        assert g_java["unit"].x.shape[1] == 99
+        assert g_java["weapon"].x.shape[1] == 23
         assert g_java.global_context.shape == (1, 12)
         assert g_java["action"].x.shape[1] == 18
         assert g_java["unit", "LOSTarget", "unit"].edge_attr.shape[1] == 7
@@ -707,10 +711,10 @@ def test_oracle_tensor_parity_scenarios(oracle: OracleClient, parity_assets: Dic
 
 
 def test_combined_arms_tank_and_infantry_encoding(oracle: OracleClient, parity_assets: Dict[str, Path]):
-    """Verify Java RLTensorBuilder -> StateParser -> MegaMekAgent handles Meks, Tanks & Infantry cleanly."""
+    """Verify exact Layer 4 Java vs. Rust atol=1e-6 parity for Biped, Quad, Vehicles, Infantry & Deployment."""
+    # 1. Mixed Combined-Arms Deployment, Movement, Firing & Physical full atol=1e-6 parity
     for unlocked_or_locked in (False, True):
-        req = {
-            "cmd": "extract_obs",
+        scen_fire = {
             "board_path": str(parity_assets["grassland_3"]),
             "phase": "FIRING",
             "round": 2,
@@ -718,7 +722,7 @@ def test_combined_arms_tank_and_infantry_encoding(oracle: OracleClient, parity_a
             "active_player": 0,
             "initiative_winner_is_me": True,
             "units": [
-                {"id": 0, "mtf": str(parity_assets["hbk_4g"]), "player": 0, "x": 5, "y": 8, "facing": 1},
+                {"id": 0, "mtf": str(parity_assets["goliath"]), "player": 0, "x": 5, "y": 8, "facing": 1},
                 {
                     "id": 1,
                     "mtf": str(parity_assets["manticore"]),
@@ -727,60 +731,108 @@ def test_combined_arms_tank_and_infantry_encoding(oracle: OracleClient, parity_a
                     "y": 9,
                     "facing": 1,
                     "turret_locked": unlocked_or_locked,
+                    "motive_penalty": 2 if unlocked_or_locked else 0,
+                    "tank_sensor_hits": 1 if unlocked_or_locked else 0,
+                    "driver_hit": unlocked_or_locked,
+                    "tank_stabilizer_hit": [False, False, False, False, False, unlocked_or_locked, False, False],
                 },
-                {"id": 2, "mtf": str(parity_assets["hetzer"]), "player": 1, "x": 9, "y": 8, "facing": 4},
-                {"id": 3, "mtf": str(parity_assets["infantry"]), "player": 1, "x": 8, "y": 9, "facing": 4},
+                {"id": 2, "mtf": str(parity_assets["hetzer"]), "player": 1, "x": 9, "y": 7, "facing": 4},
+                {"id": 3, "mtf": str(parity_assets["infantry"]), "player": 1, "x": 8, "y": 9, "facing": 0},
+                {"id": 4, "mtf": str(parity_assets["pegasus"]), "player": 0, "x": 6, "y": 10, "facing": 1},
+                {"id": 5, "mtf": str(parity_assets["jump_srm"]), "player": 1, "x": 9, "y": 10, "facing": 0},
             ],
         }
-        resp = oracle.request(req)
-        assert resp.get("ok"), f"Combined-arms extract_obs failed: {resp}"
+        g_java, g_rust, payload_j, _ = _extract_java_and_rust_graphs(oracle, scen_fire)
+        assert_graphs_parity(g_java, g_rust, label=f"combined_arms_firing_locked={unlocked_or_locked}", atol=1e-6)
 
-        parser = StateParser()
-        parser.handle_topology(resp["topology"])
-        g, mask = parser.parse_to_heterodata(resp["payload"])
-
-        ux = g["unit"].x
-        wx = g["weapon"].x
-        assert ux.shape == (4, 89)
-        assert wx.shape[1] == 21
+        ux = g_java["unit"].x
+        wx = g_java["weapon"].x
+        assert ux.shape == (6, 99)
+        assert wx.shape[1] == 23
         assert torch.isfinite(ux).all() and torch.isfinite(wx).all()
-        assert torch.isfinite(g["hex"].x).all() and torch.isfinite(g["action"].x).all()
+        assert torch.isfinite(g_java["hex"].x).all() and torch.isfinite(g_java["action"].x).all()
 
-        # Unit class one-hot (unit.x[31..34]): Mek, Vehicle, Infantry, Other
-        assert ux[0, 31:35].tolist() == [1.0, 0.0, 0.0, 0.0]
-        assert ux[1, 31:35].tolist() == [0.0, 1.0, 0.0, 0.0]
-        assert ux[2, 31:35].tolist() == [0.0, 1.0, 0.0, 0.0]
-        assert ux[3, 31:35].tolist() == [0.0, 0.0, 1.0, 0.0]
+        # Unit class one-hot (unit.x[31..34]): BipedMek, Vehicle, Infantry, QuadMek
+        assert ux[0, 31:35].tolist() == [0.0, 0.0, 0.0, 1.0]  # Goliath QuadMek
+        assert ux[1, 31:35].tolist() == [0.0, 1.0, 0.0, 0.0]  # Manticore Vehicle
+        assert ux[2, 31:35].tolist() == [0.0, 1.0, 0.0, 0.0]  # Hetzer Vehicle
+        assert ux[3, 31:35].tolist() == [0.0, 0.0, 1.0, 0.0]  # Foot Rifle Infantry
+        assert ux[4, 31:35].tolist() == [0.0, 1.0, 0.0, 0.0]  # Pegasus Hover Vehicle
+        assert ux[5, 31:35].tolist() == [0.0, 0.0, 1.0, 0.0]  # Jump SRM Infantry
 
-        # Secondary facing lock (unit.x[57]): Manticore unlocked=0 / locked=1, Hetzer (turretless)=1
+        # Movement mode one-hot (unit.x[89..95]): [BIPED, QUAD, TRACKED, WHEELED, HOVER, INF_LEG/JUMP, INF_MOT]
+        assert ux[0, 90].item() == 1.0  # QUAD
+        assert ux[1, 91].item() == 1.0  # TRACKED
+        assert ux[2, 92].item() == 1.0  # WHEELED
+        assert ux[3, 94].item() == 1.0  # INF_LEG
+        assert ux[4, 93].item() == 1.0  # HOVER
+        assert ux[5, 94].item() == 1.0  # INF_JUMP -> slot 5
+
+        # Secondary facing lock (unit.x[57]): Quad=1, Manticore unlocked=0/locked=1, Hetzer=1, Infantry=1
+        assert float(ux[0, 57].item()) == 1.0
         assert float(ux[1, 57].item()) == (1.0 if unlocked_or_locked else 0.0)
         assert float(ux[2, 57].item()) == 1.0
+        assert float(ux[3, 57].item()) == 1.0
 
         # Tank explosive ammo lives in Tank.LOC_BODY == 0 -> unit.x[:, 58]
-        assert float(ux[1, 58].item()) > 0.0, "Manticore should report explosive ammo in LOC_BODY (slot 58)"
-        assert float(ux[2, 58].item()) > 0.0, "Hetzer should report explosive AC/20 ammo in LOC_BODY (slot 58)"
-        assert float(ux[3, 58:66].sum().item()) == 0.0, "Infantry should report 0 explosive ammo"
+        assert float(ux[1, 58].item()) > 0.0
+        assert float(ux[2, 58].item()) > 0.0
+        assert float(ux[3, 58:66].sum().item()) == 0.0
 
-        # Weapon tracks_secondary_facing (weapon.x[:, 20]):
-        # Manticore has both turret weapons (1.0) and hull-front MG (0.0); Hetzer has hull-front AC/20 (0.0)
-        eq_edges = g["weapon", "equips", "unit"].edge_index
+        # Weapon tracks_secondary_facing (20) & is_infantry_weapon (22)
+        eq_edges = g_java["weapon", "equips", "unit"].edge_index
         manticore_ws = eq_edges[0, eq_edges[1] == 1]
         hetzer_ws = eq_edges[0, eq_edges[1] == 2]
         inf_ws = eq_edges[0, eq_edges[1] == 3]
-        assert (wx[manticore_ws, 20] == 1.0).any() and (wx[manticore_ws, 20] == 0.0).any(), (
-            f"Expected Manticore to have both turret (1.0) and hull (0.0) weapons, got {wx[manticore_ws, 20].tolist()}"
-        )
-        assert torch.all(wx[hetzer_ws, 20] == 0.0), "Hetzer hull weapon must have tracks_secondary_facing == 0.0"
-        assert torch.all(wx[inf_ws, 20] == 1.0), "Infantry 360-arc weapon must have tracks_secondary_facing == 1.0"
+        assert (wx[manticore_ws, 20] == 1.0).any() and (wx[manticore_ws, 20] == 0.0).any()
+        assert torch.all(wx[hetzer_ws, 20] == 0.0)
+        assert inf_ws.numel() == 1 and wx[inf_ws[0], 20].item() == 1.0 and wx[inf_ws[0], 22].item() == 1.0
 
         # Verify MegaMekAgent forward + action decoding works cleanly on combined-arms graph
         torch.manual_seed(7)
         agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2))
         agent.eval()
         with torch.no_grad():
-            action_dict, v_pred, _, lp = agent.get_action(g, mask, deterministic=True, beam_width=2)
+            action_dict, v_pred, _, lp = agent.get_action(g_java, payload_j["mask"], deterministic=True, beam_width=1)
         assert torch.isfinite(v_pred).all() and np.isfinite(lp)
         assert "selected_entity_id" in action_dict and "attacks" in action_dict
+
+    # 2. Combined-Arms Movement & Alternating Edge-Zone Deployment atol=1e-6 Parity!
+    scen_move = {
+        "board_path": str(parity_assets["lakes"]),
+        "phase": "MOVEMENT",
+        "round": 1,
+        "turn_counter": 1,
+        "active_player": 0,
+        "initiative_winner_is_me": True,
+        "units": [
+            {"id": 0, "mtf": str(parity_assets["goliath"]), "player": 0, "x": 3, "y": 5, "facing": 1},
+            {"id": 1, "mtf": str(parity_assets["pegasus"]), "player": 0, "x": 3, "y": 8, "facing": 1},
+            {"id": 2, "mtf": str(parity_assets["infantry"]), "player": 0, "x": 3, "y": 11, "facing": 0},
+            {"id": 3, "mtf": str(parity_assets["hetzer"]), "player": 1, "x": 12, "y": 7, "facing": 4},
+        ],
+    }
+    gm_j, gm_r, _, _ = _extract_java_and_rust_graphs(oracle, scen_move)
+    assert_graphs_parity(gm_j, gm_r, label="combined_arms_lakes_movement", atol=1e-6)
+
+    scen_deploy = {
+        "board_path": str(parity_assets["grassland_3"]),
+        "phase": "DEPLOYMENT",
+        "round": 1,
+        "turn_counter": 2,
+        "active_player": 0,
+        "initiative_winner_is_me": False,
+        "units": [
+            {"id": 0, "mtf": str(parity_assets["goliath"]), "player": 0, "deployed": True, "x": 1, "y": 4, "facing": 1},
+            {"id": 1, "mtf": str(parity_assets["manticore"]), "player": 0, "deployed": False, "x": 0, "y": 0, "facing": 1},
+            {"id": 2, "mtf": str(parity_assets["infantry"]), "player": 0, "deployed": False, "x": 0, "y": 0, "facing": 0},
+            {"id": 3, "mtf": str(parity_assets["hetzer"]), "player": 1, "deployed": True, "x": 14, "y": 8, "facing": 4},
+            {"id": 4, "mtf": str(parity_assets["pegasus"]), "player": 1, "deployed": False, "x": 0, "y": 0, "facing": 4},
+        ],
+    }
+    gd_j, gd_r, _, _ = _extract_java_and_rust_graphs(oracle, scen_deploy)
+    assert_graphs_parity(gd_j, gd_r, label="combined_arms_deployment", atol=1e-6)
+    assert abs(float(gd_j.global_context[0, 2].item()) - 0.0) < 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -852,13 +904,13 @@ def test_neural_logit_and_critic_parity(oracle: OracleClient, parity_assets: Dic
 
 
 def test_decode_trajectory_primary_first_and_phase_rounding():
-    """Verify Firing (0.5 -> 1, skipping DECLARE_FIRE), Physical (1.0 -> 2, ID=8), and Primary-First ordering."""
+    """Verify Deployment (0.0), Movement (1/3), Firing (2/3, skipping DECLARE_FIRE), Physical (1.0), and Primary-First ordering."""
     from torch_geometric.data import HeteroData
 
-    # 4a. Firing phase (global_context[0, 2] == 0.5) where w0 shoots Secondary E2 and w1 shoots Primary E1
+    # 4a. Firing phase (global_context[0, 2] == 2/3) where w0 shoots Secondary E2 and w1 shoots Primary E1
     g_fire = HeteroData()
     g_fire.global_context = torch.zeros((1, 12), dtype=torch.float32)
-    g_fire.global_context[0, 2] = 0.5  # Python round(0.5) == 0, MUST use int(round(val * 2.0)) == 1!
+    g_fire.global_context[0, 2] = 2.0 / 3.0
     g_fire["action"].x = torch.zeros((6, 18), dtype=torch.float32)
     g_fire["action"].action_type_id = torch.tensor(
         [
@@ -937,10 +989,12 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
     board_path = str(parity_assets["grassland_3"])
 
     mtf_by_key = {
+        ("Goliath", "GOL-1H"): str(parity_assets["goliath"]),
+        ("Manticore Heavy Tank", ""): str(parity_assets["manticore"]),
+        ("Foot Platoon", "(Rifle)"): str(parity_assets["infantry"]),
         ("Hunchback", "HBK-4G"): str(parity_assets["hbk_4g"]),
-        ("Wolverine", "WVR-6R"): str(parity_assets["wvr_6r"]),
-        ("Centurion", "CN9-A"): str(parity_assets["cn9_a"]),
-        ("Shadow Hawk", "SHD-2H"): str(parity_assets["shd_2h"]),
+        ("Hetzer Wheeled Assault Gun", ""): str(parity_assets["hetzer"]),
+        ("Jump Platoon", "(SRM)"): str(parity_assets["jump_srm"]),
     }
 
     env_vars = os.environ.copy()
@@ -950,12 +1004,13 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
     env_vars["RL_DEBUG_SYNC"] = "false"
     env_vars["RL_SILENT"] = "true"
 
-    p1_arg = f"{parity_assets['hbk_4g']},{parity_assets['wvr_6r']}"
-    p2_arg = f"{parity_assets['cn9_a']},{parity_assets['shd_2h']}"
+    p1_arg = f"{parity_assets['goliath']},{parity_assets['manticore']},{parity_assets['infantry']}"
+    p2_arg = f"{parity_assets['hbk_4g']},{parity_assets['hetzer']},{parity_assets['jump_srm']}"
     cmd = [
         str(MEGAMEK_BIN),
         "-rlexport",
         "-autogen",
+        "-useDeployment",
         "-p1meks", p1_arg,
         "-p2meks", p2_arg,
         "-maxRounds", "4",
@@ -1000,7 +1055,7 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
 
         state_graph, mask, payload = mm_env.reset()
 
-        for step_idx in range(12):
+        for step_idx in range(18):
             assert payload is not None
             assert payload.get("schema_version") == "1.0", f"Expected live schema_version 1.0, got {payload.get('schema_version')}"
             parity_state = payload.get("parity_state")
@@ -1017,13 +1072,13 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
                 mtf_path = mtf_by_key.get(key)
                 assert mtf_path is not None, f"Unexpected entity in live parity test: {key}"
                 owner_id = int(em.get("owner_id", -1))
-                moved_str = str(em.get("moved", "MOVE_NONE")).replace("MOVE_", "")
                 rust_units.append({
                     "id": int(em["id"]),
                     "mtf": mtf_path,
                     "player": 0 if owner_id == my_pid else 1,
-                    "x": int(em["x"]),
-                    "y": int(em["y"]),
+                    "deployed": bool(em.get("deployed", True)),
+                    "x": int(em["x"]) if em.get("x") is not None else 0,
+                    "y": int(em["y"]) if em.get("y") is not None else 0,
                     "elevation": int(em.get("elevation", 0)),
                     "facing": int(em.get("facing", 0)),
                     "secondary_facing": int(em.get("secondary_facing", em.get("facing", 0))),
@@ -1040,6 +1095,16 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
                     "pilot_hits": int(em.get("pilot_hits", 0)),
                     "pilot_unconscious": bool(em.get("pilot_unconscious", False)),
                     "pilot_dead": bool(em.get("pilot_dead", False)),
+                    "turret_locked": bool(em.get("turret_locked", False)),
+                    "immobilized": bool(em.get("immobilized", False)),
+                    "motive_damage": int(em.get("motive_damage", 0)),
+                    "motive_penalty": int(em.get("motive_penalty", 0)),
+                    "tank_sensor_hits": int(em.get("tank_sensor_hits", 0)),
+                    "tank_engine_hit": bool(em.get("tank_engine_hit", False)),
+                    "tank_stabilizer_hit": list(em.get("tank_stabilizer_hit") or [False] * 8),
+                    "driver_hit": bool(em.get("driver_hit", False)),
+                    "commander_hit": bool(em.get("commander_hit", False)),
+                    "stunned_turns": int(em.get("stunned_turns", 0)),
                     "armor_front": [max(0, int(v)) for v in em.get("armor_front", [])],
                     "armor_rear": [max(0, int(v)) for v in em.get("armor_rear", [])],
                     "internal": [max(0, int(v)) for v in em.get("internal", [])],
@@ -1049,7 +1114,13 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
                 })
 
             ctx = str(payload.get("context", "UNKNOWN"))
-            phase_name = "MOVEMENT" if ctx.startswith("MOVEMENT") else ("FIRING" if ctx.startswith("WEAPON") else "PHYSICAL")
+            phase_name = (
+                "DEPLOYMENT" if ctx.startswith("DEPLOYMENT") else (
+                    "MOVEMENT" if ctx.startswith("MOVEMENT") else (
+                        "FIRING" if ctx.startswith("WEAPON") else "PHYSICAL"
+                    )
+                )
+            )
             rust_req = {
                 "board": board_path,
                 "phase": phase_name,
@@ -1068,15 +1139,20 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
             verified_phases[ctx] = verified_phases.get(ctx, 0) + 1
 
             with torch.no_grad():
-                action_dict, _, _, _ = agent.get_action(state_graph, mask, deterministic=True, beam_width=2)
+                action_dict, _, _, _ = agent.get_action(state_graph, mask, deterministic=True, beam_width=1)
 
             state_graph, mask, done, payload = mm_env.step(action_dict)
             if done:
                 break
-            # Once we have verified both Movement and Firing turns live, stop cleanly
-            if verified_phases.get("MOVEMENT_INFERENCE", 0) >= 2 and verified_phases.get("WEAPON_INFERENCE", 0) >= 2:
+            # Once we have verified Deployment, Movement, and Firing turns live, stop cleanly
+            if (
+                verified_phases.get("DEPLOYMENT_INFERENCE", 0) >= 2
+                and verified_phases.get("MOVEMENT_INFERENCE", 0) >= 2
+                and verified_phases.get("WEAPON_INFERENCE", 0) >= 1
+            ):
                 break
 
+        assert verified_phases.get("DEPLOYMENT_INFERENCE", 0) >= 1, f"Did not verify live DEPLOYMENT: {verified_phases}"
         assert verified_phases.get("MOVEMENT_INFERENCE", 0) >= 1, f"Did not verify live MOVEMENT: {verified_phases}"
         assert verified_phases.get("WEAPON_INFERENCE", 0) >= 1, f"Did not verify live WEAPON: {verified_phases}"
     finally:
