@@ -421,7 +421,7 @@ def train_stage2_league(
     online_payoff_decay: float = 0.98,
     tournament_matches: int = 16,
     tournament_top_k: int = 4,
-    crossplay_matches: int = 8,
+    crossplay_matches: int = 24,
     tournament_only: bool = False,
     dashboard_path: Optional[Path] = None,
     league_dir: Optional[Path] = None,

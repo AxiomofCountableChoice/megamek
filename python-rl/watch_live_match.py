@@ -81,6 +81,8 @@ def main() -> None:
         help="Path to trained MegaMekAgent checkpoint (.pt)",
     )
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
+    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "2sheet_heldout", "mixed"], default="1sheet", help="Board pool size (1sheet=16x17, 2sheet=32x17, 2sheet_heldout=unseen 32x17)")
+    parser.add_argument("--mirror-rosters", action="store_true", help="Use identical forces on both sides")
     parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4, 5, 6], default=5)
     parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--match-idx", type=int, default=2, help="Match index from mirrored schedule (controls board & lances)")
@@ -96,7 +98,7 @@ def main() -> None:
         default="3/4",
         help="Princess MechWarrior Gunnery/Piloting skill (e.g. '3/4' Veteran, '4/5' Regular)",
     )
-    parser.add_argument("--max-rounds", type=int, default=30)
+    parser.add_argument("--max-rounds", type=int, default=None, help="Round cap (default: 45 on 2sheet/mixed, 30 on 1sheet)")
     parser.add_argument("--beam-width", type=int, default=1)
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     parser.add_argument(
@@ -129,6 +131,9 @@ def main() -> None:
     agent, _ = load_checkpoint(args.checkpoint, device=device)
     agent.eval()
 
+    if args.max_rounds is None:
+        args.max_rounds = 45 if ("2sheet" in args.map_size or args.map_size == "mixed") else 30
+
     sched = build_match_schedule(
         num_matches=max(args.match_idx + 1, 2),
         team_size=args.team_size,
@@ -138,6 +143,8 @@ def main() -> None:
         princess_skill=args.princess_skill,
         start_match=args.match_idx,
         use_deployment=args.use_deployment,
+        map_size=args.map_size,
+        mirror_rosters=args.mirror_rosters,
     )
     spec = sched[0]
     p1_names = [Path(p).stem for p in spec.p1_mechs]

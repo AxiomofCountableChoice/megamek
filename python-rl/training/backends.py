@@ -168,9 +168,11 @@ def build_match_schedule(
     princess_skill: Optional[str] = None,
     start_match: int = 0,
     use_deployment: bool = False,
+    map_size: str = "1sheet",
+    mirror_rosters: bool = False,
 ) -> List[MatchSpec]:
-    """Build mirrored, BV-balanced official `16x17` board match schedules for `1v1..6v6` (pure-Mech or Combined Arms)."""
-    boards, mechs = default_training_assets(preset)
+    """Build mirrored, BV-balanced official (`16x17` / `32x17`) board match schedules for `1v1..6v6` (pure-Mech or Combined Arms)."""
+    boards, mechs = default_training_assets(preset, map_size=map_size)
     assert len(mechs) >= 2 * team_size, f"Preset '{preset}' needs >= {2 * team_size} units, has {len(mechs)}"
 
     pairs: List[Tuple[List[str], List[str]]] = []
@@ -286,7 +288,12 @@ def build_match_schedule(
         pair_idx = (pair_num + pair_num // suite_len) % len(pairs)
         board_idx = pair_num % len(boards)
         a_team, b_team = pairs[pair_idx]
-        if i % 2 == 0:
+        if mirror_rosters:
+            # Exact mirror forces (Team A == Team B) eliminate BV 2.0 single-sheet skew completely,
+            # cycling through both Roster A (even) and Roster B (odd) on each board & Princess profile.
+            chosen = a_team if (i % 2 == 0) else b_team
+            p1, p2 = list(chosen), list(chosen)
+        elif i % 2 == 0:
             p1, p2 = list(a_team), list(b_team)
         else:
             p1, p2 = list(b_team), list(a_team)

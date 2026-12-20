@@ -1145,6 +1145,8 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path, required=True, help="Path to .pt checkpoint")
     parser.add_argument("--ensemble-ckpts", type=str, default=None, help="Optional comma-separated extra checkpoints for Product-of-Experts ensemble")
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
+    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "2sheet_heldout", "mixed"], default="1sheet", help="Board pool size: 1sheet (16x17), 2sheet (32x17), 2sheet_heldout (unseen 32x17), or mixed")
+    parser.add_argument("--mirror-rosters", action="store_true", help="Pit identical forces (Team 1 == Team 2) in every match for zero-BV-skew pure skill measurement")
     parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4, 5, 6], default=4)
     parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--matches", type=int, default=6)
@@ -1178,8 +1180,8 @@ def main() -> None:
     )
     parser.add_argument("--base-port", type=int, default=24000)
     parser.add_argument("--timeout", type=float, default=240.0, help="Per-match timeout seconds")
-    parser.add_argument("--max-rounds", type=int, default=30)
-    parser.add_argument("--random-map", action="store_true", help="Use MegaMek random maps instead of official 16x17 boards")
+    parser.add_argument("--max-rounds", type=int, default=None, help="Round cap (default: 45 on 2sheet/mixed, 30 on 1sheet)")
+    parser.add_argument("--random-map", action="store_true", help="Use MegaMek random maps instead of official boards")
     parser.add_argument("--export-replay", type=Path, default=None, help="Save interactive HTML replay of best match")
     parser.add_argument("--verify-parity", action="store_true", help="Assert live atol=1e-6 parity against rust-sim")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON summary output path")
@@ -1205,6 +1207,9 @@ def main() -> None:
         agent = EnsembleMegaMekAgent(members)
         print(f"Loaded Product-of-Experts Ensemble ({len(members)} models)", flush=True)
 
+    if args.max_rounds is None:
+        args.max_rounds = 45 if ("2sheet" in args.map_size or args.map_size == "mixed") else 30
+
     schedule = build_match_schedule(
         args.matches,
         args.team_size,
@@ -1216,6 +1221,8 @@ def main() -> None:
         princess_skill=args.princess_skill,
         start_match=args.start_match,
         use_deployment=args.use_deployment,
+        map_size=args.map_size,
+        mirror_rosters=args.mirror_rosters,
     )
     if args.princess_suite == "hard4":
         prof_desc = "HARD(4)"
@@ -1228,7 +1235,7 @@ def main() -> None:
     print(
         f"=== Live MegaMek Princess Gauntlet ({args.team_size}v{args.team_size}, {args.matches} matches "
         f"[idx {args.start_match}..{args.start_match + args.matches - 1}], princess={prof_desc}, preset={args.preset}, "
-        f"workers={args.workers}, device={device}, det={deterministic}, beam={args.beam_width}, "
+        f"map={args.map_size}, mirror={args.mirror_rosters}, workers={args.workers}, device={device}, det={deterministic}, beam={args.beam_width}, "
         f"max_rounds={args.max_rounds}, verify_parity={args.verify_parity}) ===",
         flush=True,
     )

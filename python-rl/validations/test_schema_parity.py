@@ -79,6 +79,7 @@ def parity_assets() -> Dict[str, Path]:
         "desert_2": MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Desert 2.board",
         "mines_1": MM_DATA_DIR / "boards" / "Deserts" / "16x17 Mines 1.board",
         "lakes": MM_DATA_DIR / "boards" / "GrassLands" / "16x17 Grasslands Lakes.board",
+        "desert_32x17": MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Desert BattleMat.board",
         "hbk_4g": mechs / "Hunchback HBK-4G.mtf",
         "cn9_a": mechs / "Centurion CN9-A.mtf",
         "wvr_6r": mechs / "Wolverine WVR-6R.mtf",
@@ -978,15 +979,15 @@ def test_decode_trajectory_primary_first_and_phase_rounding():
 # ---------------------------------------------------------------------------
 
 
-def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
-    """
-    Spawn a real headless MegaMek JVM on a clean 16x17 board with `RL_INCLUDE_PARITY_STATE=true`,
-    step live Movement + Firing turns over TCP MessagePack, and verify `atol=1e-6` parity
-    between the live native Java bridge and `rust_sim.extract_obs_from_parity_json`.
-    """
+def _run_live_socket_parity_on_board(
+    parity_assets: Dict[str, Path],
+    board_path: str,
+    expected_hexes: int,
+    expected_width_norm: float,
+    require_weapon_phase: bool = True,
+):
     assert MEGAMEK_BIN.is_file(), f"MegaMek dist binary missing: {MEGAMEK_BIN} (run :megamek:installDist)"
     server_port, rl_port = _free_port_pair()
-    board_path = str(parity_assets["grassland_3"])
 
     mtf_by_key = {
         ("Goliath", "GOL-1H"): str(parity_assets["goliath"]),
@@ -1033,7 +1034,6 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
     mm_env = None
     verified_phases: Dict[str, int] = {}
     try:
-        # Wait up to 45s for MegaMek RLBotClient TCP server (rl_port = server_port + 1000)
         deadline = time.time() + 45.0
         last_err = None
         while time.time() < deadline:
@@ -1058,6 +1058,8 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
         for step_idx in range(18):
             assert payload is not None
             assert payload.get("schema_version") == "1.0", f"Expected live schema_version 1.0, got {payload.get('schema_version')}"
+            assert state_graph["hex"].x.shape == (expected_hexes, 16)
+            assert abs(float(state_graph.global_context[0, 10].item()) - expected_width_norm) < 1e-6
             parity_state = payload.get("parity_state")
             assert parity_state is not None, "Missing parity_state when RL_INCLUDE_PARITY_STATE=true"
 
@@ -1144,17 +1146,17 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
             state_graph, mask, done, payload = mm_env.step(action_dict)
             if done:
                 break
-            # Once we have verified Deployment, Movement, and Firing turns live, stop cleanly
             if (
                 verified_phases.get("DEPLOYMENT_INFERENCE", 0) >= 2
                 and verified_phases.get("MOVEMENT_INFERENCE", 0) >= 2
-                and verified_phases.get("WEAPON_INFERENCE", 0) >= 1
+                and (not require_weapon_phase or verified_phases.get("WEAPON_INFERENCE", 0) >= 1)
             ):
                 break
 
         assert verified_phases.get("DEPLOYMENT_INFERENCE", 0) >= 1, f"Did not verify live DEPLOYMENT: {verified_phases}"
         assert verified_phases.get("MOVEMENT_INFERENCE", 0) >= 1, f"Did not verify live MOVEMENT: {verified_phases}"
-        assert verified_phases.get("WEAPON_INFERENCE", 0) >= 1, f"Did not verify live WEAPON: {verified_phases}"
+        if require_weapon_phase:
+            assert verified_phases.get("WEAPON_INFERENCE", 0) >= 1, f"Did not verify live WEAPON: {verified_phases}"
     finally:
         if mm_env is not None:
             try:
@@ -1162,3 +1164,31 @@ def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
             except Exception:
                 pass
         _terminate_proc_group(proc)
+
+
+def test_live_socket_megamek_parity(parity_assets: Dict[str, Path]):
+    """
+    Spawn a real headless MegaMek JVM on a clean 16x17 board with `RL_INCLUDE_PARITY_STATE=true`,
+    step live Deployment + Movement + Firing turns over TCP MessagePack, and verify `atol=1e-6` parity.
+    """
+    _run_live_socket_parity_on_board(
+        parity_assets,
+        board_path=str(parity_assets["grassland_3"]),
+        expected_hexes=272,
+        expected_width_norm=0.5,
+        require_weapon_phase=True,
+    )
+
+
+def test_live_socket_megamek_parity_32x17(parity_assets: Dict[str, Path]):
+    """
+    Spawn a real headless MegaMek JVM on a standard 2-mapsheet 32x17 BattleMat (`544` hexes,
+    `global_context[10] = 1.0`) with Combined Arms + Deployment and verify exact `atol=1e-6` parity.
+    """
+    _run_live_socket_parity_on_board(
+        parity_assets,
+        board_path=str(parity_assets["desert_32x17"]),
+        expected_hexes=544,
+        expected_width_norm=1.0,
+        require_weapon_phase=False,
+    )

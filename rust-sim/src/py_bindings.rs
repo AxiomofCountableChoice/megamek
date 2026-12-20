@@ -380,12 +380,52 @@ pub struct VecBattleTechEnv {
 }
 
 impl VecBattleTechEnv {
-    /// Sample a pair of BV-balanced forces of size `ts`.
-    /// When `force_mix == "combined_arms"` and vehicles/infantry exist in the roster,
-    /// mixes forces in the approved ratio:
-    /// - 25% Pure Mech (Biped + Quad)
-    /// - 40% Mech + Vehicle
-    /// - 35% Mech + Vehicle + Infantry
+    /// Scale-aware board selector: when both 1-sheet (`W<=20 && H<=20`) and 2-sheet (`W>20 || H>20`)
+    /// boards are loaded, naturally pairs `1v1..2v2` onto 1-sheet (`16x17`), `3v3` 50/50 across both,
+    /// and `4v4+` `65%` onto standard 2-sheet (`32x17`) + `35%` onto 1-sheet (`16x17`).
+    fn pick_scale_aware_board(
+        boards: &[Arc<(Board, String, CachedBoardGraph)>],
+        ts: usize,
+        rng: &mut FastRng,
+    ) -> usize {
+        if boards.len() <= 1 {
+            return 0;
+        }
+        let mut small_idxs = Vec::new();
+        let mut large_idxs = Vec::new();
+        for (i, b) in boards.iter().enumerate() {
+            if b.0.width > 20 || b.0.height > 20 {
+                large_idxs.push(i);
+            } else {
+                small_idxs.push(i);
+            }
+        }
+        if small_idxs.is_empty() || large_idxs.is_empty() {
+            return rng.random_int(boards.len() as u32) as usize;
+        }
+        let large_pct: u32 = if ts <= 2 {
+            0
+        } else if ts == 3 {
+            50
+        } else {
+            65
+        };
+        let pool = if rng.random_int(100) < large_pct {
+            &large_idxs
+        } else {
+            &small_idxs
+        };
+        pool[rng.random_int(pool.len() as u32) as usize]
+    }
+
+    /// Sample a pair of fair, BV-balanced forces of size `ts`.
+    /// When `force_mix == "combined_arms"` and vehicles/infantry exist in the roster:
+    /// - Tier mix: 25% Pure Mech (Biped + Quad), 40% Mech + Vehicle, 35% Mech + Vehicle + Infantry.
+    /// - Rare-class exposure: Mek slots draw 25% Quad (when present); Vehicle slots draw
+    ///   `(Tracked 45%, Wheeled 27.5%, Hover 27.5%)` so Hover/Wheeled/Quad receive rich training signal.
+    /// - Fair matchup safeguards: **50% exact mirror** (`team1 == team0`, exact `V(s_0) = 0`) and
+    ///   **50% movement-archetype-matched asymmetric** (`(n_mek, n_tracked, n_wheeled, n_hover, n_inf)`
+    ///   matched identically between teams, minimizing relative BV gap `<= 6%` over 64 draws).
     fn sample_balanced_lances(
         mechs: &[Arc<(UnitTemplate, String, f32)>],
         ts: usize,
@@ -393,12 +433,32 @@ impl VecBattleTechEnv {
         rng: &mut FastRng,
     ) -> (Vec<usize>, Vec<usize>) {
         let mut mek_pool = Vec::new();
+        let mut biped_pool = Vec::new();
+        let mut quad_pool = Vec::new();
         let mut veh_pool = Vec::new();
+        let mut tracked_pool = Vec::new();
+        let mut wheeled_pool = Vec::new();
+        let mut hover_pool = Vec::new();
         let mut inf_pool = Vec::new();
         for (idx, u) in mechs.iter().enumerate() {
             match &u.0 {
-                UnitTemplate::Mek(_) => mek_pool.push(idx),
-                UnitTemplate::Vehicle(_) => veh_pool.push(idx),
+                UnitTemplate::Mek(m) => {
+                    mek_pool.push(idx);
+                    if m.is_quad {
+                        quad_pool.push(idx);
+                    } else {
+                        biped_pool.push(idx);
+                    }
+                }
+                UnitTemplate::Vehicle(v) => {
+                    veh_pool.push(idx);
+                    match v.move_mode {
+                        GroundMoveMode::Tracked => tracked_pool.push(idx),
+                        GroundMoveMode::Wheeled => wheeled_pool.push(idx),
+                        GroundMoveMode::Hover => hover_pool.push(idx),
+                        _ => tracked_pool.push(idx),
+                    }
+                }
                 UnitTemplate::Infantry(_) => inf_pool.push(idx),
             }
         }
@@ -422,70 +482,155 @@ impl VecBattleTechEnv {
             pool[rng.random_int(pool.len() as u32) as usize]
         };
 
-        let draw_one = |rng: &mut FastRng| -> (Vec<usize>, f32) {
-            let mut idxs = Vec::with_capacity(ts);
-            let mut bv = 0.0f32;
-            match mix_tier {
-                0 => {
-                    let allow_dups = mek_pool.len() < ts || rng.random_int(4) == 0;
-                    while idxs.len() < ts {
-                        let m = draw_from(&mek_pool, rng);
-                        if allow_dups || !idxs.contains(&m) {
-                            idxs.push(m);
-                            bv += mechs[m].2;
+        let draw_mek_balanced = |rng: &mut FastRng| -> usize {
+            if !quad_pool.is_empty() && !biped_pool.is_empty() {
+                if rng.random_int(100) < 25 {
+                    draw_from(&quad_pool, rng)
+                } else {
+                    draw_from(&biped_pool, rng)
+                }
+            } else {
+                draw_from(&mek_pool, rng)
+            }
+        };
+
+        // Combined-Arms path: explicit movement-archetype slot vector + 50% exact mirror
+        if use_ca_mix {
+            let (n_mek, n_tracked, n_wheeled, n_hover, n_inf) = match mix_tier {
+                0 => (ts, 0usize, 0usize, 0usize, 0usize),
+                1 | 2 => {
+                    let n_inf = if mix_tier == 2 {
+                        if ts >= 5 && rng.random_int(2) == 0 {
+                            2
+                        } else {
+                            1
                         }
-                    }
-                }
-                1 => {
-                    // At least 1 Mech + 1 Vehicle, fill remaining from Mech ∪ Vehicle
-                    let n_veh = (1 + rng.random_int((ts - 1).max(1) as u32) as usize).min(ts - 1);
-                    let n_mek = ts - n_veh;
-                    for _ in 0..n_mek {
-                        let m = draw_from(&mek_pool, rng);
-                        idxs.push(m);
-                        bv += mechs[m].2;
-                    }
-                    for _ in 0..n_veh {
-                        let m = draw_from(&veh_pool, rng);
-                        idxs.push(m);
-                        bv += mechs[m].2;
-                    }
-                }
-                2 => {
-                    // Full Combined Arms: >=1 Mech, >=1 Vehicle, 1..2 Infantry platoons
-                    let n_inf = if ts >= 5 && rng.random_int(2) == 0 { 2 } else { 1 };
+                    } else {
+                        0
+                    };
                     let rem = ts.saturating_sub(n_inf);
                     let n_veh = (1 + rng.random_int(rem.saturating_sub(1).max(1) as u32) as usize)
                         .min(rem.saturating_sub(1).max(1));
                     let n_mek = rem.saturating_sub(n_veh).max(1);
-                    for _ in 0..n_mek {
-                        let m = draw_from(&mek_pool, rng);
-                        idxs.push(m);
-                        bv += mechs[m].2;
-                    }
+                    let mut n_tr = 0usize;
+                    let mut n_wh = 0usize;
+                    let mut n_hv = 0usize;
                     for _ in 0..n_veh {
-                        let m = draw_from(&veh_pool, rng);
+                        // Balanced vehicle archetype weights: Tracked 45%, Wheeled 27.5%, Hover 27.5%
+                        let roll = rng.random_int(1000);
+                        if roll < 450 && !tracked_pool.is_empty() {
+                            n_tr += 1;
+                        } else if roll < 725 && !wheeled_pool.is_empty() {
+                            n_wh += 1;
+                        } else if !hover_pool.is_empty() {
+                            n_hv += 1;
+                        } else if !tracked_pool.is_empty() {
+                            n_tr += 1;
+                        } else if !wheeled_pool.is_empty() {
+                            n_wh += 1;
+                        } else {
+                            n_tr += 1;
+                        }
+                    }
+                    (n_mek, n_tr, n_wh, n_hv, n_inf)
+                }
+                _ => (ts, 0, 0, 0, 0),
+            };
+
+            let draw_with_slots = |rng: &mut FastRng| -> (Vec<usize>, f32) {
+                let mut idxs = Vec::with_capacity(ts);
+                let mut bv = 0.0f32;
+                let allow_mek_dups = mek_pool.len() < n_mek || rng.random_int(4) == 0;
+                for _ in 0..n_mek {
+                    let mut m = draw_mek_balanced(rng);
+                    if !allow_mek_dups {
+                        for _ in 0..8 {
+                            if !idxs.contains(&m) {
+                                break;
+                            }
+                            m = draw_mek_balanced(rng);
+                        }
+                    }
+                    idxs.push(m);
+                    bv += mechs[m].2;
+                }
+                for _ in 0..n_tracked {
+                    let m = if !tracked_pool.is_empty() {
+                        draw_from(&tracked_pool, rng)
+                    } else {
+                        draw_from(&veh_pool, rng)
+                    };
+                    idxs.push(m);
+                    bv += mechs[m].2;
+                }
+                for _ in 0..n_wheeled {
+                    let m = if !wheeled_pool.is_empty() {
+                        draw_from(&wheeled_pool, rng)
+                    } else {
+                        draw_from(&veh_pool, rng)
+                    };
+                    idxs.push(m);
+                    bv += mechs[m].2;
+                }
+                for _ in 0..n_hover {
+                    let m = if !hover_pool.is_empty() {
+                        draw_from(&hover_pool, rng)
+                    } else {
+                        draw_from(&veh_pool, rng)
+                    };
+                    idxs.push(m);
+                    bv += mechs[m].2;
+                }
+                for _ in 0..n_inf {
+                    if idxs.len() < ts && !inf_pool.is_empty() {
+                        let m = draw_from(&inf_pool, rng);
                         idxs.push(m);
                         bv += mechs[m].2;
-                    }
-                    for _ in 0..n_inf {
-                        if idxs.len() < ts {
-                            let m = draw_from(&inf_pool, rng);
-                            idxs.push(m);
-                            bv += mechs[m].2;
-                        }
                     }
                 }
-                _ => {
-                    let n = mechs.len();
-                    let allow_dups = n < ts || rng.random_int(4) == 0;
-                    while idxs.len() < ts {
-                        let m = rng.random_int(n as u32) as usize;
-                        if allow_dups || !idxs.contains(&m) {
-                            idxs.push(m);
-                            bv += mechs[m].2;
-                        }
+                while idxs.len() < ts {
+                    let m = draw_mek_balanced(rng);
+                    idxs.push(m);
+                    bv += mechs[m].2;
+                }
+                (idxs, bv)
+            };
+
+            let (t0, bv0) = draw_with_slots(rng);
+            // 50% pure mirrored force matchups for exact V(s_0)=0 Combined-Arms credit assignment
+            if rng.random_int(100) < 50 {
+                return (t0.clone(), t0);
+            }
+
+            // 50% movement-archetype-matched asymmetric matchups within <= 6% BV
+            let mut best_t1 = Vec::new();
+            let mut best_rel = f32::INFINITY;
+            let denom = bv0.max(1.0);
+            for _ in 0..64 {
+                let (cand, bv1) = draw_with_slots(rng);
+                let rel = (bv1 - bv0).abs() / denom;
+                if rel < best_rel {
+                    best_rel = rel;
+                    best_t1 = cand;
+                    if best_rel <= 0.06 {
+                        break;
                     }
+                }
+            }
+            return (t0, best_t1);
+        }
+
+        // Uniform / pure-Mech path (unchanged)
+        let draw_one = |rng: &mut FastRng| -> (Vec<usize>, f32) {
+            let mut idxs = Vec::with_capacity(ts);
+            let mut bv = 0.0f32;
+            let n = mechs.len();
+            let allow_dups = n < ts || rng.random_int(4) == 0;
+            while idxs.len() < ts {
+                let m = rng.random_int(n as u32) as usize;
+                if allow_dups || !idxs.contains(&m) {
+                    idxs.push(m);
+                    bv += mechs[m].2;
                 }
             }
             (idxs, bv)
@@ -556,9 +701,9 @@ impl VecBattleTechEnv {
             return;
         }
 
-        let bi = worker.rng.random_int(boards.len() as u32) as usize;
-        worker.board_idx = bi;
         let ts = team_sizes[worker.rng.random_int(team_sizes.len() as u32) as usize];
+        let bi = Self::pick_scale_aware_board(boards, ts, &mut worker.rng);
+        worker.board_idx = bi;
         let (t0_idx, t1_idx) = Self::sample_balanced_lances(mechs, ts, force_mix, &mut worker.rng);
         worker.team0_indices = t0_idx.clone();
         worker.team1_indices = t1_idx.clone();
@@ -571,12 +716,17 @@ impl VecBattleTechEnv {
             .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
             .collect();
         let b_arc = &boards[bi];
+        let ep_max_rounds = if b_arc.0.width > 20 || b_arc.0.height > 20 {
+            max_rounds.max(45)
+        } else {
+            max_rounds
+        };
         worker.state = GameState::new_combined_skirmish(
             b_arc.0.clone(),
             b_arc.1.clone(),
             &t0,
             &t1,
-            max_rounds,
+            ep_max_rounds,
             false,
             use_deployment,
             &mut worker.rng,
@@ -722,8 +872,8 @@ impl VecBattleTechEnv {
                 let mut rng = FastRng::from_seed(
                     seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 );
-                let bi = rng.random_int(boards.len() as u32) as usize;
                 let ts = resolved_sizes[i % resolved_sizes.len()];
+                let bi = Self::pick_scale_aware_board(&boards, ts, &mut rng);
                 let (t0_idx, t1_idx) =
                     Self::sample_balanced_lances(&mechs, ts, &fm_owned, &mut rng);
                 let t0: Vec<(UnitTemplate, String)> = t0_idx
@@ -735,12 +885,17 @@ impl VecBattleTechEnv {
                     .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
                     .collect();
                 let b_arc = &boards[bi];
+                let ep_max_rounds = if b_arc.0.width > 20 || b_arc.0.height > 20 {
+                    max_rounds.max(45)
+                } else {
+                    max_rounds
+                };
                 let state = GameState::new_combined_skirmish(
                     b_arc.0.clone(),
                     b_arc.1.clone(),
                     &t0,
                     &t1,
-                    max_rounds,
+                    ep_max_rounds,
                     false,
                     use_deployment,
                     &mut rng,

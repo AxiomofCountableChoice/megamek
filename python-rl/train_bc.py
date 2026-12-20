@@ -47,6 +47,7 @@ def main() -> None:
     parser.add_argument("--source", choices=["rust", "megamek"], default="rust")
     parser.add_argument("--ablate", action="store_true", help="Run HGT stage ablation instead of BC training")
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
+    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed"], default="1sheet", help="Board pool: 1sheet (16x17), 2sheet (32x17), or mixed (scale-aware 16x17 + 32x17)")
     parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--force-mix", choices=["uniform", "combined_arms"], default="uniform")
     parser.add_argument("--team-size", type=int, default=2)
@@ -90,7 +91,7 @@ def main() -> None:
 
     torch.set_float32_matmul_precision("high")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    board_paths, mech_paths = default_training_assets(args.preset)
+    board_paths, mech_paths = default_training_assets(args.preset, map_size=args.map_size)
     stages = parse_stages(args.hgt_stages)
     team_sizes = parse_team_sizes(args.team_sizes)
     ts_desc = f"multi{team_sizes}" if team_sizes else f"{args.team_size}v{args.team_size}"

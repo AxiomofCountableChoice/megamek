@@ -55,6 +55,7 @@ def main() -> None:
     parser.add_argument("--max-lag", type=int, default=1, help="0=strict sync on-policy, 1=1-step prefetch async")
     parser.add_argument("--num-actors", type=int, default=1, help="Number of concurrent Stage 1 actor threads")
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
+    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed"], default="1sheet", help="Board pool: 1sheet (16x17), 2sheet (32x17), or mixed (scale-aware 16x17 + 32x17)")
     parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--force-mix", choices=["uniform", "combined_arms"], default="uniform")
     parser.add_argument("--team-size", type=int, default=4)
@@ -154,7 +155,7 @@ def main() -> None:
     parser.add_argument(
         "--crossplay-matches",
         type=int,
-        default=8,
+        default=24,
         help="Cached stationary snapshot-vs-snapshot mirrored CRN cross-play matches in eval_payoff (0=skip)",
     )
     parser.add_argument(
@@ -184,7 +185,7 @@ def main() -> None:
 
     torch.set_float32_matmul_precision("high")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    board_paths, mech_paths = default_training_assets(args.preset)
+    board_paths, mech_paths = default_training_assets(args.preset, map_size=args.map_size)
     stages = parse_stages(args.hgt_stages)
     team_sizes = parse_team_sizes(args.team_sizes)
     ts_desc = f"multi{team_sizes}" if team_sizes else f"{args.team_size}v{args.team_size}"
@@ -216,7 +217,7 @@ def main() -> None:
     n_params = sum(p.numel() for p in agent.parameters())
     print(
         f"train_rl | device={device} | backend={args.backend} | max_lag={args.max_lag} | "
-        f"stage={args.stage} | {ts_desc} | preset={args.preset} | bot={args.bot_profile} | "
+        f"stage={args.stage} | {ts_desc} | preset={args.preset} | map={args.map_size} ({len(board_paths)} boards) | bot={args.bot_profile} | "
         f"params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
         f"pure-1pass-IMPALA+PrefixRN unroll={args.unroll_len}",
         flush=True,

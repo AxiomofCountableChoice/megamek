@@ -25,15 +25,43 @@ from models.agent import MegaMekAgent
 from rust_env_adapter import collate_rust_obs_batch
 
 
-def default_training_assets(preset: str = "standard") -> Tuple[List[str], List[str]]:
-    """Return official `16x17` IntroTech boards & TRO 3025 units (pure-Mech or Ground Combined Arms)."""
-    boards = [
+def default_training_assets(
+    preset: str = "standard",
+    map_size: str = "1sheet",
+) -> Tuple[List[str], List[str]]:
+    """Return official IntroTech boards (`1sheet` 16x17, `2sheet` 32x17, `2sheet_heldout`, or `mixed`) & TRO 3025 units."""
+    boards_1sheet = [
         MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Grassland 3.board",
         MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Desert 2.board",
         MM_DATA_DIR / "boards" / "Deserts" / "16x17 Mines 1.board",
         MM_DATA_DIR / "boards" / "Deserts" / "16x17 Mines 2.board",
         MM_DATA_DIR / "boards" / "GrassLands" / "16x17 Grasslands Lakes.board",
     ]
+    boards_2sheet = [
+        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Grasslands A BattleMat.board",
+        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Desert BattleMat.board",
+        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Grasslands D BattleMat.board",
+        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Alpine BattleMat.board",
+        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Savannah BattleMat.board",
+    ]
+    # Strictly reserved out-of-training 32x17 maps for unseen-map generalization validation
+    boards_2sheet_heldout = [
+        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Grasslands C BattleMat.board",
+        MM_DATA_DIR / "boards" / "Savannah BattleMats" / "32x17 Box Canyon.board",
+    ]
+    ms = str(map_size or "1sheet").lower()
+    if ms == "1sheet":
+        boards = list(boards_1sheet)
+    elif ms == "2sheet":
+        boards = list(boards_2sheet)
+    elif ms == "2sheet_heldout":
+        boards = list(boards_2sheet_heldout)
+    elif ms == "mixed":
+        boards = list(boards_1sheet) + list(boards_2sheet)
+    else:
+        raise ValueError(
+            f"Unknown map_size='{map_size}'; expected '1sheet', '2sheet', '2sheet_heldout', or 'mixed'"
+        )
     base = MM_DATA_DIR / "mekfiles" / "meks" / "3039u"
     veh = MM_DATA_DIR / "mekfiles" / "vehicles" / "3039u"
     inf = MM_DATA_DIR / "mekfiles" / "infantry" / "TW" / "IS Platoons"
@@ -44,7 +72,8 @@ def default_training_assets(preset: str = "standard") -> Tuple[List[str], List[s
             base / "Wolverine WVR-6R.mtf",
             base / "Shadow Hawk SHD-2H.mtf",
         ]
-        boards = boards[:3]
+        if ms == "1sheet":
+            boards = boards[:3]
     elif preset == "extended":
         units = [
             base / "Hunchback HBK-4G.mtf",

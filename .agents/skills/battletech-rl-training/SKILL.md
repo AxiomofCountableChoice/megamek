@@ -8,7 +8,7 @@ description: Empirical BattleTech Classic RL training recipes, hyperparameter gu
 This workspace skill encodes the empirically verified engineering practices and ablation lessons for training and validating `MegaMekAgent` (`schema/state_schema.json`, v`1.0`) in this repository.
 
 ## 1. Core Architectural & Simulator Principles
-- **Trajectory Generation vs. Validation Split:** Generate **all** training trajectories (`1v1..5v5`) strictly inside `rust-sim/` (`VecBattleTechEnv`, with exact **$R_{180}$ odd-q board-orientation augmentation**). Reserve live headless MegaMek strictly for Layer 2–4 parity verification (`test_schema_parity.py`) and held-out Princess validation gauntlets (`eval_princess_gauntlet.py`).
+- **Trajectory Generation vs. Validation Split & Multi-Mapsheet Invariance (`--map-size mixed`):** Generate **all** training trajectories (`1v1..5v5`) strictly inside `rust-sim/` (`VecBattleTechEnv`, with exact **$R_{180}$ odd-q board-orientation augmentation** across both `16×17` 1-sheet and standard *Total Warfare* `32×17` 2-sheet BattleMats — scale-aware `1v1–2v2` on `16×17`, `3v3` 50/50, `4v4+` `65%` `32×17` [`max_rounds >= 45`] + `35%` `16×17`, plus `50%` exact-mirror + movement-archetype-matched Combined-Arms lances to eliminate `85/15` BV 2.0 skew). Reserve live headless MegaMek (including held-out unseen `32×17` maps via `--map-size 2sheet_heldout` and pure-skill `--mirror-rosters`) strictly for Layer 2–4 parity verification and validation gauntlets.
 - **Lean Symmetry-Preserving Model Sizing (Fused $R_{180}$ `hexAdj` + `SE(2)` Geometric HGT + `AttentionPooledCritic`):**
   - Default production scale: `d=256, K=48, hgt_stages=(4,2), num_heads=4, num_val_queries=4` $= 14.84\text{M}$ parameters (`12.33M` Encoder, `1.98M` Actor, `0.53M` Critic), with bit-for-bit $R_{180}$-invariant double-angle hex-axis basis $[\cos(2(d \bmod 3)\pi/3), \sin(2(d \bmod 3)\pi/3)]$ and all 6 `hexAdj_0..5` edge lists fused into one batched tensor op per HGT layer (`ResidualHGTLayer.fuse_hex_adj_edges`).
   - Complete $\sigma$-algebra schema (`1.0`, Track B1.5 TRO 3025 Ground Combined Arms + Alternating Deployment): `hex:16` (centered `[-1,1]`), `unit:100` (abs armor/IS + `committed_round_heat` + `hexes_moved_norm` + `arm_fired_la/ra` + 7-dim `EntityMovementMode` one-hot + 3 Tank damage observables `[motive_penalty/4, stabilizer_damage_frac, crew_injured]` + `is_deployed` at index `99`), `weapon:23` (8-dim location one-hot + `is_anti_infantry_burst`, `is_infantry_weapon`), `global_context:12` (`phase_id/3.0` for `DEPLOYMENT/MOVEMENT/FIRING/PHYSICAL`, `min(turn,300)/300`), `action:18` ($C_6$ `TORSO_TWIST` `{-2..+3}` for turreted Vehicles + `MOVE_PATH` `ends_prone`), plus $SE(2)$-invariant `edge_attr` on `LOSTarget` (7) and `LOSThreat`/`threatenedByLOS` (4).
@@ -37,7 +37,7 @@ This workspace skill encodes the empirically verified engineering practices and 
 - **Zero PPO Surrogates, Zero TP, Exact Zero-Sum PBRS:** All PPO code (`ppo_clip`, `target_kl`, multi-epoch V-Trace) has been removed. Every unroll is consumed **exactly once** under exact Espeholt V-Trace (`rho_bar=1.0, c_bar=1.0`), with exact Ng–Harada–Russell / Devlin–Kudenko zero-sum **Potential-Based Reward Shaping** ($\gamma \Phi(g') - \Phi(g)$ with $\Phi(g_{\text{term}}) \equiv 0$, anchored to RL-step boundaries via `last_policy_phi`, smoothly annealed to `bv=0.0, kill=0.0` pure sparse win/loss). Under `max_lag <= 1`, online excursion `w(g) = 1` is justified via Liu et al. (2019, `arXiv:1904.08473` Theorem 2); reserve OPPOSD density-ratio estimation strictly for future high-reuse/offline MegaMek replay.
 - **Critical Pure-IMPALA Guardrail — Always Use `--accum-chunks` + Full-Unroll Global Advantage Normalization:**
   - Never step sequentially across disjoint chunks of the same unroll without `--accum-chunks`: taking multiple unclipped AdamW steps on stale rollouts multiplies effective LR per rollout and triggers Jensen attenuation against deeper multi-weapon alpha strikes.
-  - Always use **`--num-envs 48 --unroll-len 32 --envs-per-step 8 --batch-size 128 --accum-chunks --max-lag 1`** (`1,536` fresh turns = `1` exact AdamW step with `rho=1.000 / p10=0.978–0.982`, `~303 sps`, global `T*N` `(adv_mean, adv_std)`, and RTX 5090 at a cool `43–49°C` / `~50 W`).
+  - Always use **`--num-envs 48 --unroll-len 32 --envs-per-step 4 --batch-size 128 --accum-chunks --max-lag 1`** (`1,536` fresh turns = `1` exact AdamW step with `rho=1.000 / p10=0.976–0.980`, global `T*N` `(adv_mean, adv_std)`, and RTX 5090 at a cool `45–53°C`). Crucially, when `--map-size mixed` / `2sheet` (`544`-hex `32×17` graphs) is enabled, `--envs-per-step 4` (instead of `8`) keeps peak VRAM at `20–27 GiB` (avoiding 32 GiB CUDA allocator thrashing and boosting throughput **3.4×** `56 → 188 sps` with mathematically identical accumulated gradients!).
   - Keep every shell invocation `< 240s` (`36–40` Stage 1 updates/chunk), always passing **`--resume-optimizer`** across chunks so AdamW moments carry smoothly.
   - Monitor `||w||` (`weight_norm`), save both `_best` and `_latest` checkpoints, and let cosine cycles finish cleanly without premature early stopping.
 - **Exact `d=256` LR & Shaping Schedule (`~1.05M–1.11M` Stage 1 env steps):** Start with `--critic-warmup-updates 5`, `--lr 5e-5 -> 8e-5` (hold `bv=0.15, kill=0.50` through `~435k–750k` steps), smoothly anneal `bv: 0.15 -> 0.0` & `kill: 0.50 -> 0.0` with `lr: 6e-5 -> 3.5e-5`, then polish at pure sparse `bv=0.0, kill=0.0` with `lr: 2.8e-5 -> 6e-6` (`--entropy-coef 0.0001 -> 0.00008 --critic-coef 1.0 --gamma 0.996 --trace-lambda 0.95 --normalize-adv --psi-prob 0.25`), freezing the final checkpoint as `rl_d256_stage1_prior.pt`.
@@ -57,10 +57,10 @@ This workspace skill encodes the empirically verified engineering practices and 
   ```
 
 ### Stage 2 — AlphaStar-Style 3-Role Dense Cross-Play Nash Self-Play League (`python-rl/train_rl.py --stage league --league-mode nash`)
-- Optimize pure sparse win/loss (`--bv-init 0.0 --bv-final 0.0 --kill-init 0.0 --kill-final 0.0`) via `NashLeagueCoordinator` (`training/league.py`) across `main`, `main_exploiter`, and `league_exploiter` (`--role-weights main=2,main_exploiter=1,league_exploiter=1`), resetting graduated Exploiters cleanly back to `--exploiter-prior`, sampling **per-env episode-bound opponent mixtures** (`SnapshotGPUCache`, 3-slot stratified PFSP palette preserving unbiased marginal $p_{\text{PFSP}}$), running **cached one-time stationary CRN snapshot-vs.-snapshot cross-play (`--crossplay-matches 8`)** so Regret Matching+ Empirical Nash and `_prune_snapshots()` operate on a dense (`98%+`) non-transitive payoff matrix rather than a fabricated-draw star graph, and logging dual-layer PayoffMatrix + anchored Bradley–Terry Elo $\pm$ 95% Fisher CI + `crossplay_coverage` + zero-overhead tactical telemetry (`cover_rate`, `focus_fire_rate`, `mean_tmm`) + EWMA bias–variance diagnostics (`pfsp_lag_mae`, `pfsp_weight_tv`) to `<league-dir>/league_history.jsonl`.
+- Optimize pure sparse win/loss (`--bv-init 0.0 --bv-final 0.0 --kill-init 0.0 --kill-final 0.0`) via `NashLeagueCoordinator` (`training/league.py`) across `main`, `main_exploiter`, and `league_exploiter` (`--role-weights main=2,main_exploiter=1,league_exploiter=1`), resetting graduated Exploiters cleanly back to `--exploiter-prior`, sampling **per-env episode-bound opponent mixtures** (`SnapshotGPUCache`, 3-slot stratified PFSP palette preserving unbiased marginal $p_{\text{PFSP}}$), running **cached one-time stationary CRN snapshot-vs.-snapshot cross-play (`--crossplay-matches 24`, 12 mirrored pairs)** so Regret Matching+ Empirical Nash and `_prune_snapshots()` operate on a dense (`98%+`) low-variance non-transitive payoff matrix, and logging dual-layer PayoffMatrix + anchored Bradley–Terry Elo $\pm$ 95% Fisher CI + `crossplay_coverage` + zero-overhead tactical telemetry (`cover_rate`, `focus_fire_rate`, `mean_tmm`) + EWMA bias–variance diagnostics (`pfsp_lag_mae`, `pfsp_weight_tv`) to `<league-dir>/league_history.jsonl`.
 - **Empirical Pure-Sparse League Guardrails (Track C1.5 + B1.5 Calibrated):**
   - Keep `Main` LR disciplined (`--lr 2.0e-5 – 3.5e-5` during 3-role ascent, cosine-annealed down to `8.75e-6` or `3.5e-6` in the final chunk) and `Exploiter` LR at **`--exploiter-lr 3.0e-5 – 3.5e-5`** (higher `4.5e-5 – 5.0e-5` causes pure-sparse Elo oscillation on long 4v4/5v5 horizons).
-  - **Calibrated Thresholds & Online EWMA Discount:** Use **`--main-exploiter-threshold 0.55 --league-exploiter-threshold 0.60 --online-payoff-decay 0.98 --crossplay-matches 8`** (verified in Track B1.5's 240-Main-update Tabula Rasa Combined-Arms run: 5 Exploiter graduations across 20 pool members, `XPlay = 98.5%`, `MainNashW` climbing monotonically `0.00 -> 0.515`, `DetExpl` dropping 3× `+0.177 -> +0.059`, `DetElo = 1277.5 ± 55.2` [peak `1300.6`], `pfsp_lag_mae: 0.144 -> 0.097`, and live MegaMek Combined-Arms `hard4` reaching `59.4%` [19–13, `2.01×` BV, `4v4: 56.25%` / `5v5: 62.5%`] + `75.0%` [12–4, `3.21×` BV] Pure-Mech `5v5 hard4`).
+  - **Calibrated Thresholds & Online EWMA Discount:** Use **`--main-exploiter-threshold 0.55 --league-exploiter-threshold 0.60 --online-payoff-decay 0.98 --crossplay-matches 24`** (verified in Track B1.6's 160-Main-update multi-mapsheet fair-CA run: 5 organic threshold Exploiter graduations, `XPlay = 98.5%`, `BT_Elo = 1353.9 ± 64.7` [`+76.4` Elo over B1.5], `NashW = 0.438`, and live MegaMek `--mirror-rosters` `5v5` Combined Arms `hard4` reaching **`87.5%` [`14–2`, `6.26×` BV] on `16×17`**, **`68.8%` [`11–5`, `0` elimination losses] on unseen `32×17`**, **`78.1%` [`25–7`, 95% CI `[61.2%, 89.0%]`] combined**, and **`10–0` (`100%`) vs. `HARD_UTILITY`** across all 40 live games).
   - **Chunk Sizing & Standalone CRN Deterministic Tournaments (`<= 240s`):** Size resumable 3-role chunks at `4` Main updates (`--tournament-matches 0`, `~200–235s`, RTX 5090 `40–45°C / 43–54 W` — intermediate checks never overwrite `eval_payoff`) and run periodic full Common-Random-Number (fixed-seed) deterministic round-robin tournaments cleanly via **`--tournament-only --eval-matches 64 --tournament-matches 16 --tournament-top-k 6`** (`~195–265s`), always passing `--resume-optimizer --league-dir <dir>` and rendering the standalone HTML proof dashboard with `python-rl/render_league_dashboard.py` (which plots `DetElo` strictly on full tournaments and keeps the stochastic `temp=1.0` online rollout Elo overlay OFF by default).
   - Follow 3-role Gen-1 Exploiter graduations with a `3,4,4,5,5`-focused final `Main` cosine polish (`--league-mode elo --anchor-prob 0.40 --mirror-prob 0.15 --lr 1.5e-5 -> 3.5e-6`) against the full frozen pool (including graduated Exploiters). Under identical `184`-update budgets from `rl_d256_stage1_prior.pt`, Track C1.5 raised `4v4` conditioned cover rate by **`+9.0 pp` (`84.1%` vs. `75.1%`)** and achieved **`90.0%` (`36/40`, `8.63×` BV)** live `hard4` (`HARD_UTILITY 10/10`, `DEFAULT_HARD 9/10`, `AGGRESSIVE_SWARM 9/10`, `DEFAULT 8/10`), **`100.0%` (`16/16`, `30.74×` BV)** undefeated live `5v5 hard4`, and **`75.0%` (`6/8`, `4.67×` BV)** vs. Veteran `3/4` `DEFAULT_HARD` (double Track C1's `37.5%`).
 
@@ -72,23 +72,25 @@ This workspace skill encodes the empirically verified engineering practices and 
 5. **Zero Orphan JVMs:** After any gauntlet wave, confirm `pgrep -af megamek.MegaMek || true` returns empty.
 6. **Command Templates (`<= 240s` wave):**
    ```bash
-   # Primary Gate: 4v4 / 5v5 Combined Arms + Alternating Deployment (Equal 4/5 Skills)
+   # Primary Fair-Skill Gate: 5v5 Combined Arms + Deployment on Unseen 32x17 (--mirror-rosters)
    python-rl/venv/bin/python3 python-rl/eval_princess_gauntlet.py \
-     --checkpoint python-rl/model_objects/rl_d256_ca_b15_nash.pt \
-     --preset combined_arms --use-deployment --team-size 5 --matches 16 --workers 4 \
-     --device cuda --beam-width 1 --princess-suite hard4 --max-rounds 30 --timeout 260
+     --checkpoint python-rl/model_objects/rl_d256_ca_b16_nash.pt \
+     --preset combined_arms --map-size 2sheet_heldout --mirror-rosters --use-deployment \
+     --team-size 5 --matches 16 --workers 4 --device cuda --beam-width 1 \
+     --princess-suite hard4 --max-rounds 45 --timeout 280
 
-   # Non-Regression Gate: Pure-Mech 5v5 Harder Princess (Equal 4/5 Skills)
+   # 1-Sheet Fair-Skill Gate: 5v5 Combined Arms + Deployment on 16x17 (--mirror-rosters)
    python-rl/venv/bin/python3 python-rl/eval_princess_gauntlet.py \
-     --checkpoint python-rl/model_objects/rl_d256_ca_b15_nash.pt \
-     --preset extended --team-size 5 --matches 16 --workers 4 \
-     --device cuda --beam-width 1 --princess-suite hard4 --max-rounds 30 --timeout 260
+     --checkpoint python-rl/model_objects/rl_d256_ca_b16_nash.pt \
+     --preset combined_arms --map-size 1sheet --mirror-rosters --use-deployment \
+     --team-size 5 --matches 16 --workers 4 --device cuda --beam-width 1 \
+     --princess-suite hard4 --max-rounds 30 --timeout 260
 
-   # Live Headful GUI Exhibition (5v5 Combined Arms + Alternating Deployment)
+   # Live Headful GUI Exhibition (5v5 Combined Arms + Deployment on Standard 2-Sheet 32x17)
    python-rl/venv/bin/python3 python-rl/watch_live_match.py \
-     --checkpoint python-rl/model_objects/rl_d256_ca_b15_nash.pt \
-     --preset combined_arms --use-deployment --team-size 5 \
-     --princess-profile DEFAULT_HARD --turn-delay-ms 650
+     --checkpoint python-rl/model_objects/rl_d256_ca_b16_nash.pt \
+     --preset combined_arms --map-size 2sheet --mirror-rosters --use-deployment \
+     --team-size 5 --princess-profile DEFAULT_HARD --turn-delay-ms 650
    ```
 
 ## 4. Verification Checklist Before Any Commit

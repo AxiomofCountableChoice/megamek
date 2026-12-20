@@ -813,6 +813,8 @@ def test_nash_league_3role_smoke_and_exploiter_reset(fast_assets, tmp_path: Path
         min_exploiter_updates=1,
         max_exploiter_updates=2,
         tournament_matches=2,
+        crossplay_matches=2,
+        max_rounds=8,
         league_dir=league_dir,
         checkpoint_path=ckpt,
         seed=202,
@@ -842,6 +844,8 @@ def test_nash_league_3role_smoke_and_exploiter_reset(fast_assets, tmp_path: Path
         min_exploiter_updates=1,
         max_exploiter_updates=2,
         tournament_matches=2,
+        crossplay_matches=2,
+        max_rounds=8,
         league_dir=league_dir,
         checkpoint_path=ckpt,
         seed=203,
@@ -1286,3 +1290,114 @@ def test_b15_impala_double_buffer_learner_vboot_and_rps_crossplay_nash(fast_asse
     kept = {m.name for m in league.snapshots()}
     assert "weak" not in kept, f"Expected dominated 'weak' snap to be pruned first, kept={kept}"
     assert "rock" in kept or "paper" in kept, f"Expected Nash counter-policy preserved, kept={kept}"
+
+
+def test_b16_mixed_board_size_batch_and_fair_ca_sampler():
+    """Track B1.6: verify mixed 16x17+32x17 minibatches, scale-aware boards, 50% mirror & archetype parity."""
+    import numpy as np
+    import rust_sim
+    from rust_env_adapter import collate_rust_obs_batch
+    from training.backends import build_match_schedule
+    from training.common import default_training_assets
+
+    boards_mixed, mechs_ca = default_training_assets("combined_arms", map_size="mixed")
+    boards_ho, _ = default_training_assets("combined_arms", map_size="2sheet_heldout")
+    assert len(boards_mixed) == 10
+    assert len(boards_ho) == 2
+    assert set(boards_ho).isdisjoint(set(boards_mixed)), "Held-out 32x17 maps must be disjoint from training pool!"
+
+    # 1. Scale-aware board selection: ts=2 -> 100% 16x17; ts=4 -> mix of 16x17 (272) & 32x17 (544)
+    env_small = rust_sim.VecBattleTechEnv(
+        num_envs=32, board_paths=boards_mixed, mech_paths=mechs_ca,
+        team_size=2, seed=101, max_rounds=30, team_sizes=[2],
+        use_deployment=True, force_mix="combined_arms",
+    )
+    obs_small = env_small.reset_all()
+    assert all(o["hex_x"].shape[0] == 272 for o in obs_small), "2v2 must stay on 16x17 (272 hexes)"
+
+    env_large = rust_sim.VecBattleTechEnv(
+        num_envs=64, board_paths=boards_mixed, mech_paths=mechs_ca,
+        team_size=4, seed=202, max_rounds=30, team_sizes=[4],
+        use_deployment=True, force_mix="combined_arms",
+    )
+    obs_large = env_large.reset_all()
+    n_544 = sum(1 for o in obs_large if o["hex_x"].shape[0] == 544)
+    n_272 = sum(1 for o in obs_large if o["hex_x"].shape[0] == 272)
+    assert n_544 >= 25 and n_272 >= 8, f"Expected ~65% 32x17 + 35% 16x17 on 4v4, got 544={n_544}, 272={n_272}"
+
+    # 2. Fair Combined-Arms sampler: ~50% exact mirror, exact movement-archetype slot parity, Hover/Wheeled presence
+    exact_mirrors = 0
+    archetype_matches = 0
+    hover_cnt = wheeled_cnt = quad_cnt = 0
+    for o in obs_large:
+        ux = o["unit_x"]
+        f_mask = ux[:, 0] > 0.5
+        e_mask = ~f_mask
+        # Exact mirror signature: sorted (initial_bv, weight, move_mode_argmax) per team
+        def team_sig(mask):
+            rows = ux[mask]
+            return sorted(
+                (round(float(r[55]), 4), round(float(r[18]), 3), int(np.argmax(r[89:96])))
+                for r in rows
+            )
+        def arch_vec(mask):
+            rows = ux[mask]
+            modes = [int(np.argmax(r[89:96])) for r in rows]
+            # [mek(biped+quad), tracked, wheeled, hover, inf(leg+mot)]
+            return (
+                sum(1 for m in modes if m in (0, 1)),
+                sum(1 for m in modes if m == 2),
+                sum(1 for m in modes if m == 3),
+                sum(1 for m in modes if m == 4),
+                sum(1 for m in modes if m in (5, 6)),
+            )
+        if team_sig(f_mask) == team_sig(e_mask):
+            exact_mirrors += 1
+        if arch_vec(f_mask) == arch_vec(e_mask):
+            archetype_matches += 1
+        for r in ux:
+            m = int(np.argmax(r[89:96]))
+            if m == 1:
+                quad_cnt += 1
+            elif m == 3:
+                wheeled_cnt += 1
+            elif m == 4:
+                hover_cnt += 1
+
+    assert archetype_matches == len(obs_large), (
+        f"Every Combined-Arms matchup must have exact movement-archetype parity! matched={archetype_matches}/{len(obs_large)}"
+    )
+    assert 18 <= exact_mirrors <= 46, f"Expected ~50% exact mirror rate in 64 envs, got {exact_mirrors}/64"
+    assert hover_cnt >= 10 and wheeled_cnt >= 10 and quad_cnt >= 10, (
+        f"Expected healthy rare-class representation, got quad={quad_cnt}, wheeled={wheeled_cnt}, hover={hover_cnt}"
+    )
+
+    # 3. Mixed 272-hex + 544-hex minibatch forward + backward pass (no NaN, finite grads)
+    obs_272 = [o for o in obs_large if o["hex_x"].shape[0] == 272][:4]
+    obs_544 = [o for o in obs_large if o["hex_x"].shape[0] == 544][:4]
+    mixed_obs = obs_272 + obs_544
+    torch.manual_seed(616)
+    agent = MegaMekAgent(hidden_dim=64, num_latent_queries=16, hgt_stages=(2, 2)).to(DEVICE)
+    batch_act = collate_rust_obs_batch(mixed_obs, device=DEVICE)
+    with torch.no_grad():
+        paths, lps, vals = agent.act_batch(batch_act, deterministic=False)
+    assert len(paths) == 8 and torch.isfinite(lps).all() and torch.isfinite(vals).all()
+
+    batch_eval = collate_rust_obs_batch(mixed_obs, y_sequences=paths, device=DEVICE)
+    pi_lp, ent, v_pred, _, _ = agent.evaluate_actions(batch_eval)
+    assert torch.isfinite(pi_lp).all() and torch.isfinite(ent).all() and torch.isfinite(v_pred).all()
+    loss = -(pi_lp.mean() + 0.01 * ent.mean()) + v_pred.pow(2).mean()
+    loss.backward()
+    for p in agent.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+
+    # 4. Held-out 2sheet + mirror_rosters schedule check
+    sched = build_match_schedule(
+        4, team_size=5, preset="combined_arms", princess_suite="hard4",
+        use_deployment=True, map_size="2sheet_heldout", mirror_rosters=True,
+    )
+    assert len(sched) == 4
+    for sp in sched:
+        assert sp.p1_mechs == sp.p2_mechs, "mirror_rosters=True must pit identical forces on both sides!"
+        assert sp.board_path in boards_ho
