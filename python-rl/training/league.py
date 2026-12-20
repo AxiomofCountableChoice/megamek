@@ -778,6 +778,7 @@ class EloLeague:
         kind: str = "main_snap",
         created_update: int = 0,
         snapshot_dir: Optional[Path] = None,
+        eval_payoff: Optional[PayoffMatrix] = None,
     ) -> LeagueMember:
         sd = {k: v.detach().cpu().clone() for k, v in agent.state_dict().items()}
         init_elo = self.payoff.elos.get(
@@ -806,19 +807,21 @@ class EloLeague:
         )
         self.members.append(member)
         self.payoff.register_entity(name, initial_elo=init_elo, fixed_elo=False)
-        self._prune_snapshots()
+        self._prune_snapshots(eval_payoff=eval_payoff)
         return member
 
-    def _prune_snapshots(self) -> None:
+    def _prune_snapshots(self, eval_payoff: Optional[PayoffMatrix] = None) -> None:
         """
         Keep up to `max_snapshots` frozen checkpoints in CPU RAM: always preserve the newest 4
-        snapshots and highest-Nash-weight / hardest opponents against `main`.
+        snapshots and highest-Nash-weight / hardest opponents against `main` using stationary
+        cross-played `eval_payoff` whenever available (avoiding star-graph phantom Nash weights).
         """
         snaps = [m for m in self.members if not m.is_rust_bot]
         if len(snaps) <= self.max_snapshots:
             return
+        nash_src = eval_payoff if (eval_payoff is not None and eval_payoff.records) else self.payoff
         pool_names = ["main"] + [m.name for m in self.members]
-        nash_w, _ = self.payoff.compute_pool_nash(pool_names, iterations=1500)
+        nash_w, _ = nash_src.compute_pool_nash(pool_names, iterations=2000)
         for m in self.members:
             m.nash_weight = nash_w.get(m.name, 0.0)
 
@@ -829,7 +832,7 @@ class EloLeague:
             removable.sort(
                 key=lambda m: (
                     m.nash_weight,
-                    1.0 - self.payoff.win_prob("main", m.name),
+                    1.0 - nash_src.win_prob("main", m.name),
                     m.created_update,
                 )
             )
@@ -931,6 +934,7 @@ class NashLeagueCoordinator:
         online_payoff_decay: float = 0.98,
         tournament_matches: int = 16,
         tournament_top_k: int = 4,
+        crossplay_matches: int = 8,
         dashboard_path: Optional[Path] = None,
         league_dir: Optional[Path] = None,
         checkpoint_path: Optional[Path] = None,
@@ -981,6 +985,7 @@ class NashLeagueCoordinator:
         self.online_payoff_decay = float(online_payoff_decay)
         self.tournament_matches = max(0, int(tournament_matches))
         self.tournament_top_k = max(1, int(tournament_top_k))
+        self.crossplay_matches = max(0, int(crossplay_matches))
         self.dashboard_path = dashboard_path
         self.checkpoint_path = checkpoint_path
         self.const_lr = bool(const_lr)
@@ -1462,6 +1467,84 @@ class NashLeagueCoordinator:
                         base_h2h["draws"],
                     )
 
+            # Cached one-time stationary cross-play between frozen snapshots (and non-primary anchors)
+            # so Regret Matching+ Empirical Nash operates on a genuinely dense antisymmetric payoff matrix
+            # capable of detecting non-transitive cycles instead of a star graph full of 0.5 defaults!
+            if self.crossplay_matches > 0:
+                frozen_snaps = [m for m in roster if not m.is_rust_bot and m.state_dict is not None]
+                non_prim_anchors = [
+                    m
+                    for m in roster
+                    if m.is_rust_bot and (primary_anchor is None or m.name != primary_anchor.name)
+                ]
+                for s_i, snap in enumerate(frozen_snaps):
+                    loaded_snap = False
+                    for a_i, anc in enumerate(non_prim_anchors):
+                        if self.eval_payoff.games_between(snap.name, anc.name) >= self.crossplay_matches:
+                            continue
+                        if self._eval_scratch_agent is None:
+                            self._eval_scratch_agent = copy.deepcopy(main_agent).to(self.device)
+                            self._eval_scratch_agent.eval()
+                        if not loaded_snap:
+                            self._eval_scratch_agent.load_state_dict(
+                                {k: v.to(self.device) for k, v in snap.state_dict.items()}
+                            )
+                            loaded_snap = True
+                        cp_h2h = evaluate_head_to_head_rust(
+                            self._eval_scratch_agent,
+                            anc,
+                            self.board_paths,
+                            self.mech_paths,
+                            num_matches=self.crossplay_matches,
+                            team_size=self.team_size,
+                            team_sizes=self.team_sizes,
+                            device=self.device,
+                            seed=seed + 9000 + s_i * 97 + a_i * 31,
+                            max_rounds=self.max_rounds,
+                            snapshot_cache=None,
+                            infer_lock=self._shared_infer_lock,
+                            use_deployment=self.use_deployment,
+                            force_mix=self.force_mix,
+                        )
+                        self.eval_payoff.set_pair_counts(
+                            snap.name, anc.name, cp_h2h["wins"], cp_h2h["losses"], cp_h2h["draws"]
+                        )
+
+                for a_i in range(len(frozen_snaps)):
+                    snap_a = frozen_snaps[a_i]
+                    loaded_a = False
+                    for b_i in range(a_i + 1, len(frozen_snaps)):
+                        snap_b = frozen_snaps[b_i]
+                        if self.eval_payoff.games_between(snap_a.name, snap_b.name) >= self.crossplay_matches:
+                            continue
+                        if self._eval_scratch_agent is None:
+                            self._eval_scratch_agent = copy.deepcopy(main_agent).to(self.device)
+                            self._eval_scratch_agent.eval()
+                        if not loaded_a:
+                            self._eval_scratch_agent.load_state_dict(
+                                {k: v.to(self.device) for k, v in snap_a.state_dict.items()}
+                            )
+                            loaded_a = True
+                        cp_h2h = evaluate_head_to_head_rust(
+                            self._eval_scratch_agent,
+                            snap_b,
+                            self.board_paths,
+                            self.mech_paths,
+                            num_matches=self.crossplay_matches,
+                            team_size=self.team_size,
+                            team_sizes=self.team_sizes,
+                            device=self.device,
+                            seed=seed + 12000 + a_i * 193 + b_i * 37,
+                            max_rounds=self.max_rounds,
+                            snapshot_cache=self.snapshot_cache,
+                            infer_lock=self._shared_infer_lock,
+                            use_deployment=self.use_deployment,
+                            force_mix=self.force_mix,
+                        )
+                        self.eval_payoff.set_pair_counts(
+                            snap_a.name, snap_b.name, cp_h2h["wins"], cp_h2h["losses"], cp_h2h["draws"]
+                        )
+
         with self._league_lock:
             all_member_names = [m.name for m in self.league.members]
             online_entities = ["main"] + [r for r in self.roles if r != "main"] + all_member_names
@@ -1512,8 +1595,17 @@ class NashLeagueCoordinator:
             self._prev_pfsp_dist = cur_pfsp
 
             roster_names = [m.name for m in roster]
+            nash_entities = ["main"] + roster_names
+            total_pairs = len(nash_entities) * (len(nash_entities) - 1) // 2
+            played_pairs = 0
+            for i_e in range(len(nash_entities)):
+                for j_e in range(i_e + 1, len(nash_entities)):
+                    if self.eval_payoff.games_between(nash_entities[i_e], nash_entities[j_e]) > 0:
+                        played_pairs += 1
+            crossplay_coverage = played_pairs / max(total_pairs, 1)
+
             det_nash_w, det_pool_eq_expl = self.eval_payoff.compute_pool_nash(
-                ["main"] + roster_names, iterations=2000
+                nash_entities, iterations=2000
             )
             det_nash_expl, det_hardest_opp = self.eval_payoff.main_exploitability(
                 "main", roster_names, min_games=1
@@ -1538,6 +1630,7 @@ class NashLeagueCoordinator:
             "det_pool_eq_expl": float(det_pool_eq_expl),
             "det_main_nash_weight": float(det_nash_w.get("main", 0.0)),
             "det_nash_weights": det_nash_w,
+            "crossplay_coverage": float(crossplay_coverage),
             "det_wr_by_opp": det_wr_by_opp,
             "det_wr_vs_exploiters": det_wr_vs_exploiters,
             "det_tactical": det_tac.to_metrics(),
@@ -1767,6 +1860,7 @@ class NashLeagueCoordinator:
                 kind=snap_kind,
                 created_update=main_upd,
                 snapshot_dir=self.snapshot_dir,
+                eval_payoff=self.eval_payoff,
             )
             pool_names = ["main"] + [m.name for m in self.league.members]
             nash_w, _ = self.league.payoff.compute_pool_nash(pool_names, iterations=2000)
@@ -1918,6 +2012,7 @@ class NashLeagueCoordinator:
                             kind="main_snap",
                             created_update=cum_main_upd,
                             snapshot_dir=self.snapshot_dir,
+                            eval_payoff=self.eval_payoff,
                         )
 
                 elapsed = max(time.perf_counter() - t_start, 1e-6)
@@ -2097,7 +2192,8 @@ class NashLeagueCoordinator:
                         f"W={int(ev['wins'])} L={int(ev['losses'])} D={int(ev['draws'])} "
                         f"WR={ev['win_rate']:.1%} (Score={ev['score_rate']:.1%}){extra_str} | "
                         f"DetElo={det_elo:.1f}±{1.96 * det_se:.1f} (Onl={onl_elo:.1f}±{1.96 * onl_se:.1f}) | "
-                        f"DetExpl={det_expl:+.2f}({det_hard}) MainNashW={tourn['det_main_nash_weight']:.2f} | "
+                        f"DetExpl={det_expl:+.2f}({det_hard}) MainNashW={tourn['det_main_nash_weight']:.2f} "
+                        f"XPlay={tourn.get('crossplay_coverage', 0.0):.0%} | "
                         f"LagMAE={tourn['pfsp_lag_mae']:.3f} TV={tourn['pfsp_weight_tv']:.3f} "
                         f"[{tourn['tournament_s']:.1f}s]",
                         flush=True,
@@ -2109,6 +2205,7 @@ class NashLeagueCoordinator:
                             "main_update": cum_main_upd,
                             "chunk_main_update": main_upd,
                             "is_full_tournament": bool(tourn.get("is_full_tournament", False)),
+                            "crossplay_coverage": round(float(tourn.get("crossplay_coverage", 0.0)), 4),
                             "env_steps": tot_steps_all,
                             "main_elo": round(onl_elo, 1),
                             "online_main_elo": round(onl_elo, 1),

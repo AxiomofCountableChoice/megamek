@@ -1499,7 +1499,7 @@ def test_combined_arms_vec_env_deployment_and_zero_sum():
     # Every env starts in Phase::Deployment (global_context[2] == 0.0)
     for ob in obs_list:
         assert abs(float(ob["global_context"][2]) - 0.0) < 1e-6
-        assert ob["unit_x"].shape[1] == 99
+        assert ob["unit_x"].shape[1] == 100
         assert ob["weapon_x"].shape[1] == 23
 
     # Step 60 bot turns — verify clean transition Deployment -> Movement -> Firing and strict zero-sum rewards

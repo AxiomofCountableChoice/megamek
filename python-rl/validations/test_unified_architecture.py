@@ -182,7 +182,7 @@ def test_bc_and_inference_parsing():
     }
     g_move, _ = parser.parse_to_heterodata(move_payload)
     assert g_move["hex"].x.shape == (16, 16)
-    assert g_move["unit"].x.shape == (3, 99)
+    assert g_move["unit"].x.shape == (3, 100)
     assert g_move["weapon"].x.shape == (3, 23)
     assert g_move.global_context.shape == (1, 12)
     assert g_move["action"].x.shape[1] == 18
@@ -614,7 +614,7 @@ def test_rewards_and_state_schema(g_move):
         schema = json.load(f)
 
     assert schema["schema_version"] == "1.0"
-    for node_name, expected_dim in [("hex", 16), ("unit", 99), ("weapon", 23)]:
+    for node_name, expected_dim in [("hex", 16), ("unit", 100), ("weapon", 23)]:
         node_spec = schema["nodes"][node_name]
         assert node_spec["dim"] == expected_dim
         feats = node_spec["features"]

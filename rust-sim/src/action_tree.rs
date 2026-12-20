@@ -1,4 +1,4 @@
-//! Canonical `StateGraph` (hex:16, unit:99, weapon:23, global_context:12, 28 bidirectional HGT
+//! Canonical `StateGraph` (hex:16, unit:100, weapon:23, global_context:12, 28 bidirectional HGT
 //! edge types) and Canonical Weapon-Ordered `ActionTree` (`action.x: 18`, 11 sub-actions incl.
 //! `DECLARE_FIRE` & C6 `TORSO_TWIST`, 3-slot node bindings, `last_primary_capable_slot` + TW p. 109
 //! bijection guard, dynamic heat metadata) matching `schema/state_schema.json`.
@@ -22,7 +22,7 @@ use crate::types::{
 use crate::unit::Unit;
 
 pub const HEX_FEAT_DIM: usize = 16;
-pub const UNIT_FEAT_DIM: usize = 99;
+pub const UNIT_FEAT_DIM: usize = 100;
 pub const WEAPON_FEAT_DIM: usize = 23;
 pub const GLOBAL_CTX_DIM: usize = 12;
 pub const ACTION_CONT_OFFSET: usize = 11;
@@ -144,9 +144,9 @@ pub struct StateGraph {
     pub num_weapons: usize,
     /// Flattened `[num_hexes * 16]`
     pub hex_x: Vec<f32>,
-    /// Flattened `[num_units * 89]`
+    /// Flattened `[num_units * 100]`
     pub unit_x: Vec<f32>,
-    /// Flattened `[num_weapons * 21]`
+    /// Flattened `[num_weapons * 23]`
     pub weapon_x: Vec<f32>,
     /// `[12]`
     pub global_context: [f32; GLOBAL_CTX_DIM],
@@ -218,7 +218,7 @@ impl EdgeList {
 #[derive(Debug, Clone)]
 pub struct ActionTree {
     pub num_nodes: usize,
-    /// Flattened `[num_nodes * 16]` (`10` one-hot type + `6` continuous)
+    /// Flattened `[num_nodes * 18]` (`11` one-hot type + `7` continuous)
     pub action_x: Vec<f32>,
     pub action_type: Vec<u8>,
     /// Group ID of parent (`-1` = root). Matches `next_parent` of previous step.
@@ -561,7 +561,7 @@ pub fn build_graph_and_action_tree_with_selectable(
         }
     }
 
-    // Populate unit_x (99 dims) and weapon_x (23 dims) + occupies / equips edges
+    // Populate unit_x (100 dims) and weapon_x (23 dims) + occupies / equips edges
     let mut total_weapons = 0usize;
     for (ui, u) in state.units.iter().enumerate() {
         weapon_node_offset.push(total_weapons);
@@ -699,11 +699,12 @@ pub fn build_graph_and_action_tree_with_selectable(
         };
         ufeat[87] = if la_fired { 1.0 } else { 0.0 };
         ufeat[88] = if ra_fired { 1.0 } else { 0.0 };
-        // Combined-Arms Movement Mode one-hot (89..95) + Tank damage observables (96..98)
+        // Combined-Arms Movement Mode one-hot (89..95) + Tank damage observables (96..98) + is_deployed (99)
         ufeat[89 + u.move_mode.feature_slot()] = 1.0;
         ufeat[96] = (u.motive_penalty.min(6) as f32) / 6.0;
         ufeat[97] = u.stabilizer_damage_frac();
         ufeat[98] = ((u.driver_hit as u8 + u.commander_hit as u8) as f32) / 2.0;
+        ufeat[99] = if u.deployed { 1.0 } else { 0.0 };
         unit_x.extend_from_slice(&ufeat);
 
         if u.is_alive() && u.deployed {
@@ -799,15 +800,32 @@ pub fn build_graph_and_action_tree_with_selectable(
     }
 
     // Precompute legal moves (or deployment hexes) for alive units.
-    // Undeployed units emit zero movement/threat graph edges until deployed!
+    // Track exact `friendly_candidate_hexes` matching `RLTensorBuilder.java` across all phases
+    // (including both undeployed deployment hexes and already-deployed units' reachable hexes).
     let mut unit_moves: Vec<Vec<LegalMove>> = vec![Vec::new(); num_units];
+    let mut friendly_candidate_hexes: Vec<u16> = Vec::new();
     for (ui, u) in state.units.iter().enumerate() {
         if !u.is_alive() {
             continue;
         }
+        if u.deployed && u.player == perspective_player {
+            if let Some(hi) = state.board.index_of(u.pos) {
+                friendly_candidate_hexes.push(hi.0);
+            }
+        }
         if state.phase == Phase::Deployment {
-            if !u.deployed && u.player == state.active_player {
-                unit_moves[ui] = state.legal_moves_for_unit(ui);
+            if !u.deployed && (u.player == state.active_player || u.player == perspective_player) {
+                let d_opts = state.legal_moves_for_unit(ui);
+                if u.player == perspective_player {
+                    for mv in &d_opts {
+                        if let Some(hi) = state.board.index_of(mv.dest) {
+                            friendly_candidate_hexes.push(hi.0);
+                        }
+                    }
+                }
+                if u.player == state.active_player {
+                    unit_moves[ui] = d_opts;
+                }
             }
             if !u.deployed {
                 continue;
@@ -857,6 +875,9 @@ pub fn build_graph_and_action_tree_with_selectable(
                 if bucket > *entry {
                     *entry = bucket;
                 }
+                if u.player == perspective_player {
+                    friendly_candidate_hexes.push(hidx.0);
+                }
             }
         }
         let mut sorted_tmm: Vec<(u16, u8)> =
@@ -890,6 +911,9 @@ pub fn build_graph_and_action_tree_with_selectable(
             unit_moves[ui] = moves;
         }
     }
+
+    friendly_candidate_hexes.sort_unstable();
+    friendly_candidate_hexes.dedup();
 
     // 25: LOSTarget (unit -> enemy unit with LOS + 7-dim SE(2)-invariant edge_attr)
     // + 23/24 LOSThreat / threatenedByLOS (+ 4-dim SE(2)-invariant edge_attr) + 26/27 partialCover
@@ -966,24 +990,7 @@ pub fn build_graph_and_action_tree_with_selectable(
                 .max()
                 .unwrap_or(0);
             if max_r > 0 {
-                let mut seen_hexes: Vec<u16> = Vec::new();
-                for (fi, f) in state.units.iter().enumerate() {
-                    if f.player == perspective_player && f.is_alive() {
-                        if f.deployed {
-                            if let Some(hi) = state.board.index_of(f.pos) {
-                                seen_hexes.push(hi.0);
-                            }
-                        }
-                        for mv in &unit_moves[fi] {
-                            if let Some(hi) = state.board.index_of(mv.dest) {
-                                seen_hexes.push(hi.0);
-                            }
-                        }
-                    }
-                }
-                seen_hexes.sort_unstable();
-                seen_hexes.dedup();
-                for hidx in seen_hexes {
+                for &hidx in &friendly_candidate_hexes {
                     let hc = state.board.coords_of(crate::types::HexIdx(hidx));
                     let d = coords_distance(u.pos, hc);
                     if d == 0 || d > max_r {

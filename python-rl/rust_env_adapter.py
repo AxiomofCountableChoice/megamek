@@ -256,12 +256,122 @@ def collate_rust_obs_batch(
     if y_sequences is not None:
         flat_y: List[int] = []
         lens: List[int] = []
+        seqs_per_b: List[List[int]] = []
         for seq in y_sequences:
             s = list(seq)
+            seqs_per_b.append(s)
             flat_y.extend(s)
             lens.append(len(s))
         batch.y_sequence = torch.tensor(flat_y, dtype=torch.long)
         batch.y_len = torch.tensor(lens, dtype=torch.long)
+
+        # Precompute flat ActionTree evaluation plan directly on CPU (outside GPU lock),
+        # eliminating GPU -> CPU -> GPU topology ping-pong in `MegaMekAgent.evaluate_actions`.
+        max_len = max(lens) if lens else 0
+        if total_a > 0 and max_len > 0:
+            act_ptr = ptrs["action"]
+            hist_len = max_len - 1
+            if hist_len > 0:
+                hist_global_np = np.zeros((n, hist_len), dtype=np.int64)
+                heat_np = np.zeros((n, hist_len, 2), dtype=np.float32)
+                tgt_kpm_np = np.ones((n, max_len), dtype=np.bool_)
+                tgt_kpm_np[:, 0] = False
+                for b, seq_b in enumerate(seqs_per_b):
+                    yl = len(seq_b)
+                    if yl <= 1:
+                        continue
+                    a_start = int(act_ptr[b])
+                    obs_b = obs_list[b]
+                    for k in range(yl - 1):
+                        hist_global_np[b, k] = a_start + seq_b[k]
+                    tgt_kpm_np[b, 1:yl] = False
+
+                    whd_b = obs_b["weapon_heat_delta"]
+                    sui_b = obs_b["source_unit_idx"]
+                    ux_b = obs_b["unit_x"]
+                    uh_norm, cap_norm = 0.0, 0.0
+                    src_u = int(sui_b[seq_b[0]])
+                    if 0 <= src_u < ux_b.shape[0] and ux_b.shape[1] >= 9:
+                        uh_norm = float(ux_b[src_u, 7])
+                        cap_norm = float(ux_b[src_u, 8])
+                    committed = 0.0
+                    for k in range(yl - 1):
+                        committed += float(whd_b[seq_b[k]])
+                        c_norm = committed / 30.0
+                        heat_np[b, k, 0] = c_norm
+                        heat_np[b, k, 1] = uh_norm + c_norm - cap_norm
+                batch.eval_hist_global = torch.from_numpy(hist_global_np)
+                batch.eval_heat_feats = torch.from_numpy(heat_np)
+                batch.eval_tgt_kpm = torch.from_numpy(tgt_kpm_np)
+
+            step_b_list: List[int] = []
+            step_k_list: List[int] = []
+            target_pos_list: List[int] = []
+            cand_global_parts: List[np.ndarray] = []
+            cand_step_parts: List[np.ndarray] = []
+            rand_corr_np = np.zeros(n, dtype=np.float32)
+            steps_np = np.zeros(n, dtype=np.float32)
+            cand_cursor = 0
+
+            for b, seq_b in enumerate(seqs_per_b):
+                if not seq_b:
+                    continue
+                obs_b = obs_list[b]
+                a_start = int(act_ptr[b])
+                p_b = obs_b["parent_idx"]
+                np_b = obs_b["next_parent"]
+                lps_b = obs_b["is_last_primary_slot"]
+                hpt_b = obs_b["hits_primary_target"]
+                n_a = p_b.shape[0]
+                if n_a == 0:
+                    continue
+
+                shots_on_primary = 0
+                prev_idx = -1
+                for k, target_idx in enumerate(seq_b):
+                    if k == 0:
+                        cands = np.flatnonzero(p_b == -1)
+                    else:
+                        if prev_idx < 0 or prev_idx >= n_a:
+                            break
+                        active_parent = int(np_b[prev_idx])
+                        if active_parent == -2:
+                            break
+                        cands = np.flatnonzero(p_b == active_parent)
+                        if cands.size > 0 and shots_on_primary == 0:
+                            keep = ~(lps_b[cands] & (~hpt_b[cands]))
+                            cands = cands[keep]
+                    if cands.size == 0:
+                        break
+                    matches = np.flatnonzero(cands == target_idx)
+                    if matches.size == 0:
+                        break
+                    rel_idx = int(matches[0])
+                    step_id = len(step_b_list)
+                    n_c = int(cands.size)
+
+                    step_b_list.append(b)
+                    step_k_list.append(k)
+                    target_pos_list.append(cand_cursor + rel_idx)
+                    cand_global_parts.append(cands.astype(np.int64, copy=False) + a_start)
+                    cand_step_parts.append(np.full(n_c, step_id, dtype=np.int64))
+                    rand_corr_np[b] += 1.0 / n_c
+                    steps_np[b] += 1.0
+                    cand_cursor += n_c
+
+                    if bool(hpt_b[target_idx]):
+                        shots_on_primary += 1
+                    prev_idx = target_idx
+
+            if step_b_list:
+                batch.eval_max_len = int(max_len)
+                batch.eval_step_b = torch.tensor(step_b_list, dtype=torch.long)
+                batch.eval_step_k = torch.tensor(step_k_list, dtype=torch.long)
+                batch.eval_target_pos = torch.tensor(target_pos_list, dtype=torch.long)
+                batch.eval_cand_global = torch.from_numpy(np.concatenate(cand_global_parts))
+                batch.eval_cand_step = torch.from_numpy(np.concatenate(cand_step_parts))
+                batch.eval_steps_per_b = torch.from_numpy(steps_np)
+                batch.eval_rand_corr_per_b = torch.from_numpy(rand_corr_np)
 
     if device is not None:
         batch = batch.to(device, non_blocking=True)

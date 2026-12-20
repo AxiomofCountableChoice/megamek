@@ -64,7 +64,7 @@ class RewardCalculator:
 
             if payload.get("game_over") and delta_vp1 == 0.0 and "win" in payload:
                 win = payload.get("win", False)
-                delta_vp1 = 2.0 if win else -2.0
+                delta_vp1 = 1.0 if win else -1.0
                 reward_vp = self.beta_vp * delta_vp1
 
             reward = reward_bv + reward_kill + reward_vp
@@ -74,7 +74,7 @@ class RewardCalculator:
             self.prev_vp1 = vp1
         elif payload and payload.get("game_over") and "win" in payload:
             win = payload.get("win", False)
-            delta_vp1 = 2.0 if win else -2.0
+            delta_vp1 = 1.0 if win else -1.0
             reward_vp = self.beta_vp * delta_vp1
             reward = reward_vp
 

@@ -16,7 +16,7 @@ from torch_geometric.data import HeteroData
 class StateParser:
     """
     Converts MegaMek `TOPOLOGY` + step delta payloads into PyG `HeteroData` graphs with:
-      - `hex.x` `(N_hex, 16)`, `unit.x` `(N_unit, 89)`, `weapon.x` `(N_weapon, 21)`
+      - `hex.x` `(N_hex, 16)`, `unit.x` `(N_unit, 100)`, `weapon.x` `(N_weapon, 23)`
       - `global_context` `(1, 12)`
       - All 28 canonically sorted bidirectional HGT edge types
       - Canonical Weapon-Ordered ActionTree on `HeteroData['action']` (`action.x: 18`,
@@ -27,7 +27,7 @@ class StateParser:
 
     SCHEMA_VERSION = "1.0"
     HEX_FEAT_DIM = 16
-    UNIT_FEAT_DIM = 99
+    UNIT_FEAT_DIM = 100
     WEAPON_FEAT_DIM = 23
     GLOBAL_CTX_DIM = 12
     ACTION_FEAT_DIM = 18

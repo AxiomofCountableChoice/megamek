@@ -9,8 +9,10 @@ Design invariants:
       log_rho_t = sum_{j=1}^{L_t} (log pi(u_{t,j} | ...) - log mu(u_{t,j} | ...))
     preventing micro-step ratio collapse across variable-depth ActionTree turns.
   - Strictly 1-pass Espeholt et al. (2018) V-Trace (zero PPO surrogate clipping):
-    each rollout chunk is consumed exactly once, preserving exact L_infinity contraction
-    to V^{pi_{rho_bar}} and clean two-timescale Stackelberg actor-critic guarantees.
+    each rollout chunk is consumed exactly once. The tabular V-Trace Bellman operator `R`
+    is an exact `L_infinity` contraction to `V^{pi_{rho_bar}}`; under our shared nonlinear
+    HGT+Perceiver backbone and off-policy occupancy `d_{mu_bar}`, convergence is maintained
+    empirically via bounded policy lag (`max_lag <= 1`), Pre-Norm residuals, and gradient clipping.
   - Single lean scalar `AttentionPooledCritic` trained with standard MSE against `v_t`.
 """
 

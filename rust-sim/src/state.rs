@@ -150,6 +150,10 @@ pub struct GameState {
     pub bv_weight: f32,
     /// Annealable Lanchester unit-destruction BV weight (`\beta_kill` in ARCHITECTURE.md §1.4; default 0.0)
     pub kill_weight: f32,
+    /// Discount factor `gamma` for exact Ng–Harada–Russell Potential-Based Reward Shaping (default 0.996)
+    pub shaping_gamma: f32,
+    /// Previous step's zero-sum potential `Phi(s)` for exact PBRS telescoping (`gamma * Phi(s') - Phi(s)`)
+    pub prev_potential: f32,
     pub winner: Option<u8>,
     pub done: bool,
     pub record_replay: bool,
@@ -204,6 +208,8 @@ impl GameState {
             prev_alive_bv: init_bv,
             bv_weight: 0.25,
             kill_weight: 0.0,
+            shaping_gamma: 0.996,
+            prev_potential: 0.0,
             winner: None,
             done: false,
             record_replay,
@@ -219,6 +225,7 @@ impl GameState {
         if gs.record_replay {
             gs.push_replay_frame("Game Start".to_string(), boot_reports);
         }
+        gs.prev_potential = gs.shaping_potential();
         gs
     }
 
@@ -388,6 +395,38 @@ impl GameState {
             }
         }
         bv
+    }
+
+    /// Zero-sum BattleTech shaping potential `Phi(s)` for Player 0 (negated for Player 1),
+    /// strictly `0.0` at terminal states per Ng, Harada & Russell (1999) / Devlin & Kudenko (2012).
+    pub fn shaping_potential(&self) -> f32 {
+        if self.done {
+            return 0.0;
+        }
+        let total_init_bv = (self.initial_team_bv[0] + self.initial_team_bv[1]).max(1.0);
+        let mut phi = 0.0f32;
+        if self.bv_weight > 0.0 {
+            let cur_bv = self.team_surviving_bv();
+            phi += self.bv_weight * (2.0 * (cur_bv[0] - cur_bv[1]) / total_init_bv);
+        }
+        if self.kill_weight > 0.0 {
+            let cur_alive = self.team_alive_bv();
+            phi += self.kill_weight * (2.0 * (cur_alive[0] - cur_alive[1]) / total_init_bv);
+        }
+        phi
+    }
+
+    /// Pure sparse zero-sum terminal win/loss reward for Player 0 (`+1.0` / `-1.0` / `0.0`).
+    #[inline]
+    pub fn terminal_reward_p0(&self) -> f32 {
+        if !self.done {
+            return 0.0;
+        }
+        match self.winner {
+            Some(0) => 1.0,
+            Some(1) => -1.0,
+            _ => 0.0,
+        }
     }
 
     pub fn alive_count(&self, player: u8) -> usize {
@@ -1127,28 +1166,13 @@ impl GameState {
             self.finish_current_phase(rng, &mut reports);
         }
 
-        // Compute strict zero-sum reward matching ARCHITECTURE.md §1.4:
-        // R^(0)_t = dWin + bv_weight * 2*(dBV_surv0 - dBV_surv1)/(BV_init0 + BV_init1)
-        //                + kill_weight * 2*(dBV_alive0 - dBV_alive1)/(BV_init0 + BV_init1)
+        // Compute strict zero-sum reward matching ARCHITECTURE.md §1.4 with exact Ng–Harada–Russell PBRS:
+        // R^(0)_t = r_term + (gamma * Phi(s') - Phi(s)), where Phi(s_terminal) == 0.0.
         let cur_bv = self.team_surviving_bv();
         let cur_alive_bv = self.team_alive_bv();
-        let total_init_bv = (self.initial_team_bv[0] + self.initial_team_bv[1]).max(1.0);
-        let d_bv0 = cur_bv[0] - self.prev_team_bv[0];
-        let d_bv1 = cur_bv[1] - self.prev_team_bv[1];
-        let mut r0 = self.bv_weight * (2.0 * (d_bv0 - d_bv1) / total_init_bv);
-        if self.kill_weight > 0.0 {
-            let d_k0 = cur_alive_bv[0] - self.prev_alive_bv[0];
-            let d_k1 = cur_alive_bv[1] - self.prev_alive_bv[1];
-            r0 += self.kill_weight * (2.0 * (d_k0 - d_k1) / total_init_bv);
-        }
-
-        if self.done {
-            match self.winner {
-                Some(0) => r0 += 1.0,
-                Some(1) => r0 -= 1.0,
-                _ => {}
-            }
-        }
+        let cur_phi = self.shaping_potential();
+        let r0 = (self.shaping_gamma * cur_phi - self.prev_potential) + self.terminal_reward_p0();
+        self.prev_potential = cur_phi;
         self.prev_team_bv = cur_bv;
         self.prev_alive_bv = cur_alive_bv;
         let rewards = [r0, -r0];

@@ -324,7 +324,9 @@ class BatchedEnvBackend(Protocol):
 
     def step(self, paths: List[List[int]]) -> BatchStepResult: ...
 
-    def set_shaping_weights(self, bv_weight: float, kill_weight: float = 0.0) -> None: ...
+    def set_shaping_weights(
+        self, bv_weight: float, kill_weight: float = 0.0, gamma: float = 0.996
+    ) -> None: ...
 
     def close(self) -> None: ...
 
@@ -357,6 +359,7 @@ class RustSimBackend:
         bot_temperature: float = 0.02,
         bv_weight: float = 0.0,
         kill_weight: float = 0.0,
+        gamma: float = 0.996,
         psi_prob: float = 0.0,
         psi_max_pool: int = 64,
         seed: int = 42,
@@ -385,8 +388,9 @@ class RustSimBackend:
             use_deployment=bool(use_deployment),
             force_mix=str(force_mix),
         )
+        self.gamma = float(gamma)
         self.vec.set_bot_profile(bot_profile)
-        self.vec.set_shaping_weights(float(bv_weight), float(kill_weight))
+        self.vec.set_shaping_weights(float(bv_weight), float(kill_weight), self.gamma)
         if psi_prob > 0.0:
             self.vec.set_psi(float(psi_prob), int(psi_max_pool))
 
@@ -398,8 +402,12 @@ class RustSimBackend:
     ) -> HeteroData:
         return collate_rust_obs_batch(obs_list, y_sequences=y_sequences, device=device)
 
-    def set_shaping_weights(self, bv_weight: float, kill_weight: float = 0.0) -> None:
-        self.vec.set_shaping_weights(float(bv_weight), float(kill_weight))
+    def set_shaping_weights(
+        self, bv_weight: float, kill_weight: float = 0.0, gamma: Optional[float] = None
+    ) -> None:
+        g = self.gamma if gamma is None else float(gamma)
+        self.gamma = g
+        self.vec.set_shaping_weights(float(bv_weight), float(kill_weight), g)
 
     def set_psi(self, psi_prob: float, max_pool: int = 64) -> None:
         self.vec.set_psi(float(psi_prob), int(max_pool))
@@ -683,7 +691,9 @@ class MegaMekSocketBackend:
             batch = batch.to(dev, non_blocking=(dev.type == "cuda"))
         return batch
 
-    def set_shaping_weights(self, bv_weight: float, kill_weight: float = 0.0) -> None:
+    def set_shaping_weights(
+        self, bv_weight: float, kill_weight: float = 0.0, gamma: Optional[float] = None
+    ) -> None:
         self.bv_weight = float(bv_weight)
         self.kill_weight = float(kill_weight)
         for slot in self._slots:

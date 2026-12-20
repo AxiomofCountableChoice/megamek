@@ -34,7 +34,7 @@
       ]
     },
     "unit": {
-      "dim": 99,
+      "dim": 100,
       "features": [
         { "index": 0, "name": "is_friendly", "formula": "1.0 if friendly else 0.0" },
         { "index": 1, "name": "x_norm", "formula": "2.0 * x / max(W - 1, 1) - 1.0" },
@@ -134,7 +134,8 @@
         { "index": 95, "name": "move_mode_inf_motorized", "formula": "1.0 if INF_MOTORIZED else 0.0" },
         { "index": 96, "name": "motive_penalty_norm", "formula": "min(motive_penalty, 6) / 6.0" },
         { "index": 97, "name": "stabilizer_damage_frac", "formula": "damaged_weapon_locs / max(weapon_locs, 1)" },
-        { "index": 98, "name": "tank_crew_pen_norm", "formula": "min(driver_hit + commander_hit, 2) / 2.0" }
+        { "index": 98, "name": "tank_crew_pen_norm", "formula": "min(driver_hit + commander_hit, 2) / 2.0" },
+        { "index": 99, "name": "is_deployed", "formula": "1.0 if deployed else 0.0" }
       ]
     },
     "weapon": {

@@ -152,6 +152,12 @@ def main() -> None:
         help="Max historical main_snap opponents included in each periodic deterministic tournament",
     )
     parser.add_argument(
+        "--crossplay-matches",
+        type=int,
+        default=8,
+        help="Cached stationary snapshot-vs-snapshot mirrored CRN cross-play matches in eval_payoff (0=skip)",
+    )
+    parser.add_argument(
         "--tournament-only",
         action="store_true",
         help="Run a standalone deterministic round-robin tournament + eval checkpoint without training updates",
@@ -338,6 +344,7 @@ def main() -> None:
             online_payoff_decay=args.online_payoff_decay,
             tournament_matches=args.tournament_matches,
             tournament_top_k=args.tournament_top_k,
+            crossplay_matches=args.crossplay_matches,
             tournament_only=args.tournament_only,
             dashboard_path=args.render_dashboard,
             league_dir=args.league_dir,

@@ -20,7 +20,8 @@
 //!   regression baseline.
 
 use crate::action_tree::{
-    ActionPayload, ActionTree, SubActionType, ACTION_CONT_OFFSET, ACTION_FEAT_DIM,
+    expected_unit_weapon_damage, ActionPayload, ActionTree, SubActionType, ACTION_CONT_OFFSET,
+    ACTION_FEAT_DIM,
 };
 use crate::board::{coords_distance, is_in_arc, FiringArc};
 use crate::combat::calc_weapon_to_hit;
@@ -355,7 +356,7 @@ fn princess_target_priority(target: &Unit) -> f32 {
         .iter()
         .enumerate()
         .filter(|(wi, _)| target.weapon_ready(*wi))
-        .map(|(_, wm)| expected_weapon_damage(wm.kind))
+        .map(|(wi, _)| expected_unit_weapon_damage(target, wi, 2))
         .sum();
     prio += (dps / 40.0).min(0.35);
     prio
@@ -400,7 +401,7 @@ fn optimal_engagement_range(u: &Unit) -> f32 {
             continue;
         }
         let spec = wm.kind.spec();
-        let dmg = expected_weapon_damage(wm.kind);
+        let dmg = expected_unit_weapon_damage(u, wi, 2);
         // Aim for upper end of short range (or safely outside min range for LRM/PPC)
         let pref = if spec.min_range > 0 {
             (spec.short_range as f32).max(spec.min_range as f32 + 2.0)
@@ -1081,17 +1082,25 @@ fn choose_movement_path_princess(
     for leaf in shortlisted {
         let orig_u = &state.units[leaf.unit_idx];
         let mut sim_u = orig_u.clone();
+        let facing_delta = orig_u.facing.signed_diff(leaf.final_facing);
         sim_u.pos = leaf.dest;
         sim_u.facing = leaf.final_facing;
-        sim_u.secondary_facing = leaf.final_facing;
+        sim_u.secondary_facing = if sim_u.unit_class == UnitClass::Vehicle && sim_u.turret_locked {
+            orig_u.secondary_facing.rotate(facing_delta)
+        } else {
+            leaf.final_facing
+        };
         sim_u.moved_this_round = leaf.mode;
         sim_u.hexes_moved = leaf.hexes_moved;
-        sim_u.prone = leaf.ends_prone;
-        sim_u.elevation = if leaf.water > 0 {
-            -(leaf.water as i32)
-        } else {
-            0
-        };
+        sim_u.prone = leaf.ends_prone && sim_u.unit_class.is_mek();
+        sim_u.elevation =
+            if sim_u.move_mode == GroundMoveMode::Hover || sim_u.unit_class == UnitClass::Infantry {
+                0
+            } else if leaf.water > 0 {
+                -(leaf.water as i32)
+            } else {
+                0
+            };
 
         let opt_range = (optimal_engagement_range(orig_u) + p.range_bias).clamp(1.0, 16.0);
         let arm_ratio = orig_u.total_armor() as f32 / orig_u.max_total_armor().max(1) as f32;
@@ -1112,15 +1121,24 @@ fn choose_movement_path_princess(
         let mut best_physical = 0.0f32;
         let mut incoming_threat = 0.0f32;
 
-        // 2a. Outgoing expected weapon damage (best across torso twists [-1, 0, +1])
-        let twists: &[i8] = if sim_u.prone { &[0] } else { &[0, -1, 1] };
-        let heat_budget = (sim_u.heat_capacity_with_water(&state.board) + 6
-            - sim_u.heat
-            - movement_heat(leaf.mode, leaf.hexes_moved))
-        .max(0);
+        // 2a. Outgoing expected weapon damage across exact valid twists (Biped ±1, Turret C6, Fixed 0)
+        let twists = sim_u.valid_twists();
+        let can_twist = sim_u.can_change_secondary_facing();
+        let base_sec_facing = sim_u.secondary_facing;
+        let heat_budget = if sim_u.unit_class.is_mek() {
+            (sim_u.heat_capacity_with_water(&state.board) + 6
+                - sim_u.heat
+                - movement_heat(leaf.mode, leaf.hexes_moved))
+            .max(0)
+        } else {
+            // Combat Vehicles and Conventional Infantry track zero heat
+            i32::MAX / 2
+        };
 
         for &tw in twists {
-            sim_u.secondary_facing = sim_u.facing.rotate(tw);
+            if can_twist {
+                sim_u.secondary_facing = sim_u.facing.rotate(tw);
+            }
             for e in &enemies {
                 let is_focus = focus_id == Some(e.id);
                 let prio = princess_target_priority(e) * if is_focus { 1.25 } else { 1.0 };
@@ -1134,9 +1152,13 @@ fn choose_movement_path_princess(
                     }
                     let th = calc_weapon_to_hit(&state.board, &sim_u, e, wi, false, false);
                     if th.is_valid() {
-                        let w_heat = wm.kind.spec().heat as i32;
+                        let w_heat = if sim_u.unit_class.is_mek() && wm.infantry_weapon.is_none() {
+                            wm.kind.spec().heat as i32
+                        } else {
+                            0
+                        };
                         if heat_sum + w_heat <= heat_budget + 4 {
-                            dmg_sum += prob_2d6_gte(th.value) * expected_weapon_damage(wm.kind);
+                            dmg_sum += expected_unit_weapon_damage(&sim_u, wi, th.value);
                             heat_sum += w_heat;
                         }
                     }
@@ -1155,10 +1177,10 @@ fn choose_movement_path_princess(
                 }
             }
         }
-        sim_u.secondary_facing = sim_u.facing;
+        sim_u.secondary_facing = base_sec_facing;
 
-        // 2b. Adjacent physical kick potential against committed enemies (Princess includes physical!)
-        if !sim_u.prone {
+        // 2b. Adjacent physical kick potential against committed enemies (Meks only)
+        if sim_u.unit_class.is_mek() && !sim_u.prone {
             for e in &enemies {
                 if coords_distance(sim_u.pos, e.pos) == 1 && (e.has_moved_phase || e.is_immobile()) {
                     let kth = calc_physical_to_hit(&state.board, &sim_u, e, PhysicalKind::KickRight);
@@ -1198,19 +1220,19 @@ fn choose_movement_path_princess(
                 &state.board,
                 e.pos,
                 e.elevation,
-                e.prone,
+                e.height() == 0,
                 sim_u.pos,
                 sim_u.elevation,
-                sim_u.prone,
+                sim_u.height() == 0,
             );
             if los.can_see {
-                for (wi, wm) in e.weapons.iter().enumerate() {
+                for (wi, _wm) in e.weapons.iter().enumerate() {
                     if !e.weapon_ready(wi) {
                         continue;
                     }
                     let th = calc_weapon_to_hit(&state.board, e, &sim_u, wi, false, false);
                     if th.is_valid() {
-                        exact_inc += prob_2d6_gte(th.value) * expected_weapon_damage(wm.kind);
+                        exact_inc += expected_unit_weapon_damage(e, wi, th.value);
                     }
                 }
             }
@@ -1319,7 +1341,7 @@ fn choose_firing_path_princess(
         let tu = &state.units[ti];
         let th = calc_weapon_to_hit(&state.board, au, tu, atk.weapon_idx, atk.is_secondary, false);
         let est = if th.is_valid() {
-            prob_2d6_gte(th.value) * expected_weapon_damage(au.weapons[atk.weapon_idx].kind)
+            expected_unit_weapon_damage(au, atk.weapon_idx, th.value)
         } else {
             0.0
         };
@@ -1358,7 +1380,7 @@ fn choose_firing_path_princess(
         let mut twist_entries: Vec<(Option<usize>, usize)> = Vec::new();
         for &kid_idx in &tree.valid_children(su_group, 0) {
             if tree.action_type[kid_idx] == SubActionType::EndOrHoldFire as u8 {
-                let hold_bonus = if base_heat - heat_cap >= 10.0 {
+                let hold_bonus = if u.unit_class.is_mek() && base_heat - heat_cap >= 10.0 {
                     1.6
                 } else {
                     0.1
@@ -1841,43 +1863,64 @@ fn choose_movement_path_legacy(
 
     let mut refined: Vec<(f32, Vec<usize>)> = Vec::with_capacity(leaves.len());
     for leaf in leaves {
-        let mut sim_u = state.units[leaf.unit_idx].clone();
+        let orig_u = &state.units[leaf.unit_idx];
+        let mut sim_u = orig_u.clone();
+        let facing_delta = orig_u.facing.signed_diff(leaf.final_facing);
         sim_u.pos = leaf.dest;
         sim_u.facing = leaf.final_facing;
-        sim_u.secondary_facing = leaf.final_facing;
+        sim_u.secondary_facing = if sim_u.unit_class == UnitClass::Vehicle && sim_u.turret_locked {
+            orig_u.secondary_facing.rotate(facing_delta)
+        } else {
+            leaf.final_facing
+        };
         sim_u.moved_this_round = leaf.mode;
         sim_u.hexes_moved = leaf.hexes_moved;
-        sim_u.prone = leaf.ends_prone;
+        sim_u.prone = leaf.ends_prone && sim_u.unit_class.is_mek();
         let dest_water = state.board.get(leaf.dest).map(|h| h.water).unwrap_or(0);
-        sim_u.elevation = if dest_water > 0 {
-            -(dest_water as i32)
-        } else {
-            0
-        };
+        sim_u.elevation =
+            if sim_u.move_mode == GroundMoveMode::Hover || sim_u.unit_class == UnitClass::Infantry {
+                0
+            } else if dest_water > 0 {
+                -(dest_water as i32)
+            } else {
+                0
+            };
 
         let mut best_offense = 0.0f32;
         let mut incoming_threat = 0.0f32;
 
-        let twists: &[i8] = if sim_u.prone { &[0] } else { &[-1, 0, 1] };
+        let twists = sim_u.valid_twists();
+        let can_twist = sim_u.can_change_secondary_facing();
+        let base_sec_facing = sim_u.secondary_facing;
+        let heat_budget = if sim_u.unit_class.is_mek() {
+            (sim_u.heat_capacity_with_water(&state.board) + 6
+                - sim_u.heat
+                - movement_heat(leaf.mode, leaf.hexes_moved))
+            .max(0)
+        } else {
+            i32::MAX / 2
+        };
         for &tw in twists {
-            sim_u.secondary_facing = sim_u.facing.rotate(tw);
+            if can_twist {
+                sim_u.secondary_facing = sim_u.facing.rotate(tw);
+            }
             for e in &enemies {
                 let prio = target_priority(e);
                 let mut dmg_sum = 0.0f32;
                 let mut heat_sum = 0i32;
-                let heat_budget = (sim_u.heat_capacity_with_water(&state.board) + 6
-                    - sim_u.heat
-                    - movement_heat(leaf.mode, leaf.hexes_moved))
-                .max(0);
                 for (wi, wm) in sim_u.weapons.iter().enumerate() {
                     if !sim_u.weapon_ready(wi) {
                         continue;
                     }
                     let th = calc_weapon_to_hit(&state.board, &sim_u, e, wi, false, false);
                     if th.is_valid() {
-                        let w_heat = wm.kind.spec().heat as i32;
+                        let w_heat = if sim_u.unit_class.is_mek() && wm.infantry_weapon.is_none() {
+                            wm.kind.spec().heat as i32
+                        } else {
+                            0
+                        };
                         if heat_sum + w_heat <= heat_budget + 4 {
-                            dmg_sum += prob_2d6_gte(th.value) * expected_weapon_damage(wm.kind);
+                            dmg_sum += expected_unit_weapon_damage(&sim_u, wi, th.value);
                             heat_sum += w_heat;
                         }
                     }
@@ -1888,17 +1931,17 @@ fn choose_movement_path_legacy(
                 }
             }
         }
-        sim_u.secondary_facing = sim_u.facing;
+        sim_u.secondary_facing = base_sec_facing;
 
         for e in &enemies {
             let los = calculate_los(
                 &state.board,
                 e.pos,
                 e.elevation,
-                e.prone,
+                e.height() == 0,
                 sim_u.pos,
                 sim_u.elevation,
-                sim_u.prone,
+                sim_u.height() == 0,
             );
             if !los.can_see {
                 continue;
@@ -1909,13 +1952,13 @@ fn choose_movement_path_legacy(
                 1.0
             };
             let mut inc = 0.0f32;
-            for (wi, wm) in e.weapons.iter().enumerate() {
+            for (wi, _wm) in e.weapons.iter().enumerate() {
                 if !e.weapon_ready(wi) {
                     continue;
                 }
                 let th = calc_weapon_to_hit(&state.board, e, &sim_u, wi, false, false);
                 if th.is_valid() {
-                    inc += prob_2d6_gte(th.value) * expected_weapon_damage(wm.kind);
+                    inc += expected_unit_weapon_damage(e, wi, th.value);
                 }
             }
             incoming_threat += inc * rear_mult;
@@ -2373,6 +2416,77 @@ mod tests {
         assert!(
             p_wins >= 8,
             "Expected Princess profile to at least match Legacy in 2v2 mirrors, won {p_wins}/{matches}"
+        );
+    }
+
+    #[test]
+    fn test_bot_combined_arms_vehicle_heat_turret_hover_infantry() {
+        let base_v = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mm-data/data/mekfiles/vehicles/3039u/"
+        );
+        let base_i = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mm-data/data/mekfiles/infantry/TW/IS Platoons/"
+        );
+        let schrek_p = format!("{base_v}Schrek PPC Carrier.blk");
+        let pegasus_p = format!("{base_v}Pegasus Scout Hover Tank.blk");
+        let inf_p = format!("{base_i}Foot Platoon (Rifle).blk");
+        if !std::path::Path::new(&schrek_p).exists()
+            || !std::path::Path::new(&pegasus_p).exists()
+            || !std::path::Path::new(&inf_p).exists()
+        {
+            return;
+        }
+        let schrek_t = crate::blk::load_unit_template(&schrek_p).unwrap();
+        let pegasus_t = crate::blk::load_unit_template(&pegasus_p).unwrap();
+        let inf_t = crate::blk::load_unit_template(&inf_p).unwrap();
+
+        let mut board = Board::new_clear(16, 17);
+        // Put a depth-2 water lane in the middle to verify Hover stays at surface elevation 0
+        for y in 4..=12 {
+            board.get_mut(Coords::new(7, y)).unwrap().water = 2;
+        }
+        let cached = CachedBoardGraph::from_board(&board);
+
+        let mut rng = FastRng::from_seed(5151);
+        let mut state = GameState::new_combined_skirmish(
+            board,
+            "test_ca".to_string(),
+            &[(schrek_t.clone(), schrek_p.clone()), (pegasus_t, pegasus_p), (inf_t.clone(), inf_p.clone())],
+            &[(schrek_t, schrek_p), (inf_t, inf_p)],
+            15,
+            false,
+            false,
+            &mut rng,
+        );
+        // Verify bot runs 30 valid combined-arms steps cleanly without errors and Schrek fires PPCs
+        let mut schrek_fired_weapons = 0usize;
+        for _ in 0..45 {
+            if state.done {
+                break;
+            }
+            let (_, tree) = build_graph_and_action_tree(&state, &cached, state.active_player);
+            let path = choose_bot_action_path_with_profile(
+                &state,
+                &tree,
+                &mut rng,
+                0.0,
+                BotProfile::Princess,
+            );
+            let act = tree.decode_path(&path).unwrap();
+            if let crate::state::MacroAction::Fire { unit_id, ref weapon_targets, .. } = act {
+                if let Some(u) = state.unit_by_id(unit_id) {
+                    if u.short_name.contains("Schrek") {
+                        schrek_fired_weapons += weapon_targets.len();
+                    }
+                }
+            }
+            state.apply_macro_action(act, &mut rng).unwrap();
+        }
+        assert!(
+            schrek_fired_weapons > 0,
+            "Expected Schrek PPC Carrier to evaluate & fire its PPCs with zero-heat vehicle budget"
         );
     }
 }

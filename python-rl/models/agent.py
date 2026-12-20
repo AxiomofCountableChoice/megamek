@@ -322,7 +322,7 @@ class MegaMekAgent(nn.Module):
         return_top3: bool = False,
         return_cand_log_probs: bool = False,
         mu_step_log_probs=None,
-        entropy_clip_rho: float | None = 1.0,
+        entropy_clip_rho: float | None = None,
     ):
         """
         Fully vectorized Parallel Teacher-Forcing evaluation over a batched `HeteroData`:
@@ -330,14 +330,13 @@ class MegaMekAgent(nn.Module):
           2. Computes scalar Critic value predictions & 3-slot ActionMLP embeddings in ONE pass.
           3. Runs the 2-layer causal `nn.TransformerDecoder` ONCE in parallel for all `(B, max_len)` steps.
           4. Scores ALL valid masked candidates across ALL `(b, k)` steps in ONE fused bilinear
-             dot-product + ONE segmented `log_softmax` (zero per-step Python autograd loops or
-             CUDA syncs).
-          5. Computes Exact Macro-Action Entropy via Prefix Radon-Nikodym Change of Measure
-             (ARCHITECTURE.md §3.3):
-               `h_{b,m} = rho_bar_{<m} * (H_m + (log pi(a_{<m}) - sg[log pi(a_{<m})]) * sg[H_m])`
-             preserving exact non-negative forward nats while propagating both the pathwise
-             `grad H_m` and the score-function downstream subtree-entropy gradient `H_{>k}`
-             under behavior policy `mu` (`mu_step_log_probs`, or on-policy `rho_bar=1` if `None`).
+             dot-product + ONE segmented `log_softmax` using precomputed CPU candidate buffers from
+             `collate_rust_obs_batch` (zero GPU->CPU->GPU ping-pong!).
+          5. Computes Exact Unclipped Prefix Radon–Nikodym Macro-Action Entropy (ARCHITECTURE.md §3.3):
+               `h_{b,m} = rho_{<m} * (H_m + (log pi(a_{<m}) - sg[log pi(a_{<m})]) * sg[H_m])`
+             preserving exact non-negative forward nats while propagating both pathwise `grad H_m`
+             and the score-function downstream subtree-entropy gradient `H_{>k}` without `1.0`
+             clipping bias (optional `entropy_clip_rho` tail cap if explicitly requested).
         Returns:
           `(pi_log_prob_total, entropy_total, v_pred, correct_total, steps_total, *[optional])`.
         """
@@ -390,172 +389,181 @@ class MegaMekAgent(nn.Module):
         if total_a == 0:
             return _pack_ret()
 
-        # Pull lightweight integer topology arrays to CPU ONCE (zero inner-loop CUDA syncs)
-        act_store = batch["action"]
-        p_all = act_store.parent_idx.detach().cpu().numpy()
-        np_all = act_store.next_parent_idx.detach().cpu().numpy()
-        lps_t = getattr(act_store, "is_last_primary_slot", None)
-        lps_all = lps_t.detach().cpu().numpy() if lps_t is not None else None
-        hpt_t = getattr(act_store, "hits_primary_target", None)
-        hpt_all = hpt_t.detach().cpu().numpy() if hpt_t is not None else None
-        whd_t = getattr(act_store, "weapon_heat_delta", None)
-        whd_all = whd_t.detach().cpu().numpy() if whd_t is not None else None
-        sui_t = getattr(act_store, "source_unit_idx", None)
-        sui_all = sui_t.detach().cpu().numpy() if sui_t is not None else None
-        has_heat = whd_all is not None
+        # Fast path: consume CPU-precomputed flat ActionTree plan directly on GPU (zero GPU->CPU syncs!)
+        precomputed_cand_global = getattr(batch, "eval_cand_global", None)
+        if precomputed_cand_global is not None and precomputed_cand_global.numel() > 0:
+            max_len = int(getattr(batch, "eval_max_len", 1))
+            step_b_t = batch.eval_step_b.to(device=device, non_blocking=True)
+            step_k_t = batch.eval_step_k.to(device=device, non_blocking=True)
+            target_pos_t = batch.eval_target_pos.to(device=device, non_blocking=True)
+            cand_global_t = precomputed_cand_global.to(device=device, non_blocking=True)
+            cand_step_t = batch.eval_cand_step.to(device=device, non_blocking=True)
+            steps_total = batch.eval_steps_per_b.to(device=device, non_blocking=True)
+            random_correct_total = batch.eval_rand_corr_per_b.to(device=device, non_blocking=True)
+            num_steps_tot = int(step_b_t.size(0))
 
-        unit_x_all = batch["unit"].x
-        total_u = unit_x_all.size(0)
-        unit_heat_np = (
-            unit_x_all[:, 7:9].detach().cpu().numpy()
-            if (has_heat and total_u > 0 and unit_x_all.size(1) >= 9)
-            else None
-        )
-
-        act_ptr = self._extract_ptr_cpu(act_store, batch_size, total_a)
-        unit_ptr = self._extract_ptr_cpu(batch["unit"], batch_size, total_u)
-        y_seq_np = y_seq_concat.detach().cpu().numpy()
-        if y_lens is not None:
-            y_lens_np = y_lens.detach().cpu().numpy()
+            if max_len > 1:
+                hist_idx_t = batch.eval_hist_global.to(device=device, non_blocking=True)
+                hist_padded = e_actions_batched[hist_idx_t]
+                heat_t = batch.eval_heat_feats.to(device=device, non_blocking=True)
+                tgt_kpm_t = batch.eval_tgt_kpm.to(device=device, non_blocking=True)
+                all_states = self.actor_pointer.decode_all_steps(
+                    memory=memory,
+                    history_embeddings=hist_padded,
+                    heat_feats=heat_t,
+                    tgt_key_padding_mask=tgt_kpm_t,
+                )
+            else:
+                all_states = self.actor_pointer.decode_all_steps(memory=memory)
         else:
-            y_lens_np = np.array([y_seq_np.shape[0]] + [0] * (batch_size - 1), dtype=np.int64)
+            # Fallback path for single graphs or `Batch.from_data_list` without precomputed plan
+            act_store = batch["action"]
+            p_all = act_store.parent_idx.detach().cpu().numpy()
+            np_all = act_store.next_parent_idx.detach().cpu().numpy()
+            lps_t = getattr(act_store, "is_last_primary_slot", None)
+            lps_all = lps_t.detach().cpu().numpy() if lps_t is not None else None
+            hpt_t = getattr(act_store, "hits_primary_target", None)
+            hpt_all = hpt_t.detach().cpu().numpy() if hpt_t is not None else None
+            whd_t = getattr(act_store, "weapon_heat_delta", None)
+            whd_all = whd_t.detach().cpu().numpy() if whd_t is not None else None
+            sui_t = getattr(act_store, "source_unit_idx", None)
+            sui_all = sui_t.detach().cpu().numpy() if sui_t is not None else None
+            has_heat = whd_all is not None
 
-        seqs_per_b: list[list[int]] = []
-        y_off = 0
-        for b in range(batch_size):
-            yl = int(y_lens_np[b])
-            seqs_per_b.append(y_seq_np[y_off : y_off + yl].tolist() if yl > 0 else [])
-            y_off += yl
+            unit_x_all = batch["unit"].x
+            total_u = unit_x_all.size(0)
+            unit_heat_np = (
+                unit_x_all[:, 7:9].detach().cpu().numpy()
+                if (has_heat and total_u > 0 and unit_x_all.size(1) >= 9)
+                else None
+            )
 
-        max_len = max((len(s) for s in seqs_per_b), default=0)
-        if max_len == 0:
-            return _pack_ret()
+            act_ptr = self._extract_ptr_cpu(act_store, batch_size, total_a)
+            unit_ptr = self._extract_ptr_cpu(batch["unit"], batch_size, total_u)
+            y_seq_np = y_seq_concat.detach().cpu().numpy()
+            if y_lens is not None:
+                y_lens_np = y_lens.detach().cpu().numpy()
+            else:
+                y_lens_np = np.array([y_seq_np.shape[0]] + [0] * (batch_size - 1), dtype=np.int64)
 
-        # 1. Build padded history gather indices & dynamic heat features on CPU -> single H2D
-        hist_len = max_len - 1
-        if hist_len > 0:
-            hist_global_np = np.zeros((batch_size, hist_len), dtype=np.int64)
-            heat_np = np.zeros((batch_size, hist_len, 2), dtype=np.float32) if has_heat else None
-            tgt_kpm_np = np.ones((batch_size, max_len), dtype=np.bool_)
-            tgt_kpm_np[:, 0] = False
+            seqs_per_b: list[list[int]] = []
+            y_off = 0
+            for b in range(batch_size):
+                yl = int(y_lens_np[b])
+                seqs_per_b.append(y_seq_np[y_off : y_off + yl].tolist() if yl > 0 else [])
+                y_off += yl
 
-            for b, seq_b in enumerate(seqs_per_b):
-                yl = len(seq_b)
-                if yl <= 1:
-                    continue
-                a_start = int(act_ptr[b])
-                for k in range(yl - 1):
-                    hist_global_np[b, k] = a_start + seq_b[k]
-                tgt_kpm_np[b, 1:yl] = False
+            max_len = max((len(s) for s in seqs_per_b), default=0)
+            if max_len == 0:
+                return _pack_ret()
 
-                if has_heat:
-                    uh_norm, cap_norm = 0.0, 0.0
-                    if sui_all is not None and unit_heat_np is not None:
-                        u_start, u_end = int(unit_ptr[b]), int(unit_ptr[b + 1])
-                        src_u = int(sui_all[a_start + seq_b[0]])
-                        if 0 <= src_u < (u_end - u_start):
-                            uh_norm = float(unit_heat_np[u_start + src_u, 0])
-                            cap_norm = float(unit_heat_np[u_start + src_u, 1])
-                    committed = 0.0
+            hist_len = max_len - 1
+            if hist_len > 0:
+                hist_global_np = np.zeros((batch_size, hist_len), dtype=np.int64)
+                heat_np = np.zeros((batch_size, hist_len, 2), dtype=np.float32) if has_heat else None
+                tgt_kpm_np = np.ones((batch_size, max_len), dtype=np.bool_)
+                tgt_kpm_np[:, 0] = False
+
+                for b, seq_b in enumerate(seqs_per_b):
+                    yl = len(seq_b)
+                    if yl <= 1:
+                        continue
+                    a_start = int(act_ptr[b])
                     for k in range(yl - 1):
-                        committed += float(whd_all[a_start + seq_b[k]])
-                        c_norm = committed / 30.0
-                        heat_np[b, k, 0] = c_norm
-                        heat_np[b, k, 1] = uh_norm + c_norm - cap_norm
+                        hist_global_np[b, k] = a_start + seq_b[k]
+                    tgt_kpm_np[b, 1:yl] = False
 
-            hist_idx_t = torch.from_numpy(hist_global_np).to(device=device, non_blocking=True)
-            hist_padded = e_actions_batched[hist_idx_t]  # (B, hist_len, d)
-            heat_t = (
-                torch.from_numpy(heat_np).to(device=device, non_blocking=True)
-                if heat_np is not None
-                else None
+                    if has_heat:
+                        uh_norm, cap_norm = 0.0, 0.0
+                        if sui_all is not None and unit_heat_np is not None:
+                            u_start, u_end = int(unit_ptr[b]), int(unit_ptr[b + 1])
+                            src_u = int(sui_all[a_start + seq_b[0]])
+                            if 0 <= src_u < (u_end - u_start):
+                                uh_norm = float(unit_heat_np[u_start + src_u, 0])
+                                cap_norm = float(unit_heat_np[u_start + src_u, 1])
+                        committed = 0.0
+                        for k in range(yl - 1):
+                            committed += float(whd_all[a_start + seq_b[k]])
+                            c_norm = committed / 30.0
+                            heat_np[b, k, 0] = c_norm
+                            heat_np[b, k, 1] = uh_norm + c_norm - cap_norm
+
+                hist_idx_t = torch.from_numpy(hist_global_np).to(device=device, non_blocking=True)
+                hist_padded = e_actions_batched[hist_idx_t]
+                heat_t = (
+                    torch.from_numpy(heat_np).to(device=device, non_blocking=True)
+                    if heat_np is not None
+                    else None
+                )
+                tgt_kpm_t = torch.from_numpy(tgt_kpm_np).to(device=device, non_blocking=True)
+
+                all_states = self.actor_pointer.decode_all_steps(
+                    memory=memory,
+                    history_embeddings=hist_padded,
+                    heat_feats=heat_t,
+                    tgt_key_padding_mask=tgt_kpm_t,
+                )
+            else:
+                all_states = self.actor_pointer.decode_all_steps(memory=memory)
+
+            step_b_list: list[int] = []
+            step_k_list: list[int] = []
+            target_cand_pos_list: list[int] = []
+            cand_global_parts: list[np.ndarray] = []
+            cand_step_parts: list[np.ndarray] = []
+            rand_corr_np = np.zeros(batch_size, dtype=np.float32)
+            steps_np = np.zeros(batch_size, dtype=np.float32)
+
+            cand_cursor = 0
+            for b, seq_b in enumerate(seqs_per_b):
+                if not seq_b:
+                    continue
+                a_start, a_end = int(act_ptr[b]), int(act_ptr[b + 1])
+                p_b = p_all[a_start:a_end]
+                np_b = np_all[a_start:a_end]
+                lps_b = lps_all[a_start:a_end] if lps_all is not None else None
+                hpt_b = hpt_all[a_start:a_end] if hpt_all is not None else None
+
+                chosen_prefix: list[int] = []
+                for k, target_idx in enumerate(seq_b):
+                    cands = self._valid_cands_cpu(p_b, np_b, lps_b, hpt_b, chosen_prefix)
+                    if cands.size == 0:
+                        break
+                    matches = np.flatnonzero(cands == target_idx)
+                    if matches.size == 0:
+                        break
+                    rel_idx = int(matches[0])
+                    step_id = len(step_b_list)
+                    n_c = int(cands.size)
+
+                    step_b_list.append(b)
+                    step_k_list.append(k)
+                    target_cand_pos_list.append(cand_cursor + rel_idx)
+                    cand_global_parts.append(cands + a_start)
+                    cand_step_parts.append(np.full(n_c, step_id, dtype=np.int64))
+
+                    rand_corr_np[b] += 1.0 / n_c
+                    steps_np[b] += 1.0
+                    cand_cursor += n_c
+                    chosen_prefix.append(target_idx)
+
+            num_steps_tot = len(step_b_list)
+            if num_steps_tot == 0:
+                return _pack_ret()
+
+            step_b_t = torch.tensor(step_b_list, dtype=torch.long, device=device)
+            step_k_t = torch.tensor(step_k_list, dtype=torch.long, device=device)
+            target_pos_t = torch.tensor(target_cand_pos_list, dtype=torch.long, device=device)
+            cand_global_t = torch.from_numpy(np.concatenate(cand_global_parts)).to(
+                device=device, non_blocking=True
             )
-            tgt_kpm_t = torch.from_numpy(tgt_kpm_np).to(device=device, non_blocking=True)
-
-            all_states = self.actor_pointer.decode_all_steps(
-                memory=memory,
-                history_embeddings=hist_padded,
-                heat_feats=heat_t,
-                tgt_key_padding_mask=tgt_kpm_t,
-            )  # (B, max_len, d)
-        else:
-            all_states = self.actor_pointer.decode_all_steps(memory=memory)  # (B, 1, d)
-
-        # 2. Precompute flat valid-candidate segments across ALL (b, k) steps on CPU
-        step_b_list: list[int] = []
-        step_k_list: list[int] = []
-        target_cand_pos_list: list[int] = []
-        cand_global_parts: list[np.ndarray] = []
-        cand_step_parts: list[np.ndarray] = []
-        step_cand_bounds: list[tuple[int, int, int, int]] = []  # (b, start, end, rel_target)
-        mu_prefix_list: list[float] = []
-        has_mu_pref_list: list[bool] = []
-        rand_corr_np = np.zeros(batch_size, dtype=np.float32)
-        steps_np = np.zeros(batch_size, dtype=np.float32)
-
-        cand_cursor = 0
-        for b, seq_b in enumerate(seqs_per_b):
-            if not seq_b:
-                continue
-            a_start, a_end = int(act_ptr[b]), int(act_ptr[b + 1])
-            p_b = p_all[a_start:a_end]
-            np_b = np_all[a_start:a_end]
-            lps_b = lps_all[a_start:a_end] if lps_all is not None else None
-            hpt_b = hpt_all[a_start:a_end] if hpt_all is not None else None
-            mu_b = (
-                mu_step_log_probs[b]
-                if (mu_step_log_probs is not None and b < len(mu_step_log_probs))
-                else None
+            cand_step_t = torch.from_numpy(np.concatenate(cand_step_parts)).to(
+                device=device, non_blocking=True
             )
-            valid_mu_b = mu_b is not None and len(mu_b) >= len(seq_b)
-            mu_pref_acc = 0.0
+            steps_total = torch.from_numpy(steps_np).to(device=device, non_blocking=True)
+            random_correct_total = torch.from_numpy(rand_corr_np).to(device=device, non_blocking=True)
 
-            chosen_prefix: list[int] = []
-            for k, target_idx in enumerate(seq_b):
-                cands = self._valid_cands_cpu(p_b, np_b, lps_b, hpt_b, chosen_prefix)
-                if cands.size == 0:
-                    break
-                matches = np.flatnonzero(cands == target_idx)
-                if matches.size == 0:
-                    break
-                rel_idx = int(matches[0])
-                step_id = len(step_b_list)
-                n_c = int(cands.size)
-
-                step_b_list.append(b)
-                step_k_list.append(k)
-                target_cand_pos_list.append(cand_cursor + rel_idx)
-                cand_global_parts.append(cands + a_start)
-                cand_step_parts.append(np.full(n_c, step_id, dtype=np.int64))
-                step_cand_bounds.append((b, cand_cursor, cand_cursor + n_c, rel_idx))
-                if valid_mu_b:
-                    mu_prefix_list.append(mu_pref_acc)
-                    has_mu_pref_list.append(True)
-                    mu_pref_acc += float(mu_b[k])
-                else:
-                    mu_prefix_list.append(0.0)
-                    has_mu_pref_list.append(False)
-
-                rand_corr_np[b] += 1.0 / n_c
-                steps_np[b] += 1.0
-                cand_cursor += n_c
-                chosen_prefix.append(target_idx)
-
-        num_steps_tot = len(step_b_list)
-        if num_steps_tot == 0:
-            return _pack_ret()
-
-        # 3. Single fused GPU bilinear scoring + exact float32 segmented log_softmax
-        step_b_t = torch.tensor(step_b_list, dtype=torch.long, device=device)
-        step_k_t = torch.tensor(step_k_list, dtype=torch.long, device=device)
-        target_pos_t = torch.tensor(target_cand_pos_list, dtype=torch.long, device=device)
-        cand_global_t = torch.from_numpy(np.concatenate(cand_global_parts)).to(
-            device=device, non_blocking=True
-        )
-        cand_step_t = torch.from_numpy(np.concatenate(cand_step_parts)).to(
-            device=device, non_blocking=True
-        )
-
+        # Single fused GPU bilinear scoring + exact float32 segmented log_softmax
         step_states = all_states[step_b_t, step_k_t]  # (S_tot, d)
         step_q = torch.matmul(step_states, self.actor_pointer.W_pointer) / math.sqrt(self.hidden_dim)
         all_logits = (step_q[cand_step_t] * e_actions_batched[cand_global_t]).sum(dim=-1).float()
@@ -580,7 +588,7 @@ class MegaMekAgent(nn.Module):
         step_entropy = torch.zeros((num_steps_tot,), device=device, dtype=torch.float32)
         step_entropy = step_entropy.scatter_add(0, cand_step_t, -(probs * log_probs))
 
-        # Exact exclusive prefix log pi(a_{b,<m} | g_b) via out-of-place 2D cumsum (zero cross-graph cancellation)
+        # Exact exclusive prefix log pi(a_{b,<m} | g_b) via out-of-place 2D cumsum
         step_lp_2d = torch.zeros((batch_size, max_len), device=device, dtype=torch.float32).index_put(
             (step_b_t, step_k_t), step_target_lp
         )
@@ -596,11 +604,26 @@ class MegaMekAgent(nn.Module):
             pi_prefix_2d = torch.zeros((batch_size, 1), device=device, dtype=torch.float32)
         pi_prefix_lp = pi_prefix_2d[step_b_t, step_k_t]
 
-        # Prefix Radon-Nikodym change of measure rho_bar_{<m} = min(rho_bar, pi(a_{<m}) / mu(a_{<m}))
+        # Exact Prefix Radon–Nikodym ratio rho_{<m} = pi(a_{<m}) / mu(a_{<m})
+        # Unclipped by default under max_lag <= 1 for zero bias on variable-depth ActionTrees.
         if mu_step_log_probs is not None:
             with torch.no_grad():
-                mu_prefix_t = torch.tensor(mu_prefix_list, dtype=torch.float32, device=device)
-                has_mu_pref_t = torch.tensor(has_mu_pref_list, dtype=torch.bool, device=device)
+                mu_pref_2d_np = np.zeros((batch_size, max_len), dtype=np.float32)
+                has_mu_2d_np = np.zeros((batch_size, max_len), dtype=np.bool_)
+                for b in range(min(batch_size, len(mu_step_log_probs))):
+                    mu_b = mu_step_log_probs[b]
+                    if mu_b is None or len(mu_b) == 0:
+                        continue
+                    acc = 0.0
+                    lim = min(max_len, len(mu_b))
+                    for k in range(lim):
+                        mu_pref_2d_np[b, k] = acc
+                        has_mu_2d_np[b, k] = True
+                        acc += float(mu_b[k])
+                mu_pref_2d = torch.from_numpy(mu_pref_2d_np).to(device=device, non_blocking=True)
+                has_mu_2d = torch.from_numpy(has_mu_2d_np).to(device=device, non_blocking=True)
+                mu_prefix_t = mu_pref_2d[step_b_t, step_k_t]
+                has_mu_pref_t = has_mu_2d[step_b_t, step_k_t]
                 log_rho_prefix = torch.where(
                     has_mu_pref_t,
                     torch.clamp(pi_prefix_lp.detach() - mu_prefix_t, -20.0, 20.0),
@@ -614,36 +637,33 @@ class MegaMekAgent(nn.Module):
         else:
             rho_bar_prefix = torch.ones_like(step_entropy)
 
-        # Forward value: rho_bar_{<m} * H_m >= 0; Backward grad: rho_bar_{<m} * (grad H_m + grad log pi(a_{<m}) * H_m)
+        # Forward value: rho_{<m} * H_m >= 0; Backward grad: rho_{<m} * (grad H_m + grad log pi(a_{<m}) * H_m)
         step_entropy_rn = rho_bar_prefix * (
             step_entropy + (pi_prefix_lp - pi_prefix_lp.detach()) * step_entropy.detach()
         )
         entropy_total = entropy_total.scatter_add(0, step_b_t, step_entropy_rn)
 
         if return_per_step_log_probs:
-            for s_id, b_idx in enumerate(step_b_list):
+            sb_cpu = step_b_t.detach().cpu().tolist()
+            for s_id, b_idx in enumerate(sb_cpu):
                 per_step_lps[b_idx].append(step_target_lp[s_id])
 
-        # Compute Top-1 (and optional Top-3) accuracy on CPU in ONE transfer
-        logits_cpu = all_logits.detach().cpu().numpy()
-        corr1_np = np.zeros(batch_size, dtype=np.float32)
-        corr3_np = np.zeros(batch_size, dtype=np.float32)
-        for b_idx, c_s, c_e, rel_idx in step_cand_bounds:
-            seg = logits_cpu[c_s:c_e]
-            if int(np.argmax(seg)) == rel_idx:
-                corr1_np[b_idx] += 1.0
+        # Pure-GPU Top-1 (and optional Top-3) accuracy (zero GPU->CPU sync!)
+        with torch.no_grad():
+            target_logit_per_cand = all_logits[target_pos_t][cand_step_t]
+            cand_pos_arange = torch.arange(all_logits.size(0), device=device, dtype=torch.long)
+            target_pos_per_cand = target_pos_t[cand_step_t]
+            # Exact argmax tie-breaking: count candidates strictly higher, or tied with smaller index
+            better_mask = (
+                (all_logits > target_logit_per_cand)
+                | ((all_logits == target_logit_per_cand) & (cand_pos_arange < target_pos_per_cand))
+            ).to(torch.int32)
+            num_better = torch.zeros((num_steps_tot,), device=device, dtype=torch.int32).scatter_add(
+                0, cand_step_t, better_mask
+            )
+            correct_total = correct_total.scatter_add(0, step_b_t, (num_better == 0).float())
             if return_top3:
-                if seg.size <= 3:
-                    corr3_np[b_idx] += 1.0
-                else:
-                    top3_idx = np.argpartition(seg, -3)[-3:]
-                    if rel_idx in top3_idx:
-                        corr3_np[b_idx] += 1.0
-
-        correct_total = torch.from_numpy(corr1_np).to(device=device)
-        top3_total = torch.from_numpy(corr3_np).to(device=device)
-        steps_total = torch.from_numpy(steps_np).to(device=device)
-        random_correct_total = torch.from_numpy(rand_corr_np).to(device=device)
+                top3_total = top3_total.scatter_add(0, step_b_t, (num_better < 3).float())
 
         return _pack_ret()
 

@@ -253,6 +253,11 @@ impl Board {
     /// For any even-width board (`width % 2 == 0`), `x -> W - 1 - x` flips column parity
     /// simultaneously with North/South inversion, forming an exact odd-q hex-lattice automorphism.
     pub fn rotated_180(&self) -> Self {
+        assert!(
+            self.width % 2 == 0,
+            "Board::rotated_180() requires even board width (got {}) to preserve odd-q hex adjacency",
+            self.width
+        );
         let w = self.width as usize;
         let h = self.height as usize;
         let mut hexes = vec![Hex::default(); w * h];
@@ -561,4 +566,48 @@ pub fn hit_side(target_pos: Coords, target_facing: Facing, attacker_pos: Coords)
     let fa = (coords_degree(target_pos, attacker_pos) + ((6 - target_facing.as_u8() as i32) * 60))
         % 360;
     hit_side_from_angle(fa, 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rotated_180_is_exact_odd_q_automorphism() {
+        let mut b = Board::new_clear(16, 17);
+        b.get_mut(Coords::new(3, 5)).unwrap().woods = 2;
+        b.get_mut(Coords::new(4, 5)).unwrap().elev = 3;
+        b.get_mut(Coords::new(10, 12)).unwrap().road = true;
+        b.get_mut(Coords::new(10, 12)).unwrap().road_exits = 0b000101;
+
+        let rb = b.rotated_180();
+        let rrb = rb.rotated_180();
+        assert_eq!(rrb.width, b.width);
+        assert_eq!(rrb.height, b.height);
+        for y in 0..b.height as i16 {
+            for x in 0..b.width as i16 {
+                let c = Coords::new(x, y);
+                let rc = Coords::new(b.width as i16 - 1 - x, b.height as i16 - 1 - y);
+                assert_eq!(rrb.get(c).unwrap().woods, b.get(c).unwrap().woods);
+                assert_eq!(rrb.get(c).unwrap().elev, b.get(c).unwrap().elev);
+                assert_eq!(rrb.get(c).unwrap().road_exits, b.get(c).unwrap().road_exits);
+                for dir in 0..6u8 {
+                    let nb = coords_translate(c, dir, 1);
+                    let r_nb = coords_translate(rc, (dir + 3) % 6, 1);
+                    assert_eq!(b.contains(nb), rb.contains(r_nb));
+                    if b.contains(nb) {
+                        assert_eq!(r_nb.x, b.width as i16 - 1 - nb.x);
+                        assert_eq!(r_nb.y, b.height as i16 - 1 - nb.y);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "requires even board width")]
+    fn test_rotated_180_rejects_odd_width() {
+        let b = Board::new_clear(15, 17);
+        let _ = b.rotated_180();
+    }
 }

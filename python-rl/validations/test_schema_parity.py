@@ -633,7 +633,7 @@ def test_oracle_tensor_parity_scenarios(oracle: OracleClient, parity_assets: Dic
         g_java, g_rust, _, _ = _extract_java_and_rust_graphs(oracle, scen)
         assert_graphs_parity(g_java, g_rust, label=name, atol=1e-6)
         assert g_java["hex"].x.shape[1] == 16
-        assert g_java["unit"].x.shape[1] == 99
+        assert g_java["unit"].x.shape[1] == 100
         assert g_java["weapon"].x.shape[1] == 23
         assert g_java.global_context.shape == (1, 12)
         assert g_java["action"].x.shape[1] == 18
@@ -747,7 +747,7 @@ def test_combined_arms_tank_and_infantry_encoding(oracle: OracleClient, parity_a
 
         ux = g_java["unit"].x
         wx = g_java["weapon"].x
-        assert ux.shape == (6, 99)
+        assert ux.shape == (6, 100)
         assert wx.shape[1] == 23
         assert torch.isfinite(ux).all() and torch.isfinite(wx).all()
         assert torch.isfinite(g_java["hex"].x).all() and torch.isfinite(g_java["action"].x).all()

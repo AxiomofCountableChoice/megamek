@@ -289,10 +289,16 @@ impl BattleTechEnv {
         ))
     }
 
-    #[pyo3(signature = (bv_weight, kill_weight=0.0))]
-    fn set_shaping_weights(&mut self, bv_weight: f32, kill_weight: f32) {
+    #[pyo3(signature = (bv_weight, kill_weight=0.0, gamma=0.996))]
+    fn set_shaping_weights(&mut self, bv_weight: f32, kill_weight: f32, gamma: f32) {
         self.state.bv_weight = bv_weight;
         self.state.kill_weight = kill_weight;
+        self.state.shaping_gamma = gamma;
+        // Initialize prev_potential at episode start (turn 0); preserve mid-episode for exact
+        // Devlin–Kudenko dynamic PBRS telescoping.
+        if self.state.turn_counter == 0 {
+            self.state.prev_potential = self.state.shaping_potential();
+        }
     }
 
     fn step_action_path<'py>(
@@ -347,6 +353,8 @@ struct EnvWorker {
     cur_tree: ActionTree,
     episodes_completed: usize,
     bot_personality: PrincessPersonality,
+    /// Policy-side potential `Phi_t(s_t)` at the previous policy-turn boundary for exact RL-step PBRS
+    last_policy_phi: f32,
     /// In-memory mid-game PSI snapshot ring buffer `(board_idx, GameState)`
     psi_pool: Vec<(usize, GameState)>,
     psi_cursor: usize,
@@ -362,6 +370,7 @@ pub struct VecBattleTechEnv {
     max_rounds: u16,
     bv_weight: f32,
     kill_weight: f32,
+    shaping_gamma: f32,
     psi_prob: f32,
     psi_max_pool: usize,
     bot_profile: BotProfile,
@@ -514,6 +523,7 @@ impl VecBattleTechEnv {
         max_rounds: u16,
         bv_weight: f32,
         kill_weight: f32,
+        shaping_gamma: f32,
         psi_prob: f32,
         bot_profile: BotProfile,
         use_deployment: bool,
@@ -536,6 +546,8 @@ impl VecBattleTechEnv {
             worker.state = snap.clone();
             worker.state.bv_weight = bv_weight;
             worker.state.kill_weight = kill_weight;
+            worker.state.shaping_gamma = shaping_gamma;
+            worker.state.prev_potential = worker.state.shaping_potential();
             let b_arc = &boards[*bi];
             let (g, t) =
                 build_graph_and_action_tree(&worker.state, &b_arc.2, worker.state.active_player);
@@ -571,6 +583,8 @@ impl VecBattleTechEnv {
         );
         worker.state.bv_weight = bv_weight;
         worker.state.kill_weight = kill_weight;
+        worker.state.shaping_gamma = shaping_gamma;
+        worker.state.prev_potential = worker.state.shaping_potential();
         let (g, t) =
             build_graph_and_action_tree(&worker.state, &b_arc.2, worker.state.active_player);
         worker.cur_graph = g;
@@ -743,6 +757,7 @@ impl VecBattleTechEnv {
                     cur_tree,
                     episodes_completed: 0,
                     bot_personality: PrincessPersonality::default_balanced(),
+                    last_policy_phi: 0.0,
                     psi_pool: Vec::new(),
                     psi_cursor: 0,
                 }
@@ -757,6 +772,7 @@ impl VecBattleTechEnv {
             max_rounds,
             bv_weight: 0.25,
             kill_weight: 0.0,
+            shaping_gamma: 0.996,
             psi_prob: 0.0,
             psi_max_pool: 0,
             bot_profile: BotProfile::Princess,
@@ -783,14 +799,31 @@ impl VecBattleTechEnv {
         self.workers.iter().map(|w| w.state.active_player).collect()
     }
 
-    #[pyo3(signature = (bv_weight, kill_weight=0.0))]
-    fn set_shaping_weights(&mut self, bv_weight: f32, kill_weight: f32) {
+    #[pyo3(signature = (bv_weight, kill_weight=0.0, gamma=0.996))]
+    fn set_shaping_weights(&mut self, bv_weight: f32, kill_weight: f32, gamma: f32) {
         self.bv_weight = bv_weight;
         self.kill_weight = kill_weight;
+        self.shaping_gamma = gamma;
         for w in &mut self.workers {
             w.state.bv_weight = bv_weight;
             w.state.kill_weight = kill_weight;
+            w.state.shaping_gamma = gamma;
+            // Preserve `last_policy_phi` & `prev_potential` mid-episode for exact Devlin–Kudenko dynamic PBRS!
+            if w.state.turn_counter == 0 {
+                w.state.prev_potential = w.state.shaping_potential();
+            }
         }
+    }
+
+    fn worker_potentials(&self, policy_sides: Vec<u8>) -> Vec<f32> {
+        self.workers
+            .iter()
+            .zip(policy_sides.iter())
+            .map(|(w, &pside)| {
+                let sign = if pside == 0 { 1.0 } else { -1.0 };
+                sign * w.state.shaping_potential()
+            })
+            .collect()
     }
 
     #[pyo3(signature = (psi_prob, max_pool=64))]
@@ -826,6 +859,7 @@ impl VecBattleTechEnv {
         let max_rounds = self.max_rounds;
         let bv_weight = self.bv_weight;
         let kill_weight = self.kill_weight;
+        let shaping_gamma = self.shaping_gamma;
         let psi_prob = self.psi_prob;
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
@@ -834,8 +868,9 @@ impl VecBattleTechEnv {
             self.workers.par_iter_mut().for_each(|w| {
                 Self::reset_worker(
                     w, boards, mechs, team_sizes, max_rounds, bv_weight, kill_weight,
-                    psi_prob, bot_profile, use_dep, force_mix,
+                    shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
                 );
+                w.last_policy_phi = w.state.shaping_potential();
             });
         });
         let out = PyList::empty(py);
@@ -909,6 +944,7 @@ impl VecBattleTechEnv {
         let max_rounds = self.max_rounds;
         let bv_weight = self.bv_weight;
         let kill_weight = self.kill_weight;
+        let shaping_gamma = self.shaping_gamma;
         let psi_prob = self.psi_prob;
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
@@ -919,13 +955,15 @@ impl VecBattleTechEnv {
                 .par_iter_mut()
                 .zip(policy_sides.par_iter())
                 .map(|(w, &pside)| {
+                    let sign = if pside == 0 { 1.0f32 } else { -1.0f32 };
                     loop {
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                            kill_weight, psi_prob, bot_profile, use_dep, force_mix,
+                            kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
                         );
                         Self::advance_bot_turns(w, boards, pside, bot_temperature, bot_profile)?;
                         if !w.state.done {
+                            w.last_policy_phi = sign * w.state.shaping_potential();
                             break;
                         }
                     }
@@ -976,6 +1014,7 @@ impl VecBattleTechEnv {
         let max_rounds = self.max_rounds;
         let bv_weight = self.bv_weight;
         let kill_weight = self.kill_weight;
+        let shaping_gamma = self.shaping_gamma;
         let psi_prob = self.psi_prob;
         let psi_max_pool = self.psi_max_pool;
         let bot_profile = self.bot_profile;
@@ -988,9 +1027,10 @@ impl VecBattleTechEnv {
                 .zip(policy_paths.par_iter())
                 .zip(policy_sides.par_iter())
                 .map(|((w, path), &pside)| {
+                    let sign = if pside == 0 { 1.0f32 } else { -1.0f32 };
+                    let phi_prev = w.last_policy_phi;
                     let action = w.cur_tree.decode_path(path)?;
                     let out = w.state.apply_macro_action(action, &mut w.rng)?;
-                    let mut total_r = out.rewards[pside as usize];
                     let mut done = out.done;
                     let mut winner = out.winner;
 
@@ -1006,24 +1046,30 @@ impl VecBattleTechEnv {
                         w.cur_tree = t;
 
                         // Advance all intervening bot opponent turns inside rayon
-                        let bot_r = Self::advance_bot_turns(
+                        let _ = Self::advance_bot_turns(
                             w,
                             boards,
                             pside,
                             bot_temperature,
                             bot_profile,
                         )?;
-                        total_r += bot_r;
                         done = w.state.done;
                         winner = w.state.winner;
                     }
+
+                    // Exact RL-step-boundary Ng–Harada–Russell / Devlin–Kudenko PBRS:
+                    // `r_t = r_term + (gamma * Phi_{t+1}(s_{t+1}) - Phi_t(s_t))` with `Phi(s_term) == 0.0`,
+                    // telescoping identically across variable intervening bot turns and dynamic weight annealing!
+                    let r_term = sign * w.state.terminal_reward_p0();
+                    let phi_next = sign * w.state.shaping_potential();
+                    let total_r = r_term + (shaping_gamma * phi_next - phi_prev);
 
                     if done {
                         w.episodes_completed += 1;
                         loop {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                                kill_weight, psi_prob, bot_profile, use_dep, force_mix,
+                                kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
                             );
                             Self::advance_bot_turns(
                                 w,
@@ -1033,9 +1079,12 @@ impl VecBattleTechEnv {
                                 bot_profile,
                             )?;
                             if !w.state.done {
+                                w.last_policy_phi = sign * w.state.shaping_potential();
                                 break;
                             }
                         }
+                    } else {
+                        w.last_policy_phi = phi_next;
                     }
                     Ok((total_r, done, winner))
                 })
@@ -1086,6 +1135,7 @@ impl VecBattleTechEnv {
         let max_rounds = self.max_rounds;
         let bv_weight = self.bv_weight;
         let kill_weight = self.kill_weight;
+        let shaping_gamma = self.shaping_gamma;
         let psi_prob = self.psi_prob;
         let psi_max_pool = self.psi_max_pool;
         let bot_profile = self.bot_profile;
@@ -1107,8 +1157,9 @@ impl VecBattleTechEnv {
                         w.episodes_completed += 1;
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                            kill_weight, psi_prob, bot_profile, use_dep, force_mix,
+                            kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
                         );
+                        w.last_policy_phi = w.state.shaping_potential();
                     } else {
                         Self::maybe_store_psi(w, psi_max_pool);
                         let b_arc = &boards[w.board_idx];
@@ -1153,6 +1204,7 @@ impl VecBattleTechEnv {
         let max_rounds = self.max_rounds;
         let bv_weight = self.bv_weight;
         let kill_weight = self.kill_weight;
+        let shaping_gamma = self.shaping_gamma;
         let psi_prob = self.psi_prob;
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
@@ -1171,7 +1223,7 @@ impl VecBattleTechEnv {
                             w.episodes_completed += 1;
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                                kill_weight, psi_prob, bot_profile, use_dep, force_mix,
+                                kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
                             );
                         } else {
                             let b_arc = &boards[w.board_idx];
@@ -1205,6 +1257,7 @@ impl VecBattleTechEnv {
         let max_rounds = self.max_rounds;
         let bv_weight = self.bv_weight;
         let kill_weight = self.kill_weight;
+        let shaping_gamma = self.shaping_gamma;
         let psi_prob = self.psi_prob;
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
@@ -1230,7 +1283,7 @@ impl VecBattleTechEnv {
                             w.episodes_completed += 1;
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                                kill_weight, psi_prob, bot_profile, use_dep, force_mix,
+                                kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
                             );
                         } else {
                             let b_arc = &boards[w.board_idx];

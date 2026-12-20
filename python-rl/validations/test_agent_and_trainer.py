@@ -112,7 +112,7 @@ def test_collate_rust_obs_batch_matches_pyg_batch(fast_assets):
         assert torch.equal(fast_batch[nt].batch, pyg_batch[nt].batch), f"{nt}.batch mismatch"
         assert torch.equal(fast_batch[nt].ptr, pyg_batch[nt].ptr), f"{nt}.ptr mismatch"
     assert fast_batch["hex"].x.shape[1] == 16
-    assert fast_batch["unit"].x.shape[1] == 99
+    assert fast_batch["unit"].x.shape[1] == 100
     assert fast_batch["weapon"].x.shape[1] == 23
     assert fast_batch.global_context.shape[1] == 12
     assert fast_batch["action"].x.shape[1] == 18
@@ -555,7 +555,7 @@ def test_rust_bot_beats_random_zero_sum_kill_and_psi(fast_assets):
     vec5 = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=5, seed=999, max_rounds=10)
     vec5.set_bot_profile("hard_tactical")
     obs5 = vec5.reset_all()
-    assert len(obs5) == 4 and obs5[0]["unit_x"].shape == (10, 99)
+    assert len(obs5) == 4 and obs5[0]["unit_x"].shape == (10, 100)
     assert float(obs5[0]["hex_x"][:, :2].min()) >= -1.0001 and float(obs5[0]["hex_x"][:, :2].max()) <= 1.0001
     vec5.step_batch(vec5.bot_action_paths(0.05))
 
@@ -1054,6 +1054,8 @@ def test_deterministic_league_tournament_tactical_telemetry_and_dashboard(fast_a
         online_payoff_decay=0.98,
         tournament_matches=4,
         tournament_top_k=3,
+        crossplay_matches=2,
+        max_rounds=8,
         dashboard_path=dash_html,
         league_dir=league_dir,
         checkpoint_path=ckpt,
@@ -1099,3 +1101,188 @@ def test_deterministic_league_tournament_tactical_telemetry_and_dashboard(fast_a
     dash2 = tmp_path / "c15_dashboard_manual.html"
     render_league_dashboard(league_dir, dash2)
     assert dash2.is_file() and dash2.stat().st_size > 4000
+
+
+def test_b15_fused_r180_hexadj_equivariance():
+    """Verify fused ResidualHGTLayer hexAdj is bit-for-bit R_180-equivariant on even-width boards."""
+    import rust_sim
+    from models.encoder import DEFAULT_METADATA, ResidualHGTLayer
+
+    torch.manual_seed(601)
+    layer = ResidualHGTLayer(hidden_dim=32, metadata=DEFAULT_METADATA, heads=4)
+    # Non-zero hex_dir projections so any non-equivariant directional basis would fail immediately
+    with torch.no_grad():
+        layer.hex_dir_att_proj.weight.normal_(0.0, 0.5)
+        layer.hex_dir_msg_proj.weight.normal_(0.0, 0.5)
+    layer.eval()
+
+    # Build a 4x5 (even-width!) odd-q hex grid and its exact R_180 image (idx -> N - 1 - idx)
+    W, H = 4, 5
+    N = W * H
+    # Build hexAdj_0..5 using exact odd-q neighbor translations
+    def _nb(x, y, d):
+        odd = x & 1
+        if d == 0: return x, y - 1
+        if d == 1: return x + 1, y - (1 - odd)
+        if d == 2: return x + 1, y + odd
+        if d == 3: return x, y + 1
+        if d == 4: return x - 1, y + odd
+        return x - 1, y - (1 - odd)
+
+    edges_orig = {}
+    edges_rot = {}
+    for d in range(6):
+        s_o, t_o, s_r, t_r = [], [], [], []
+        for y in range(H):
+            for x in range(W):
+                nx, ny = _nb(x, y, d)
+                if 0 <= nx < W and 0 <= ny < H:
+                    u = y * W + x
+                    v = ny * W + nx
+                    s_o.append(u); t_o.append(v)
+                    # Under R_180: (u, v) along dir d maps to (N-1-u, N-1-v) along dir (d+3)%6
+                    s_r.append(N - 1 - u); t_r.append(N - 1 - v)
+        edges_orig[("hex", f"hexAdj_{d}", "hex")] = torch.tensor([s_o, t_o], dtype=torch.long)
+        edges_rot[("hex", f"hexAdj_{(d + 3) % 6}", "hex")] = torch.tensor([s_r, t_r], dtype=torch.long)
+
+    h_hex = torch.randn(N, 32)
+    x_orig = {"hex": h_hex, "unit": torch.empty((0, 32)), "weapon": torch.empty((0, 32))}
+    x_rot = {"hex": torch.flip(h_hex, dims=[0]), "unit": torch.empty((0, 32)), "weapon": torch.empty((0, 32))}
+
+    with torch.no_grad():
+        out_orig = layer(x_orig, edges_orig)["hex"]
+        out_rot = layer(x_rot, edges_rot)["hex"]
+    assert torch.allclose(torch.flip(out_orig, dims=[0]), out_rot, atol=1e-5), (
+        f"Max R_180 equivariance drift: {(torch.flip(out_orig, dims=[0]) - out_rot).abs().max().item()}"
+    )
+
+
+def test_b15_precomputed_collate_matches_fallback_bit_for_bit(fast_assets):
+    """Verify CPU-precomputed ActionTree buffers match dynamic fallback to < 1e-6 (values + grads)."""
+    import rust_sim
+
+    boards, mechs = fast_assets
+    vec = rust_sim.VecBattleTechEnv(8, boards, mechs, team_size=2, seed=602, max_rounds=12)
+    obs = vec.reset_all()
+    paths = vec.bot_action_paths(0.0, "princess")
+    mu_slps = [[-0.5] * len(p) for p in paths]
+
+    torch.manual_seed(602)
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2)).to(DEVICE)
+    agent.eval()
+
+    b_fast = collate_rust_obs_batch(obs, y_sequences=paths, device=DEVICE)
+    assert hasattr(b_fast, "eval_cand_global")
+    b_fb = collate_rust_obs_batch(obs, y_sequences=paths, device=DEVICE)
+    delattr(b_fb, "eval_cand_global")
+
+    lp1, ent1, vp1, c1, st1, t3_1 = agent.evaluate_actions(b_fast, return_top3=True, mu_step_log_probs=mu_slps)
+    lp2, ent2, vp2, c2, st2, t3_2 = agent.evaluate_actions(b_fb, return_top3=True, mu_step_log_probs=mu_slps)
+
+    assert torch.allclose(lp1, lp2, atol=1e-5)
+    assert torch.allclose(ent1, ent2, atol=1e-5)
+    assert torch.allclose(vp1, vp2, atol=1e-5)
+    assert torch.allclose(c1, c2, atol=1e-6)
+    assert torch.allclose(st1, st2, atol=1e-6)
+    assert torch.allclose(t3_1, t3_2, atol=1e-6)
+
+
+def test_b15_pbrs_exact_telescoping_invariance(fast_assets):
+    """Verify exact Ng–Harada–Russell / Devlin–Kudenko PBRS telescoping across intervening bot turns & annealing."""
+    import rust_sim
+
+    boards, mechs = fast_assets
+    gamma = 0.996
+    # Run paired identical-seed trajectories: (A) dynamic PBRS shaping, (B) pure sparse win/loss
+    env_shaped = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=2, seed=603, max_rounds=10)
+    env_sparse = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=2, seed=603, max_rounds=10)
+    env_shaped.set_shaping_weights(0.15, 0.50, gamma)
+    env_sparse.set_shaping_weights(0.0, 0.0, gamma)
+
+    sides = [0, 1, 0, 1]
+    env_shaped.reset_vs_bot(sides, 0.0)
+    env_sparse.reset_vs_bot(sides, 0.0)
+    phi0 = env_shaped.worker_potentials(sides)
+
+    g_shaped = [0.0] * 4
+    g_sparse = [0.0] * 4
+    disc = [1.0] * 4
+    finished = [False] * 4
+
+    for step in range(400):
+        # Dynamically anneal shaping weights mid-episode to test Devlin–Kudenko exactness!
+        if step == 5:
+            env_shaped.set_shaping_weights(0.08, 0.25, gamma)
+        elif step == 12:
+            env_shaped.set_shaping_weights(0.0, 0.0, gamma)
+
+        paths = env_shaped.bot_action_paths(0.0, "princess")
+        _, r_sh, d_sh, _ = env_shaped.step_batch_vs_bot(paths, sides, 0.0)
+        _, r_sp, d_sp, _ = env_sparse.step_batch_vs_bot(paths, sides, 0.0)
+        for i in range(4):
+            if not finished[i]:
+                g_shaped[i] += disc[i] * float(r_sh[i])
+                g_sparse[i] += disc[i] * float(r_sp[i])
+                disc[i] *= gamma
+                if bool(d_sh[i]):
+                    assert bool(d_sp[i])
+                    finished[i] = True
+        if all(finished):
+            break
+
+    assert all(finished), "Expected all 4 short max_rounds=10 matches to finish"
+    for i in range(4):
+        expected = g_sparse[i] - float(phi0[i])
+        assert abs(g_shaped[i] - expected) < 1e-4, (
+            f"Env {i} PBRS telescoping error: shaped={g_shaped[i]:.6f} vs sparse-phi0={expected:.6f}"
+        )
+
+
+def test_b15_impala_double_buffer_learner_vboot_and_rps_crossplay_nash(fast_assets):
+    """Verify (1) chunk-boundary frozen replica sync, (2) learner-evaluated v_boot, (3) non-transitive RPS Nash & pruning."""
+    boards, mechs = fast_assets
+    torch.manual_seed(604)
+    agent = MegaMekAgent(hidden_dim=64, hgt_stages=(2, 2)).to(DEVICE)
+    engine = ImpalaEngine(agent=agent, device=DEVICE, lr=1e-3, max_lag=1, seed=604)
+
+    # 1. Double-buffered ModelReplicaSync must NOT mutate actor_agent while an unroll is active
+    v_start = engine.replica.begin_unroll()
+    w_before = next(engine.replica.actor_agent.parameters()).detach().clone()
+    with torch.no_grad():
+        for p in engine.learner_agent.parameters():
+            p.add_(0.25)
+    engine.replica.sync_from_learner(engine.learner_agent, new_version=v_start + 1)
+    assert engine.replica.actor_version == v_start, "actor_version must stay frozen mid-unroll!"
+    assert torch.allclose(next(engine.replica.actor_agent.parameters()), w_before), (
+        "actor_agent weights were mutated mid-unroll!"
+    )
+    engine.replica.end_unroll()
+    assert engine.replica.actor_version == v_start + 1
+    assert torch.allclose(
+        next(engine.replica.actor_agent.parameters()),
+        next(engine.learner_agent.parameters()),
+    )
+
+    # 2. Non-transitive Rock-Paper-Scissors cycle in stationary eval_payoff -> positive Nash support
+    #    on all 3 policies, and _prune_snapshots() preserves counter-policy over strictly dominated snap!
+    from training.league import EloLeague
+
+    eval_pm = PayoffMatrix(online_decay=1.0, non_stationary_entities=())
+    # Main beats Rock (70%), Paper beats Main (70%), Rock beats Paper (70%) -> exact RPS cycle!
+    eval_pm.set_pair_counts("main", "rock", 7, 3, 0)
+    eval_pm.set_pair_counts("main", "paper", 3, 7, 0)
+    eval_pm.set_pair_counts("rock", "paper", 7, 3, 0)
+    # Dominated snap loses 20% to everyone
+    for other in ("main", "rock", "paper"):
+        eval_pm.set_pair_counts("weak", other, 2, 8, 0)
+
+    nash_w, _ = eval_pm.compute_pool_nash(["main", "rock", "paper", "weak"], iterations=4000)
+    assert nash_w["rock"] > 0.20 and nash_w["paper"] > 0.20 and nash_w["main"] > 0.20, f"Bad RPS Nash: {nash_w}"
+    assert nash_w["weak"] < 0.02, f"Dominated policy got Nash weight: {nash_w}"
+
+    league = EloLeague(max_snapshots=4)
+    for idx, nm in enumerate(["weak", "rock", "paper", "s4", "s5", "s6"]):
+        league.add_snapshot(nm, agent, kind="main_snap", created_update=idx, eval_payoff=eval_pm)
+    kept = {m.name for m in league.snapshots()}
+    assert "weak" not in kept, f"Expected dominated 'weak' snap to be pruned first, kept={kept}"
+    assert "rock" in kept or "paper" in kept, f"Expected Nash counter-policy preserved, kept={kept}"

@@ -71,7 +71,7 @@ import megamek.common.weapons.infantry.InfantryWeapon;
 /**
  * Canonical Shared StateGraph &amp; Canonical Action-Mask Builder conforming strictly to
  * {@code schema/state_schema.json} (TRO 3025 Ground Combined Arms + Deployment sigma-algebra:
- * {@code hex:16, unit:99, weapon:23, global_context:12, action:18, 28 sorted edges}).
+ * {@code hex:16, unit:100, weapon:23, global_context:12, action:18, 28 sorted edges}).
  *
  * <p>Shared directly by {@link RLDataPipeline} (live MegaMek play) and {@link RLParityOracle}
  * (Layer 4 {@code torch.allclose(atol=1e-6)} differential verification against {@code rust-sim}).
@@ -80,7 +80,7 @@ public final class RLTensorBuilder {
 
     public static final String SCHEMA_VERSION = "1.0";
     public static final int HEX_FEAT_DIM = 16;
-    public static final int UNIT_FEAT_DIM = 99;
+    public static final int UNIT_FEAT_DIM = 100;
     public static final int WEAPON_FEAT_DIM = 23;
     public static final int GLOBAL_CTX_DIM = 12;
     public static final int ACTION_FEAT_DIM = 18;
@@ -949,6 +949,8 @@ public final class RLTensorBuilder {
             f[97] = tankStabilizerDamageFrac(tk);
             f[98] = ((tk.isDriverHit() ? 1 : 0) + (tk.isCommanderHit() ? 1 : 0)) / 2.0f;
         }
+        // 99: Explicit deployment status (disambiguates undeployed units from center hex 0,0)
+        f[99] = deployed ? 1.0f : 0.0f;
         return f;
     }
 
