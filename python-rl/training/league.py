@@ -37,6 +37,7 @@ from models.agent import MegaMekAgent
 from training.backends import EpisodeOutcome, RustSimBackend
 from training.common import (
     compute_annealed_weight,
+    enforce_gpu_thermal_guard,
     evaluate_vs_rust_bot,
     save_checkpoint_atomic,
 )
@@ -877,6 +878,9 @@ class _RoleTracker:
     gen_start_main_upd: int = 0
     rolling_scores: Deque[float] = field(default_factory=lambda: deque(maxlen=48))
     peak_rolling_wr: float = 0.0
+    win_steps: Deque[int] = field(default_factory=lambda: deque(maxlen=256))
+    loss_steps: Deque[int] = field(default_factory=lambda: deque(maxlen=256))
+    psi_outcomes_filtered: int = 0
 
 
 class NashLeagueCoordinator:
@@ -920,7 +924,7 @@ class NashLeagueCoordinator:
         bv_weight_final: float = 0.0,
         kill_weight_init: float = 0.0,
         kill_weight_final: float = 0.0,
-        psi_prob: float = 0.25,
+        psi_prob: float = 0.0,
         bot_profile: str = "princess_varied",
         include_legacy_anchor: bool = False,
         anchor_prob: float = 0.25,
@@ -945,11 +949,15 @@ class NashLeagueCoordinator:
         max_rounds: int = 30,
         use_deployment: bool = False,
         force_mix: str = "uniform",
+        skill_diversity: bool = False,
+        max_gpu_temp: int = 54,
     ) -> None:
         self.board_paths = list(board_paths)
         self.mech_paths = list(mech_paths)
         self.use_deployment = bool(use_deployment)
         self.force_mix = str(force_mix)
+        self.skill_diversity = bool(skill_diversity)
+        self.max_gpu_temp = int(max_gpu_temp)
         self.device = device
         self.roles = tuple(roles)
         if "main" not in self.roles:
@@ -1123,6 +1131,7 @@ class NashLeagueCoordinator:
                 max_rounds=self.max_rounds,
                 use_deployment=self.use_deployment,
                 force_mix=self.force_mix,
+                skill_diversity=self.skill_diversity,
             )
             worker = ImpalaActorWorker(
                 worker_id=r_idx,
@@ -1226,7 +1235,7 @@ class NashLeagueCoordinator:
         with open(self.history_jsonl, "a", encoding="utf-8") as f:
             f.write(json.dumps(event) + "\n")
 
-    def save_league_state(self) -> None:
+    def save_league_state(self, save_exploiters: bool = True) -> None:
         if self.league_dir is None:
             return
         with self._league_lock:
@@ -1274,14 +1283,15 @@ class NashLeagueCoordinator:
         tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
         tmp.replace(dst)
         # Persist active in-progress Exploiter weights + optimizer state across chunks
-        for r, tr in self.trackers.items():
-            if r != "main":
-                save_checkpoint_atomic(
-                    self.league_dir / f"active_{r}.pt",
-                    tr.engine.learner_agent,
-                    tr.engine.optimizer,
-                    meta={"role": r, "gen_idx": tr.gen_idx, "gen_updates": tr.gen_updates},
-                )
+        if save_exploiters:
+            for r, tr in self.trackers.items():
+                if r != "main":
+                    save_checkpoint_atomic(
+                        self.league_dir / f"active_{r}.pt",
+                        tr.engine.learner_agent,
+                        tr.engine.optimizer,
+                        meta={"role": r, "gen_idx": tr.gen_idx, "gen_updates": tr.gen_updates},
+                    )
 
     def _load_league_state(self) -> None:
         assert self.league_dir is not None
@@ -1428,6 +1438,8 @@ class NashLeagueCoordinator:
                 det_wr_by_opp[opp.name] = round(float(h2h["score_rate"]), 4)
                 if not opp.is_rust_bot and opp.kind != "main_snap":
                     det_wr_vs_exploiters[opp.name] = round(float(h2h["score_rate"]), 4)
+                if self.max_gpu_temp > 0:
+                    enforce_gpu_thermal_guard(self.max_gpu_temp)
 
             # Anchor every stationary frozen snapshot against primary_anchor ONCE using Common Random Numbers
             # so the Bradley–Terry Graph Laplacian is well-connected across generations.
@@ -1466,6 +1478,10 @@ class NashLeagueCoordinator:
                         base_h2h["losses"],
                         base_h2h["draws"],
                     )
+                    if self.league_dir is not None:
+                        self.save_league_state(save_exploiters=False)
+                    if self.max_gpu_temp > 0:
+                        enforce_gpu_thermal_guard(self.max_gpu_temp)
 
             # Cached one-time stationary cross-play between frozen snapshots (and non-primary anchors)
             # so Regret Matching+ Empirical Nash operates on a genuinely dense antisymmetric payoff matrix
@@ -1509,6 +1525,10 @@ class NashLeagueCoordinator:
                         self.eval_payoff.set_pair_counts(
                             snap.name, anc.name, cp_h2h["wins"], cp_h2h["losses"], cp_h2h["draws"]
                         )
+                        if self.league_dir is not None:
+                            self.save_league_state(save_exploiters=False)
+                        if self.max_gpu_temp > 0:
+                            enforce_gpu_thermal_guard(self.max_gpu_temp)
 
                 for a_i in range(len(frozen_snaps)):
                     snap_a = frozen_snaps[a_i]
@@ -1544,6 +1564,10 @@ class NashLeagueCoordinator:
                         self.eval_payoff.set_pair_counts(
                             snap_a.name, snap_b.name, cp_h2h["wins"], cp_h2h["losses"], cp_h2h["draws"]
                         )
+                        if self.league_dir is not None:
+                            self.save_league_state(save_exploiters=False)
+                        if self.max_gpu_temp > 0:
+                            enforce_gpu_thermal_guard(self.max_gpu_temp)
 
         with self._league_lock:
             all_member_names = [m.name for m in self.league.members]
@@ -1672,6 +1696,7 @@ class NashLeagueCoordinator:
                 max_rounds=self.max_rounds,
                 use_deployment=self.use_deployment,
                 force_mix=self.force_mix,
+                skill_diversity=self.skill_diversity,
             )
             ev4_wr = -1.0
             ev5_wr = -1.0
@@ -1815,6 +1840,15 @@ class NashLeagueCoordinator:
         with self._league_lock:
             member_by_name = {m.name: m for m in self.league.members}
             for oc in outcomes:
+                # Decision 2: Never pollute PayoffMatrix, PFSP, or Exploiter graduation with PSI episodes
+                if oc.from_psi:
+                    tr.psi_outcomes_filtered += 1
+                    continue
+                if oc.policy_steps > 0:
+                    if oc.won is True:
+                        tr.win_steps.append(int(oc.policy_steps))
+                    elif oc.won is False:
+                        tr.loss_steps.append(int(oc.policy_steps))
                 score = 1.0 if oc.won is True else (0.5 if oc.won is None else 0.0)
                 opp_name = "main" if oc.opponent_name == "main_live" else oc.opponent_name
                 if opp_name in member_by_name:
@@ -1905,6 +1939,19 @@ class NashLeagueCoordinator:
             lr=self.exploiter_lr,
             new_seed=self.seed + tr.gen_idx * 997,
         )
+        # Fix 3A: Flush prefetched Gen-g async chunk, clear PSI pool, and reset all 48 envs to Round 0
+        # so Generation (g+1) inherits zero mid-game states or stale outcomes from Generation g.
+        was_async = tr.pool is not None
+        if tr.pool is not None:
+            tr.pool.stop(close_backends=False)
+            tr.pool = None
+        tr.backend.clear_psi_pool()
+        tr.worker.reset_backend()
+        tr.win_steps.clear()
+        tr.loss_steps.clear()
+        if was_async and self.max_lag >= 1:
+            tr.pool = AsyncActorPool([tr.worker], max_lag=self.max_lag)
+            tr.pool.start()
         return event
 
     def run(
@@ -1989,6 +2036,7 @@ class NashLeagueCoordinator:
 
                 tr.updates_done += 1
                 tr.gen_updates += 1
+                enforce_gpu_thermal_guard(max_core_temp_c=self.max_gpu_temp)
 
                 if role != "main":
                     grad_ev = self._maybe_graduate_exploiter(role, main_tr.updates_done, t_start)
@@ -2002,7 +2050,7 @@ class NashLeagueCoordinator:
                 if main_upd > critic_warmup_updates:
                     main_sched.step()
 
-                if main_upd % self.snapshot_every == 0:
+                if cum_main_upd % self.snapshot_every == 0:
                     self._main_snap_counter += 1
                     snap_name = f"main_snap_{self._main_snap_counter:03d}"
                     with self._league_lock:
@@ -2095,14 +2143,29 @@ class NashLeagueCoordinator:
                         flush=True,
                     )
 
+                # On the final update of a run: stop async actor threads cleanly WITHOUT closing
+                # Rust backends yet, drain all remaining started in-flight matches to completion
+                # (Decision 1: 0.0% online tail censoring), log their final outcomes, THEN close
+                # backends so 100% of GPU & CPU Rayon cores are freed for the final CRN tournament.
+                if main_upd == total_main_updates:
+                    for tr_stop in self.trackers.values():
+                        if tr_stop.pool is not None:
+                            tr_stop.pool.stop(close_backends=False)
+                            tr_stop.pool = None
+                    drain_counts: Dict[str, int] = {}
+                    for r_name, tr_d in self.trackers.items():
+                        drained = tr_d.worker.drain_in_flight_episodes(only_started=True)
+                        self._record_chunk_outcomes(r_name, drained)
+                        drain_counts[r_name] = len(drained)
+                        tr_d.backend.close()
+                    if sum(drain_counts.values()) > 0:
+                        print(
+                            f"  [NashLeague] Drained {sum(drain_counts.values())} in-flight matches on shutdown "
+                            f"({', '.join(f'{k}={v}' for k, v in drain_counts.items())}) for 0.0% online tail censoring.",
+                            flush=True,
+                        )
+
                 if eval_every > 0 and (main_upd % eval_every == 0 or main_upd == total_main_updates):
-                    # On the final update of a chunk, stop async actor threads first so 100% of GPU
-                    # and CPU Rayon cores are freed for deterministic eval & tournaments with zero contention.
-                    if main_upd == total_main_updates:
-                        for tr_stop in self.trackers.values():
-                            if tr_stop.pool is not None:
-                                tr_stop.pool.stop(close_backends=True)
-                                tr_stop.pool = None
                     ev = evaluate_vs_rust_bot(
                         main_tr.engine.learner_agent,
                         self.board_paths,
@@ -2187,6 +2250,16 @@ class NashLeagueCoordinator:
                         self.writer.add_scalar("League/PFSPLagMAE", tourn["pfsp_lag_mae"], cum_main_upd)
                         self.writer.add_scalar("League/PFSPWeightTV", tourn["pfsp_weight_tv"], cum_main_upd)
 
+                    mean_win_steps = (
+                        float(sum(main_tr.win_steps) / len(main_tr.win_steps)) if main_tr.win_steps else 0.0
+                    )
+                    mean_loss_steps = (
+                        float(sum(main_tr.loss_steps) / len(main_tr.loss_steps)) if main_tr.loss_steps else 0.0
+                    )
+                    metrics["mean_win_steps"] = mean_win_steps
+                    metrics["mean_loss_steps"] = mean_loss_steps
+                    metrics["psi_outcomes_filtered"] = float(main_tr.psi_outcomes_filtered)
+
                     print(
                         f"  >>> NASH LEAGUE EVAL ({int(ev['matches'])}m vs {self.bot_profile}): "
                         f"W={int(ev['wins'])} L={int(ev['losses'])} D={int(ev['draws'])} "
@@ -2194,6 +2267,7 @@ class NashLeagueCoordinator:
                         f"DetElo={det_elo:.1f}±{1.96 * det_se:.1f} (Onl={onl_elo:.1f}±{1.96 * onl_se:.1f}) | "
                         f"DetExpl={det_expl:+.2f}({det_hard}) MainNashW={tourn['det_main_nash_weight']:.2f} "
                         f"XPlay={tourn.get('crossplay_coverage', 0.0):.0%} | "
+                        f"EpLen(W/L)={mean_win_steps:.1f}/{mean_loss_steps:.1f} "
                         f"LagMAE={tourn['pfsp_lag_mae']:.3f} TV={tourn['pfsp_weight_tv']:.3f} "
                         f"[{tourn['tournament_s']:.1f}s]",
                         flush=True,
@@ -2220,6 +2294,9 @@ class NashLeagueCoordinator:
                             "main_nash_weight": round(tourn["det_main_nash_weight"], 4),
                             "pfsp_lag_mae": round(tourn["pfsp_lag_mae"], 4),
                             "pfsp_weight_tv": round(tourn["pfsp_weight_tv"], 4),
+                            "mean_win_steps": round(mean_win_steps, 1),
+                            "mean_loss_steps": round(mean_loss_steps, 1),
+                            "psi_outcomes_filtered": int(main_tr.psi_outcomes_filtered),
                             "det_wr_vs_exploiters": tourn["det_wr_vs_exploiters"],
                             "eval_win_rate": round(ev["win_rate"], 4),
                             "eval_4v4_def": round(metrics.get("eval_4v4_def", -1.0), 4),

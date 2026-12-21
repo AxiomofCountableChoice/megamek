@@ -302,6 +302,48 @@ impl UnitClass {
     }
 }
 
+/// Exact BattleTech TechManual p. 315 / MegaMek `BVCalculator.java` BV2 pilot-skill
+/// multiplier table indexed by `[gunnery.min(8)][piloting.min(8)]`.
+pub const BV_SKILL_MULTIPLIERS: [[f32; 9]; 9] = [
+    [2.42, 2.31, 2.21, 2.10, 1.93, 1.75, 1.68, 1.59, 1.50], // G=0
+    [2.21, 2.11, 2.02, 1.92, 1.76, 1.60, 1.54, 1.46, 1.38], // G=1
+    [1.93, 1.85, 1.76, 1.68, 1.54, 1.40, 1.35, 1.28, 1.21], // G=2
+    [1.66, 1.58, 1.51, 1.44, 1.32, 1.20, 1.16, 1.10, 1.04], // G=3
+    [1.38, 1.32, 1.26, 1.20, 1.10, 1.00, 0.95, 0.90, 0.85], // G=4
+    [1.31, 1.19, 1.13, 1.08, 0.99, 0.90, 0.86, 0.81, 0.77], // G=5
+    [1.24, 1.12, 1.07, 1.02, 0.94, 0.85, 0.81, 0.77, 0.72], // G=6
+    [1.17, 1.06, 1.01, 0.96, 0.88, 0.80, 0.76, 0.72, 0.68], // G=7
+    [1.10, 0.99, 0.95, 0.90, 0.83, 0.75, 0.71, 0.68, 0.64], // G=8
+];
+
+/// TechManual p. 315 BV2 pilot skill multiplier (non-Anti-Mek Infantry uses `P=5` per MegaMek).
+#[inline]
+pub fn bv_skill_multiplier(gunnery: u8, piloting: u8, is_infantry: bool) -> f32 {
+    let g = (gunnery as usize).min(8);
+    let p = if is_infantry {
+        5
+    } else {
+        (piloting as usize).min(8)
+    };
+    BV_SKILL_MULTIPLIERS[g][p]
+}
+
+#[cfg(test)]
+mod b17_skill_tests {
+    use super::*;
+
+    #[test]
+    fn test_bv_skill_multiplier_techmanual_p315() {
+        assert!((bv_skill_multiplier(4, 5, false) - 1.00).abs() < 1e-6);
+        assert!((bv_skill_multiplier(3, 4, false) - 1.32).abs() < 1e-6);
+        assert!((bv_skill_multiplier(5, 6, false) - 0.86).abs() < 1e-6);
+        assert!((bv_skill_multiplier(2, 3, false) - 1.68).abs() < 1e-6);
+        // Non-Anti-Mek Infantry uses P=5 regardless of piloting column (MegaMek BVCalculator.java)
+        assert!((bv_skill_multiplier(3, 8, true) - 1.20).abs() < 1e-6);
+        assert!((bv_skill_multiplier(4, 8, true) - 1.00).abs() < 1e-6);
+    }
+}
+
 /// Ground movement mode matching MegaMek `EntityMovementMode` and `unit.x[89..96]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]

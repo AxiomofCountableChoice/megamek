@@ -43,8 +43,8 @@ DEFAULT_FEATURE_DIMS = {"hex": 16, "unit": 100, "weapon": 23}
 DEFAULT_CONTEXT_DIM = 12
 DEFAULT_EDGE_ATTR_DIMS = {
     ("unit", "LOSTarget", "unit"): 7,
-    ("unit", "LOSThreat", "hex"): 4,
-    ("hex", "threatenedByLOS", "unit"): 4,
+    ("unit", "LOSThreat", "hex"): 6,
+    ("hex", "threatenedByLOS", "unit"): 6,
 }
 
 
@@ -441,6 +441,7 @@ class MegaMekHGTEncoder(nn.Module):
         hidden_dim: int = 128,
         metadata=DEFAULT_METADATA,
         feature_dims=None,
+        edge_attr_dims=None,
         context_dim: int | None = None,
         num_latent_queries: int = 32,
         hgt_stages: tuple[int, ...] | None = None,
@@ -461,6 +462,9 @@ class MegaMekHGTEncoder(nn.Module):
         if context_dim is None:
             context_dim = DEFAULT_CONTEXT_DIM
         self.feature_dims = dict(feature_dims)
+        self.edge_attr_dims = dict(
+            DEFAULT_EDGE_ATTR_DIMS if edge_attr_dims is None else edge_attr_dims
+        )
         self.context_dim = int(context_dim)
 
         if hgt_stages is None:
@@ -499,7 +503,15 @@ class MegaMekHGTEncoder(nn.Module):
         self.hgt_stage_modules = nn.ModuleList(
             [
                 nn.ModuleList(
-                    [ResidualHGTLayer(hidden_dim, metadata=metadata, heads=num_heads) for _ in range(n_l)]
+                    [
+                        ResidualHGTLayer(
+                            hidden_dim,
+                            metadata=metadata,
+                            heads=num_heads,
+                            edge_attr_dims=self.edge_attr_dims,
+                        )
+                        for _ in range(n_l)
+                    ]
                 )
                 for n_l in self.hgt_stages
             ]

@@ -85,7 +85,7 @@ public final class RLTensorBuilder {
     public static final int GLOBAL_CTX_DIM = 12;
     public static final int ACTION_FEAT_DIM = 18;
     public static final int LOS_TARGET_ATTR_DIM = 7;
-    public static final int LOS_THREAT_ATTR_DIM = 4;
+    public static final int LOS_THREAT_ATTR_DIM = 6;
 
     private RLTensorBuilder() {}
 
@@ -1767,74 +1767,96 @@ public final class RLTensorBuilder {
             }
 
             if (!isFriendly(u, localPlayer)) {
-                int maxR = 0;
-                for (WeaponMounted wm : roster.orderedWeapons(u)) {
-                    if (!wm.isDestroyed() && !wm.isJammed()) {
-                        WeaponType wt = wm.getType();
-                        int lr = (wt instanceof InfantryWeapon iw) ? (iw.getInfantryRange() * 3) : wt.getLongRange();
-                        maxR = Math.max(maxR, lr);
+                for (int hidx : sortedFriendlyCand) {
+                    int hx = hidx % width;
+                    int hy = hidx / width;
+                    Coords hc = new Coords(hx, hy);
+                    int dist = u.getPosition().distance(hc);
+                    if (dist == 0) {
+                        continue;
                     }
-                }
-                if (maxR > 0) {
-                    for (int hidx : sortedFriendlyCand) {
-                        int hx = hidx % width;
-                        int hy = hidx / width;
-                        Coords hc = new Coords(hx, hy);
-                        int dist = u.getPosition().distance(hc);
-                        if (dist == 0 || dist > maxR) {
-                            continue;
-                        }
-                        Hex attHex = board.getHex(u.getPosition());
-                        Hex tgtHex = board.getHex(hc);
-                        if (attHex == null || tgtHex == null) {
-                            continue;
-                        }
-                        int waterDepth = Math.max(0, tgtHex.terrainLevel(Terrains.WATER));
-                        int targetElev = waterDepth > 0 ? -waterDepth : 0;
-                        int attHeight = u.getHeight();
-                        int attAbs = attHeight + u.getElevation() + attHex.getLevel();
-                        int tgtAbs = 1 + targetElev + tgtHex.getLevel();
+                    Hex attHex = board.getHex(u.getPosition());
+                    Hex tgtHex = board.getHex(hc);
+                    if (attHex == null || tgtHex == null) {
+                        continue;
+                    }
+                    int waterDepth = Math.max(0, tgtHex.terrainLevel(Terrains.WATER));
+                    int targetElevH2 = waterDepth > 0 ? -waterDepth : 0;
+                    int attHeight = u.getHeight();
+                    int attAbs = attHeight + u.getElevation() + attHex.getLevel();
+                    boolean attUW = attHex.containsTerrain(Terrains.WATER) && attHex.depth() > 0 && attAbs < attHex.getLevel();
+                    boolean attIW = attHex.containsTerrain(Terrains.WATER) && attHex.depth() > 0 && attAbs == attHex.getLevel();
+                    boolean attOL = !(attUW || attIW);
 
-                        LosEffects.AttackInfo ai = new LosEffects.AttackInfo();
-                        ai.attackerIsMek = u instanceof Mek;
-                        ai.attackPos = u.getPosition();
-                        ai.boardId = game.getBoard().getBoardId();
-                        ai.attackerId = u.getId();
-                        ai.targetPos = hc;
-                        ai.targetEntity = true;
-                        ai.targetIsMek = true;
-                        ai.targetId = Entity.NONE;
-                        ai.attackHeight = attHeight;
-                        ai.targetHeight = 1;
-                        ai.attackAbsHeight = attAbs;
-                        ai.targetAbsHeight = tgtAbs;
+                    // Height-2 standing Mek LOS at targetElevH2 (-waterDepth)
+                    int tgtAbsH2 = 1 + targetElevH2 + tgtHex.getLevel();
+                    LosEffects.AttackInfo aiH2 = new LosEffects.AttackInfo();
+                    aiH2.attackerIsMek = u instanceof Mek;
+                    aiH2.attackPos = u.getPosition();
+                    aiH2.boardId = game.getBoard().getBoardId();
+                    aiH2.attackerId = u.getId();
+                    aiH2.targetPos = hc;
+                    aiH2.targetEntity = true;
+                    aiH2.targetIsMek = true;
+                    aiH2.targetId = Entity.NONE;
+                    aiH2.attackHeight = attHeight;
+                    aiH2.targetHeight = 1;
+                    aiH2.attackAbsHeight = attAbs;
+                    aiH2.targetAbsHeight = tgtAbsH2;
+                    aiH2.attUnderWater = attUW;
+                    aiH2.attInWater = attIW;
+                    aiH2.attOnLand = attOL;
+                    boolean tgtUwH2 = tgtHex.containsTerrain(Terrains.WATER) && tgtHex.depth() > 0 && tgtAbsH2 < tgtHex.getLevel();
+                    boolean tgtIwH2 = tgtHex.containsTerrain(Terrains.WATER) && tgtHex.depth() > 0 && tgtAbsH2 == tgtHex.getLevel();
+                    aiH2.targetUnderWater = tgtUwH2;
+                    aiH2.targetInWater = tgtIwH2;
+                    aiH2.targetOnLand = !(tgtUwH2 || tgtIwH2);
+                    aiH2.underWaterCombat = tgtUwH2 || attUW;
+                    LosEffects losH2 = LosEffects.calculateLos(game, aiH2);
 
-                        boolean attUW = attHex.containsTerrain(Terrains.WATER) && attHex.depth() > 0 && attAbs < attHex.getLevel();
-                        boolean attIW = attHex.containsTerrain(Terrains.WATER) && attHex.depth() > 0 && attAbs == attHex.getLevel();
-                        ai.attUnderWater = attUW;
-                        ai.attInWater = attIW;
-                        ai.attOnLand = !(attUW || attIW);
+                    // Height-1 Tank/Infantry/Prone-Mek/Hover-surface LOS at targetElev = 0
+                    int tgtAbsH1 = tgtHex.getLevel();
+                    LosEffects.AttackInfo aiH1 = new LosEffects.AttackInfo();
+                    aiH1.attackerIsMek = u instanceof Mek;
+                    aiH1.attackPos = u.getPosition();
+                    aiH1.boardId = game.getBoard().getBoardId();
+                    aiH1.attackerId = u.getId();
+                    aiH1.targetPos = hc;
+                    aiH1.targetEntity = true;
+                    aiH1.targetIsMek = false;
+                    aiH1.targetId = Entity.NONE;
+                    aiH1.attackHeight = attHeight;
+                    aiH1.targetHeight = 0;
+                    aiH1.attackAbsHeight = attAbs;
+                    aiH1.targetAbsHeight = tgtAbsH1;
+                    aiH1.attUnderWater = attUW;
+                    aiH1.attInWater = attIW;
+                    aiH1.attOnLand = attOL;
+                    boolean tgtIwH1 = tgtHex.containsTerrain(Terrains.WATER) && tgtHex.depth() > 0;
+                    aiH1.targetUnderWater = false;
+                    aiH1.targetInWater = tgtIwH1;
+                    aiH1.targetOnLand = !tgtIwH1;
+                    aiH1.underWaterCombat = attUW;
+                    LosEffects losH1 = LosEffects.calculateLos(game, aiH1);
 
-                        boolean tgtUW = tgtHex.containsTerrain(Terrains.WATER) && tgtHex.depth() > 0 && tgtAbs < tgtHex.getLevel();
-                        boolean tgtIW = tgtHex.containsTerrain(Terrains.WATER) && tgtHex.depth() > 0 && tgtAbs == tgtHex.getLevel();
-                        ai.targetUnderWater = tgtUW;
-                        ai.targetInWater = tgtIW;
-                        ai.targetOnLand = !(tgtUW || tgtIW);
-                        ai.underWaterCombat = tgtUW || attUW;
-
-                        LosEffects los = LosEffects.calculateLos(game, ai);
-                        if (los.canSee()) {
-                            int hAbsElev = tgtHex.getLevel() + targetElev;
-                            float elevDiff = (uAbsElev - hAbsElev) / 10.0f;
-                            int rawMod = los.getLightWoods() + 2 * los.getHeavyWoods()
-                                    + (los.getTargetCover() != LosEffects.COVER_NONE ? 1 : 0);
-                            float losMod = Math.min(4, Math.max(0, rawMod)) / 4.0f;
-                            float relCos = (float) Math.cos(u.getPosition().radian(hc) - uFacing * piOver3);
-                            losThreatEdges.add(new int[] { ui, hidx });
-                            losThreatAttr.add(new float[] { dist / 24.0f, elevDiff, losMod, relCos });
-                            if (los.getTargetCover() != LosEffects.COVER_NONE) {
-                                partialCoverEdges.add(new int[] { ui, hidx });
-                            }
+                    boolean seeH2 = losH2.canSee();
+                    boolean seeH1 = losH1.canSee();
+                    if (seeH2 || seeH1) {
+                        int hElevEff = seeH2 ? targetElevH2 : 0;
+                        int hAbsElev = tgtHex.getLevel() + hElevEff;
+                        float elevDiff = (uAbsElev - hAbsElev) / 10.0f;
+                        LosEffects losRef = seeH2 ? losH2 : losH1;
+                        int rawMod = losRef.getLightWoods() + 2 * losRef.getHeavyWoods()
+                                + (losRef.getTargetCover() != LosEffects.COVER_NONE ? 1 : 0);
+                        float losMod = Math.min(4, Math.max(0, rawMod)) / 4.0f;
+                        float relCos = (float) Math.cos(u.getPosition().radian(hc) - uFacing * piOver3);
+                        losThreatEdges.add(new int[] { ui, hidx });
+                        losThreatAttr.add(new float[] {
+                                dist / 24.0f, elevDiff, losMod, relCos,
+                                seeH2 ? 1.0f : 0.0f, seeH1 ? 1.0f : 0.0f
+                        });
+                        if (seeH2 && losH2.getTargetCover() != LosEffects.COVER_NONE) {
+                            partialCoverEdges.add(new int[] { ui, hidx });
                         }
                     }
                 }

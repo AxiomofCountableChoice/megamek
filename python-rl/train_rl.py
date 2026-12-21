@@ -58,6 +58,17 @@ def main() -> None:
     parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed"], default="1sheet", help="Board pool: 1sheet (16x17), 2sheet (32x17), or mixed (scale-aware 16x17 + 32x17)")
     parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--force-mix", choices=["uniform", "combined_arms"], default="uniform")
+    parser.add_argument(
+        "--skill-diversity",
+        action="store_true",
+        help="Enable per-unit mixed + TechManual p.315 BV2-balanced pilot skills ({2/3, 3/4, 4/5, 5/6}) in rust-sim",
+    )
+    parser.add_argument(
+        "--max-gpu-temp",
+        type=int,
+        default=54,
+        help="Active GPU core temperature ceiling (°C) to keep core & GDDR7 memory strictly < 60°C (0=disable)",
+    )
     parser.add_argument("--team-size", type=int, default=4)
     parser.add_argument(
         "--team-sizes",
@@ -79,6 +90,12 @@ def main() -> None:
     parser.add_argument("--accum-chunks", action="store_true", default=True)
     parser.add_argument("--no-accum-chunks", dest="accum_chunks", action="store_false")
     parser.add_argument("--lr", type=float, default=8.0e-5)
+    parser.add_argument(
+        "--input-proj-lr-mult",
+        type=float,
+        default=1.0,
+        help="Discriminative LR multiplier on unit_proj & expanded LOSThreat edge projections during warm-start calibration",
+    )
     parser.add_argument("--exploiter-lr", type=float, default=None)
     parser.add_argument("--const-lr", action="store_true")
     parser.add_argument("--resume-optimizer", action="store_true")
@@ -108,7 +125,12 @@ def main() -> None:
     parser.add_argument("--bc-samples", type=int, default=0)
     parser.add_argument("--bc-warmup-updates", type=int, default=0)
     parser.add_argument("--bc-decay-updates", type=int, default=60)
-    parser.add_argument("--psi-prob", type=float, default=0.25)
+    parser.add_argument(
+        "--psi-prob",
+        type=float,
+        default=None,
+        help="PSI mid-game reset probability (default: 0.15 for stage1, 0.0 for Stage 2 league)",
+    )
 
     # Track C: 3-Role AlphaStar Nash Self-Play League controls
     parser.add_argument("--league-mode", choices=["nash", "elo"], default="nash")
@@ -176,7 +198,7 @@ def main() -> None:
     parser.add_argument("--eval-5v5", action="store_true")
     parser.add_argument("--checkpoint", type=Path, default=SCRIPT_DIR / "model_objects" / "rl_agent.pt")
     parser.add_argument("--load", type=Path, default=None)
-    parser.add_argument("--warm-start-from", type=Path, default=None, help="Expand narrower checkpoint (89/21 -> 99/23)")
+    parser.add_argument("--warm-start-from", type=Path, default=None, help="Zero-init expand narrower node/edge projections from prior checkpoint")
     parser.add_argument("--log-dir", type=Path, default=None)
     parser.add_argument("--export-replay", type=Path, default=None)
     parser.add_argument("--max-rounds", type=int, default=30)
@@ -217,7 +239,8 @@ def main() -> None:
     n_params = sum(p.numel() for p in agent.parameters())
     print(
         f"train_rl | device={device} | backend={args.backend} | max_lag={args.max_lag} | "
-        f"stage={args.stage} | {ts_desc} | preset={args.preset} | map={args.map_size} ({len(board_paths)} boards) | bot={args.bot_profile} | "
+        f"stage={args.stage} | {ts_desc} | preset={args.preset} | map={args.map_size} ({len(board_paths)} boards) | "
+        f"skill_div={args.skill_diversity} | max_gpu={args.max_gpu_temp}C | bot={args.bot_profile} | "
         f"params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
         f"pure-1pass-IMPALA+PrefixRN unroll={args.unroll_len}",
         flush=True,
@@ -264,7 +287,7 @@ def main() -> None:
             bv_weight_final=args.bv_weight_final,
             kill_weight=args.kill_weight,
             kill_weight_final=args.kill_weight_final,
-            psi_prob=args.psi_prob,
+            psi_prob=0.15 if args.psi_prob is None else float(args.psi_prob),
             bot_profile=args.bot_profile,
             eval_every=args.eval_every,
             eval_matches=args.eval_matches,
@@ -288,6 +311,9 @@ def main() -> None:
             max_rounds=args.max_rounds,
             use_deployment=args.use_deployment,
             force_mix=args.force_mix,
+            skill_diversity=args.skill_diversity,
+            max_gpu_temp=args.max_gpu_temp,
+            input_proj_lr_mult=args.input_proj_lr_mult,
         )
 
     if args.stage in ("league", "full"):
@@ -325,7 +351,7 @@ def main() -> None:
             bv_weight_final=args.bv_final,
             kill_weight_init=args.kill_init,
             kill_weight_final=args.kill_final,
-            psi_prob=args.psi_prob,
+            psi_prob=0.0 if args.psi_prob is None else float(args.psi_prob),
             bot_profile=args.bot_profile,
             include_legacy_anchor=args.include_legacy_anchor,
             anchor_prob=args.anchor_prob,
@@ -361,6 +387,8 @@ def main() -> None:
             max_rounds=args.max_rounds,
             use_deployment=args.use_deployment,
             force_mix=args.force_mix,
+            skill_diversity=args.skill_diversity,
+            max_gpu_temp=args.max_gpu_temp,
         )
         print(
             f"Stage 2 League complete: DetElo={res_l['det_main_elo']:.1f}±{1.96 * res_l['det_main_elo_se']:.1f} "

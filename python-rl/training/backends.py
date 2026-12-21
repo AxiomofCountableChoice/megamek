@@ -145,6 +145,8 @@ class EpisodeOutcome:
     rounds: int = 0
     final_bv_ratio_p1: float = 0.0
     final_bv_ratio_p2: float = 0.0
+    from_psi: bool = False
+    policy_steps: int = 0
 
 
 @dataclass
@@ -155,6 +157,7 @@ class BatchStepResult:
     winners: List[Optional[int]]
     outcomes: List[EpisodeOutcome] = field(default_factory=list)
     infos: List[Dict[str, Any]] = field(default_factory=list)
+    from_psi_flags: Optional[List[bool]] = None
 
 
 def build_match_schedule(
@@ -335,6 +338,8 @@ class BatchedEnvBackend(Protocol):
         self, bv_weight: float, kill_weight: float = 0.0, gamma: float = 0.996
     ) -> None: ...
 
+    def clear_psi_pool(self) -> None: ...
+
     def close(self) -> None: ...
 
 
@@ -373,6 +378,7 @@ class RustSimBackend:
         max_rounds: int = 30,
         use_deployment: bool = False,
         force_mix: str = "uniform",
+        skill_diversity: bool = False,
     ) -> None:
         import rust_sim  # type: ignore
 
@@ -394,6 +400,7 @@ class RustSimBackend:
             team_sizes=list(team_sizes) if team_sizes else None,
             use_deployment=bool(use_deployment),
             force_mix=str(force_mix),
+            skill_diversity=bool(skill_diversity),
         )
         self.gamma = float(gamma)
         self.vec.set_bot_profile(bot_profile)
@@ -418,6 +425,9 @@ class RustSimBackend:
 
     def set_psi(self, psi_prob: float, max_pool: int = 64) -> None:
         self.vec.set_psi(float(psi_prob), int(max_pool))
+
+    def clear_psi_pool(self) -> None:
+        self.vec.clear_psi_pool()
 
     def set_bot_profile(self, profile: str) -> None:
         self.bot_profile = profile
@@ -445,10 +455,16 @@ class RustSimBackend:
         next_obs, rews_np, dones_np, winners = self.vec.step_batch_vs_bot(
             paths, self.policy_sides, self.bot_temperature
         )
+        dones_arr = np.asarray(dones_np, dtype=np.bool_)
+        from_psi_flags = (
+            [bool(x) for x in self.vec.last_done_from_psi()]
+            if bool(dones_arr.any())
+            else [False] * self.num_envs
+        )
         outcomes: List[EpisodeOutcome] = []
         opp_name = f"rust_{self.bot_profile}_bot"
         for i in range(self.num_envs):
-            if bool(dones_np[i]):
+            if bool(dones_arr[i]):
                 w = winners[i]
                 won = None if w is None else (int(w) == self.policy_sides[i])
                 outcomes.append(
@@ -457,23 +473,32 @@ class RustSimBackend:
                         won=won,
                         policy_side=self.policy_sides[i],
                         opponent_name=opp_name,
+                        from_psi=from_psi_flags[i],
                     )
                 )
         return BatchStepResult(
             obs_list=list(next_obs),
             rewards=np.asarray(rews_np, dtype=np.float32),
-            dones=np.asarray(dones_np, dtype=np.bool_),
+            dones=dones_arr,
             winners=[None if w is None else int(w) for w in winners],
             outcomes=outcomes,
+            from_psi_flags=from_psi_flags,
         )
 
     def step_two_player(self, paths: List[List[int]]) -> BatchStepResult:
         next_obs, rews_np, dones_np, winners = self.vec.step_batch(paths)
+        dones_arr = np.asarray(dones_np, dtype=np.bool_)
+        from_psi_flags = (
+            [bool(x) for x in self.vec.last_done_from_psi()]
+            if bool(dones_arr.any())
+            else [False] * self.num_envs
+        )
         return BatchStepResult(
             obs_list=list(next_obs),
             rewards=np.asarray(rews_np, dtype=np.float32),
-            dones=np.asarray(dones_np, dtype=np.bool_),
+            dones=dones_arr,
             winners=[None if w is None else int(w) for w in winners],
+            from_psi_flags=from_psi_flags,
         )
 
     def close(self) -> None:

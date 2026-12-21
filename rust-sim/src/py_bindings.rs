@@ -38,7 +38,8 @@ use crate::physical::{
 use crate::rng::{FastRng, RngSource, TapeRng};
 use crate::state::{GameState, MacroAction, PendingWeaponAttack};
 use crate::types::{
-    Coords, Facing, GroundMoveMode, Location, MoveMode, Phase, PhysicalKind, UnitClass,
+    bv_skill_multiplier, Coords, Facing, GroundMoveMode, Location, MoveMode, Phase, PhysicalKind,
+    UnitClass,
 };
 use crate::unit::Unit;
 
@@ -355,6 +356,10 @@ struct EnvWorker {
     bot_personality: PrincessPersonality,
     /// Policy-side potential `Phi_t(s_t)` at the previous policy-turn boundary for exact RL-step PBRS
     last_policy_phi: f32,
+    /// Whether the currently active episode in this worker was initialized from `psi_pool`
+    cur_from_psi: bool,
+    /// Whether the most recently completed episode on the last step originated from `psi_pool`
+    last_done_from_psi: bool,
     /// In-memory mid-game PSI snapshot ring buffer `(board_idx, GameState)`
     psi_pool: Vec<(usize, GameState)>,
     psi_cursor: usize,
@@ -376,6 +381,7 @@ pub struct VecBattleTechEnv {
     bot_profile: BotProfile,
     use_deployment: bool,
     force_mix: String,
+    skill_diversity: bool,
     workers: Vec<EnvWorker>,
 }
 
@@ -659,6 +665,138 @@ impl VecBattleTechEnv {
         (t0, best_t1)
     }
 
+    #[inline]
+    fn draw_unit_skill(rng: &mut FastRng) -> (u8, u8) {
+        let r = rng.random_int(100);
+        if r < 5 {
+            (2, 3) // Ace commander (1.68x)
+        } else if r < 35 {
+            (3, 4) // Veteran (1.32x)
+        } else if r < 75 {
+            (4, 5) // Regular (1.00x)
+        } else {
+            (5, 6) // Green (0.86x)
+        }
+    }
+
+    #[inline]
+    fn draw_team_skill(rng: &mut FastRng) -> (u8, u8) {
+        let r = rng.random_int(100);
+        if r < 40 {
+            (3, 4) // Veteran (1.32x)
+        } else if r < 75 {
+            (4, 5) // Regular (1.00x)
+        } else {
+            (5, 6) // Green (0.86x)
+        }
+    }
+
+    #[inline]
+    fn adjusted_lance_bv(
+        mechs: &[Arc<(UnitTemplate, String, f32)>],
+        idxs: &[usize],
+        skills: &[(u8, u8)],
+    ) -> f32 {
+        idxs.iter()
+            .zip(skills.iter())
+            .map(|(&mi, &(g, p))| {
+                let is_inf = matches!(mechs[mi].0, UnitTemplate::Infantry(_));
+                mechs[mi].2 * bv_skill_multiplier(g, p, is_inf)
+            })
+            .sum()
+    }
+
+    /// Sample balanced forces and optional per-unit / uniform TechManual p. 315 pilot skills.
+    /// When `skill_diversity == false`, returns exact `4/5` Regular on all units (bit-exact legacy behavior).
+    /// When `skill_diversity == true`:
+    /// - 15% mirrored-roster asymmetric-skill matchups (`4/5 vs 3/4`, `3/4 vs 4/5`, `4/5 vs 5/6`, `5/6 vs 4/5`)
+    ///   for direct underdog/favorite Critic calibration (e.g. `watch_live_match.py --princess-skill 3/4`).
+    /// - 85% BV2-balanced matchups (within `<= 6%` total skill-adjusted BV2):
+    ///   - 35% standard `4/5` Regular on all units
+    ///   - 65% skill-randomized (50% per-unit heterogeneous crews within each lance for within-match
+    ///     focus-fire / threat discrimination, 50% uniform-tier team skills).
+    fn sample_balanced_lances_with_skills(
+        mechs: &[Arc<(UnitTemplate, String, f32)>],
+        ts: usize,
+        force_mix: &str,
+        skill_diversity: bool,
+        rng: &mut FastRng,
+    ) -> (Vec<usize>, Vec<usize>, Vec<(u8, u8)>, Vec<(u8, u8)>) {
+        if !skill_diversity {
+            let (t0, t1) = Self::sample_balanced_lances(mechs, ts, force_mix, rng);
+            return (t0, t1, vec![(4, 5); ts], vec![(4, 5); ts]);
+        }
+
+        // 15% Mirrored-roster asymmetric-skill (uncompensated Veteran/Green calibration)
+        if rng.random_int(100) < 15 {
+            let (t0, _) = Self::sample_balanced_lances(mechs, ts, force_mix, rng);
+            let pairs = [((4, 5), (3, 4)), ((3, 4), (4, 5)), ((4, 5), (5, 6)), ((5, 6), (4, 5))];
+            let (s0, s1) = pairs[rng.random_int(pairs.len() as u32) as usize];
+            return (t0.clone(), t0, vec![s0; ts], vec![s1; ts]);
+        }
+
+        // 85% BV2-balanced: 35% pure 4/5 Regular, 65% skill-randomized
+        if rng.random_int(100) < 35 {
+            let (t0, t1) = Self::sample_balanced_lances(mechs, ts, force_mix, rng);
+            return (t0, t1, vec![(4, 5); ts], vec![(4, 5); ts]);
+        }
+
+        let (sk0, sk1): (Vec<(u8, u8)>, Vec<(u8, u8)>) = if rng.random_int(2) == 0 {
+            // Per-unit heterogeneous crews within each lance
+            let a = (0..ts).map(|_| Self::draw_unit_skill(rng)).collect();
+            let b = (0..ts).map(|_| Self::draw_unit_skill(rng)).collect();
+            (a, b)
+        } else {
+            // Uniform-tier team skills (matched or asymmetric, compensated via BV2)
+            let s0 = Self::draw_team_skill(rng);
+            let s1 = Self::draw_team_skill(rng);
+            (vec![s0; ts], vec![s1; ts])
+        };
+
+        let (t0, _) = Self::sample_balanced_lances(mechs, ts, force_mix, rng);
+        if sk0 == sk1 && rng.random_int(2) == 0 {
+            return (t0.clone(), t0, sk0, sk1);
+        }
+
+        let adj0 = Self::adjusted_lance_bv(mechs, &t0, &sk0).max(1.0);
+        // Preserve movement-archetype slot parity while matching total TechManual BV2 <= 6%
+        let mut best_t1 = t0.clone();
+        let mut best_rel = (Self::adjusted_lance_bv(mechs, &t0, &sk1) - adj0).abs() / adj0;
+        for _ in 0..64 {
+            let (_, cand) = Self::sample_balanced_lances(mechs, ts, force_mix, rng);
+            let adj1 = Self::adjusted_lance_bv(mechs, &cand, &sk1);
+            let rel = (adj1 - adj0).abs() / adj0;
+            if rel < best_rel {
+                best_rel = rel;
+                best_t1 = cand;
+                if best_rel <= 0.06 {
+                    break;
+                }
+            }
+        }
+        (t0, best_t1, sk0, sk1)
+    }
+
+    fn apply_team_skills(state: &mut GameState, sk0: &[(u8, u8)], sk1: &[(u8, u8)]) {
+        let mut i0 = 0usize;
+        let mut i1 = 0usize;
+        for u in &mut state.units {
+            if u.player == 0 {
+                if let Some(&(g, p)) = sk0.get(i0) {
+                    u.gunnery = g;
+                    u.piloting = p;
+                }
+                i0 += 1;
+            } else {
+                if let Some(&(g, p)) = sk1.get(i1) {
+                    u.gunnery = g;
+                    u.piloting = p;
+                }
+                i1 += 1;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn reset_worker(
         worker: &mut EnvWorker,
@@ -673,6 +811,7 @@ impl VecBattleTechEnv {
         bot_profile: BotProfile,
         use_deployment: bool,
         force_mix: &str,
+        skill_diversity: bool,
     ) {
         worker.bot_personality = match bot_profile {
             BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
@@ -689,6 +828,7 @@ impl VecBattleTechEnv {
             let (bi, snap) = &worker.psi_pool[pick];
             worker.board_idx = *bi;
             worker.state = snap.clone();
+            worker.cur_from_psi = true;
             worker.state.bv_weight = bv_weight;
             worker.state.kill_weight = kill_weight;
             worker.state.shaping_gamma = shaping_gamma;
@@ -701,10 +841,17 @@ impl VecBattleTechEnv {
             return;
         }
 
+        worker.cur_from_psi = false;
         let ts = team_sizes[worker.rng.random_int(team_sizes.len() as u32) as usize];
         let bi = Self::pick_scale_aware_board(boards, ts, &mut worker.rng);
         worker.board_idx = bi;
-        let (t0_idx, t1_idx) = Self::sample_balanced_lances(mechs, ts, force_mix, &mut worker.rng);
+        let (t0_idx, t1_idx, sk0, sk1) = Self::sample_balanced_lances_with_skills(
+            mechs,
+            ts,
+            force_mix,
+            skill_diversity,
+            &mut worker.rng,
+        );
         worker.team0_indices = t0_idx.clone();
         worker.team1_indices = t1_idx.clone();
         let t0: Vec<(UnitTemplate, String)> = t0_idx
@@ -731,6 +878,9 @@ impl VecBattleTechEnv {
             use_deployment,
             &mut worker.rng,
         );
+        if skill_diversity {
+            Self::apply_team_skills(&mut worker.state, &sk0, &sk1);
+        }
         worker.state.bv_weight = bv_weight;
         worker.state.kill_weight = kill_weight;
         worker.state.shaping_gamma = shaping_gamma;
@@ -806,7 +956,7 @@ impl VecBattleTechEnv {
 #[pymethods]
 impl VecBattleTechEnv {
     #[new]
-    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform"))]
+    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         num_envs: usize,
@@ -818,6 +968,7 @@ impl VecBattleTechEnv {
         team_sizes: Option<Vec<usize>>,
         use_deployment: bool,
         force_mix: &str,
+        skill_diversity: bool,
     ) -> PyResult<Self> {
         if num_envs == 0 || mech_paths.is_empty() {
             return Err(PyValueError::new_err(
@@ -874,8 +1025,13 @@ impl VecBattleTechEnv {
                 );
                 let ts = resolved_sizes[i % resolved_sizes.len()];
                 let bi = Self::pick_scale_aware_board(&boards, ts, &mut rng);
-                let (t0_idx, t1_idx) =
-                    Self::sample_balanced_lances(&mechs, ts, &fm_owned, &mut rng);
+                let (t0_idx, t1_idx, sk0, sk1) = Self::sample_balanced_lances_with_skills(
+                    &mechs,
+                    ts,
+                    &fm_owned,
+                    skill_diversity,
+                    &mut rng,
+                );
                 let t0: Vec<(UnitTemplate, String)> = t0_idx
                     .iter()
                     .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
@@ -890,7 +1046,7 @@ impl VecBattleTechEnv {
                 } else {
                     max_rounds
                 };
-                let state = GameState::new_combined_skirmish(
+                let mut state = GameState::new_combined_skirmish(
                     b_arc.0.clone(),
                     b_arc.1.clone(),
                     &t0,
@@ -900,6 +1056,9 @@ impl VecBattleTechEnv {
                     use_deployment,
                     &mut rng,
                 );
+                if skill_diversity {
+                    Self::apply_team_skills(&mut state, &sk0, &sk1);
+                }
                 let (cur_graph, cur_tree) =
                     build_graph_and_action_tree(&state, &b_arc.2, state.active_player);
                 EnvWorker {
@@ -913,6 +1072,8 @@ impl VecBattleTechEnv {
                     episodes_completed: 0,
                     bot_personality: PrincessPersonality::default_balanced(),
                     last_policy_phi: 0.0,
+                    cur_from_psi: false,
+                    last_done_from_psi: false,
                     psi_pool: Vec::new(),
                     psi_cursor: 0,
                 }
@@ -933,6 +1094,7 @@ impl VecBattleTechEnv {
             bot_profile: BotProfile::Princess,
             use_deployment,
             force_mix: fm_owned,
+            skill_diversity,
             workers,
         })
     }
@@ -991,6 +1153,21 @@ impl VecBattleTechEnv {
         self.workers.iter().map(|w| w.psi_pool.len()).collect()
     }
 
+    fn clear_psi_pool(&mut self) {
+        for w in &mut self.workers {
+            w.psi_pool.clear();
+            w.psi_cursor = 0;
+        }
+    }
+
+    fn cur_from_psi(&self) -> Vec<bool> {
+        self.workers.iter().map(|w| w.cur_from_psi).collect()
+    }
+
+    fn last_done_from_psi(&self) -> Vec<bool> {
+        self.workers.iter().map(|w| w.last_done_from_psi).collect()
+    }
+
     fn set_bot_profile(&mut self, profile: &str) -> PyResult<()> {
         self.bot_profile = BotProfile::parse_str(profile).map_err(PyValueError::new_err)?;
         for w in &mut self.workers {
@@ -1019,11 +1196,13 @@ impl VecBattleTechEnv {
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
+        let skill_div = self.skill_diversity;
         py.allow_threads(|| {
             self.workers.par_iter_mut().for_each(|w| {
+                w.last_done_from_psi = false;
                 Self::reset_worker(
                     w, boards, mechs, team_sizes, max_rounds, bv_weight, kill_weight,
-                    shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
+                    shaping_gamma, psi_prob, bot_profile, use_dep, force_mix, skill_div,
                 );
                 w.last_policy_phi = w.state.shaping_potential();
             });
@@ -1104,6 +1283,7 @@ impl VecBattleTechEnv {
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
+        let skill_div = self.skill_diversity;
 
         let res: Vec<Result<(), String>> = py.allow_threads(|| {
             self.workers
@@ -1111,10 +1291,12 @@ impl VecBattleTechEnv {
                 .zip(policy_sides.par_iter())
                 .map(|(w, &pside)| {
                     let sign = if pside == 0 { 1.0f32 } else { -1.0f32 };
+                    w.last_done_from_psi = false;
                     loop {
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
                             kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
+                            skill_div,
                         );
                         Self::advance_bot_turns(w, boards, pside, bot_temperature, bot_profile)?;
                         if !w.state.done {
@@ -1175,6 +1357,7 @@ impl VecBattleTechEnv {
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
+        let skill_div = self.skill_diversity;
 
         let step_results: Vec<Result<(f32, bool, Option<u8>), String>> = py.allow_threads(|| {
             self.workers
@@ -1220,11 +1403,13 @@ impl VecBattleTechEnv {
                     let total_r = r_term + (shaping_gamma * phi_next - phi_prev);
 
                     if done {
+                        w.last_done_from_psi = w.cur_from_psi;
                         w.episodes_completed += 1;
                         loop {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
                                 kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
+                                skill_div,
                             );
                             Self::advance_bot_turns(
                                 w,
@@ -1239,6 +1424,7 @@ impl VecBattleTechEnv {
                             }
                         }
                     } else {
+                        w.last_done_from_psi = false;
                         w.last_policy_phi = phi_next;
                     }
                     Ok((total_r, done, winner))
@@ -1296,6 +1482,7 @@ impl VecBattleTechEnv {
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
+        let skill_div = self.skill_diversity;
 
         let step_results: Vec<Result<([f32; 2], bool, Option<u8>), String>> = py.allow_threads(|| {
             self.workers
@@ -1304,18 +1491,22 @@ impl VecBattleTechEnv {
                 .map(|(w, path)| {
                     if path.is_empty() {
                         // Clean no-op freeze for already-completed trajectories in multi-agent unrolls
+                        w.last_done_from_psi = false;
                         return Ok(([0.0, 0.0], false, None));
                     }
                     let action = w.cur_tree.decode_path(path)?;
                     let out = w.state.apply_macro_action(action, &mut w.rng)?;
                     if out.done {
+                        w.last_done_from_psi = w.cur_from_psi;
                         w.episodes_completed += 1;
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
                             kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
+                            skill_div,
                         );
                         w.last_policy_phi = w.state.shaping_potential();
                     } else {
+                        w.last_done_from_psi = false;
                         Self::maybe_store_psi(w, psi_max_pool);
                         let b_arc = &boards[w.board_idx];
                         let (g, t) =
@@ -1364,6 +1555,7 @@ impl VecBattleTechEnv {
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
+        let skill_div = self.skill_diversity;
         let total_eps: usize = py.allow_threads(|| {
             self.workers
                 .par_iter_mut()
@@ -1379,6 +1571,7 @@ impl VecBattleTechEnv {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
                                 kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
+                                skill_div,
                             );
                         } else {
                             let b_arc = &boards[w.board_idx];
@@ -1417,6 +1610,7 @@ impl VecBattleTechEnv {
         let bot_profile = self.bot_profile;
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
+        let skill_div = self.skill_diversity;
         let total_eps: usize = py.allow_threads(|| {
             self.workers
                 .par_iter_mut()
@@ -1439,6 +1633,7 @@ impl VecBattleTechEnv {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
                                 kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
+                                skill_div,
                             );
                         } else {
                             let b_arc = &boards[w.board_idx];

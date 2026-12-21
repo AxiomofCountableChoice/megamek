@@ -30,7 +30,7 @@ pub const ACTION_CONT_DIM: usize = 7;
 pub const ACTION_FEAT_DIM: usize = ACTION_CONT_OFFSET + ACTION_CONT_DIM;
 pub const NUM_EDGE_TYPES: usize = 28;
 pub const LOS_TARGET_ATTR_DIM: usize = 7;
-pub const LOS_THREAT_ATTR_DIM: usize = 4;
+pub const LOS_THREAT_ATTR_DIM: usize = 6;
 
 /// Canonical 28 bidirectional HGT edge names matching `schema/state_schema.json`.
 pub const EDGE_TYPE_NAMES: [&str; NUM_EDGE_TYPES] = [
@@ -974,57 +974,68 @@ pub fn build_graph_and_action_tree_with_selectable(
                 ]);
             }
         }
-        // Compute LOSThreat / partialCover against candidate reachable/deployment hexes of opposing units
+        // Compute pure geometric LOSThreat / partialCover against candidate reachable/deployment
+        // hexes of opposing units (no enemy.max_r truncation; disambiguates Height-2 standing Mek
+        // vs Height-1 Tank/Infantry/Prone-Mek/Hover-surface LOS via `[can_see_h2, can_see_h1]`).
         if u.player != perspective_player {
-            let max_r = u
-                .weapons
-                .iter()
-                .filter(|w| !w.destroyed && !w.jammed)
-                .map(|w| {
-                    if let Some(iw) = w.infantry_weapon {
-                        iw.combat_long_range() as u16
+            for &hidx in &friendly_candidate_hexes {
+                let hc = state.board.coords_of(crate::types::HexIdx(hidx));
+                let d = coords_distance(u.pos, hc);
+                if d == 0 {
+                    continue;
+                }
+                let hx_opt = state.board.get(hc);
+                let h2_elev = hx_opt
+                    .map(|hx| if hx.water > 0 { -(hx.water as i32) } else { 0 })
+                    .unwrap_or(0);
+                let los_h2 = calculate_los(
+                    &state.board,
+                    u.pos,
+                    u.elevation,
+                    u.height() == 0,
+                    hc,
+                    h2_elev,
+                    false,
+                );
+                let los_h1 = calculate_los(
+                    &state.board,
+                    u.pos,
+                    u.elevation,
+                    u.height() == 0,
+                    hc,
+                    0,
+                    true,
+                );
+                if los_h2.can_see || los_h1.can_see {
+                    let h_elev_eff = if los_h2.can_see { h2_elev } else { 0 };
+                    let h_abs_elev = hx_opt.map(|hx| hx.elev as i32).unwrap_or(0) + h_elev_eff;
+                    let elev_diff = (u_abs_elev - h_abs_elev) as f32 / 10.0;
+                    let raw_mod = if los_h2.can_see {
+                        los_h2.los_mod_value
                     } else {
-                        w.kind.spec().long_range as u16
-                    }
-                })
-                .max()
-                .unwrap_or(0);
-            if max_r > 0 {
-                for &hidx in &friendly_candidate_hexes {
-                    let hc = state.board.coords_of(crate::types::HexIdx(hidx));
-                    let d = coords_distance(u.pos, hc);
-                    if d == 0 || d > max_r {
-                        continue;
-                    }
-                    let hx_opt = state.board.get(hc);
-                    let h_elev = hx_opt
-                        .map(|hx| if hx.water > 0 { -(hx.water as i32) } else { 0 })
-                        .unwrap_or(0);
-                    let los = calculate_los(
-                        &state.board,
-                        u.pos,
-                        u.elevation,
-                        u.height() == 0,
-                        hc,
-                        h_elev,
-                        false,
-                    );
-                    if los.can_see {
-                        let h_abs_elev = hx_opt.map(|hx| hx.elev as i32).unwrap_or(0) + h_elev;
-                        let elev_diff = (u_abs_elev - h_abs_elev) as f32 / 10.0;
-                        let los_mod = (los.los_mod_value.clamp(0, 4) as f32) / 4.0;
-                        let rel_cos = (coords_radian(u.pos, hc)
-                            - (u.facing.as_u8() as f64) * pi_over_3)
-                            .cos() as f32;
-                        let attr4 = [d as f32 / 24.0, elev_diff, los_mod, rel_cos];
-                        edges[23].push(ui, hidx as usize); // LOSThreat
-                        los_threat_attr.extend_from_slice(&attr4);
-                        edges[24].push(hidx as usize, ui); // threatenedByLOS
-                        threatened_by_los_attr.extend_from_slice(&attr4);
-                        if los.target_cover != 0 {
-                            edges[26].push(ui, hidx as usize); // partialCover
-                            edges[27].push(hidx as usize, ui); // providesCoverAgainst
-                        }
+                        los_h1.los_mod_value
+                    };
+                    let los_mod = (raw_mod.clamp(0, 4) as f32) / 4.0;
+                    let rel_cos = (coords_radian(u.pos, hc)
+                        - (u.facing.as_u8() as f64) * pi_over_3)
+                        .cos() as f32;
+                    let can_see_h2 = if los_h2.can_see { 1.0 } else { 0.0 };
+                    let can_see_h1 = if los_h1.can_see { 1.0 } else { 0.0 };
+                    let attr6 = [
+                        d as f32 / 24.0,
+                        elev_diff,
+                        los_mod,
+                        rel_cos,
+                        can_see_h2,
+                        can_see_h1,
+                    ];
+                    edges[23].push(ui, hidx as usize); // LOSThreat
+                    los_threat_attr.extend_from_slice(&attr6);
+                    edges[24].push(hidx as usize, ui); // threatenedByLOS
+                    threatened_by_los_attr.extend_from_slice(&attr6);
+                    if los_h2.can_see && los_h2.target_cover != 0 {
+                        edges[26].push(ui, hidx as usize); // partialCover
+                        edges[27].push(hidx as usize, ui); // providesCoverAgainst
                     }
                 }
             }

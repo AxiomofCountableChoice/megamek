@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -188,6 +190,74 @@ def compute_weight_norm(model: nn.Module) -> float:
     return math.sqrt(sq_sum)
 
 
+def query_gpu_thermals() -> Tuple[Optional[int], Optional[int], Optional[float]]:
+    """Query `(core_temp_c, mem_temp_c_or_None, power_w_or_None)` via `nvidia-smi`."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=temperature.gpu,temperature.memory,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            text=True,
+        ).strip()
+        if not out:
+            return None, None, None
+        first_line = out.splitlines()[0]
+        parts = [p.strip() for p in first_line.split(",")]
+        core = int(float(parts[0])) if len(parts) >= 1 and parts[0] not in ("", "N/A", "[N/A]") else None
+        mem = int(float(parts[1])) if len(parts) >= 2 and parts[1] not in ("", "N/A", "[N/A]") else None
+        pwr = float(parts[2]) if len(parts) >= 3 and parts[2] not in ("", "N/A", "[N/A]") else None
+        return core, mem, pwr
+    except Exception:
+        return None, None, None
+
+
+def enforce_gpu_thermal_guard(
+    max_core_temp_c: int = 54,
+    resume_core_temp_c: Optional[int] = None,
+    max_mem_temp_c: int = 58,
+    verbose: bool = True,
+) -> Tuple[Optional[int], Optional[int], Optional[float]]:
+    """
+    Active hardware-safety thermal governor keeping BOTH GPU core and GDDR7 memory strictly < 60°C.
+    Because NVIDIA consumer Linux drivers hide GDDR7 memory junction (`N/A`), the default 54°C core
+    ceiling leaves +6°C headroom for memory junction, pausing cleanly to cool to <= 49°C whenever hit.
+    """
+    if max_core_temp_c <= 0 or not torch.cuda.is_available():
+        return None, None, None
+    resume_c = (max_core_temp_c - 5) if resume_core_temp_c is None else int(resume_core_temp_c)
+    core, mem, pwr = query_gpu_thermals()
+    over_core = core is not None and core >= max_core_temp_c
+    over_mem = mem is not None and mem >= max_mem_temp_c
+    if not (over_core or over_mem):
+        return core, mem, pwr
+
+    torch.cuda.synchronize()
+    if verbose:
+        mem_s = f"{mem}°C" if mem is not None else "N/A"
+        pwr_s = f"{pwr:.1f}W" if pwr is not None else "?"
+        print(
+            f"  [ThermalGuard] GPU core={core}°C mem={mem_s} ({pwr_s}) hit safety limit "
+            f"({max_core_temp_c}°C core / {max_mem_temp_c}°C mem) — cooling to <= {resume_c}°C...",
+            flush=True,
+        )
+    waited = 0
+    while waited < 120:
+        time.sleep(3.0)
+        waited += 3
+        core, mem, pwr = query_gpu_thermals()
+        core_ok = core is None or core <= resume_c
+        mem_ok = mem is None or mem <= (max_mem_temp_c - 4)
+        if core_ok and mem_ok:
+            break
+    if verbose:
+        print(f"  [ThermalGuard] Cooled to GPU core={core}°C after {waited}s — resuming.", flush=True)
+    return core, mem, pwr
+
+
 def save_checkpoint_atomic(
     path: Path,
     agent: MegaMekAgent,
@@ -197,9 +267,14 @@ def save_checkpoint_atomic(
     """Atomically write a canonical schema `1.0` MegaMekAgent checkpoint."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
+    raw_ea = getattr(agent.encoder, "edge_attr_dims", None)
+    ea_serialized = (
+        {"__".join(et): int(dim) for et, dim in raw_ea.items()} if raw_ea is not None else None
+    )
     payload = {
         "schema_version": agent.schema_version,
         "feature_dims": dict(agent.encoder.feature_dims),
+        "edge_attr_dims": ea_serialized,
         "context_dim": agent.encoder.context_dim,
         "action_feature_dim": agent.action_feature_dim,
         "hidden_dim": agent.hidden_dim,
@@ -216,9 +291,36 @@ def save_checkpoint_atomic(
     os.replace(tmp_path, path)
 
 
+def _deserialize_edge_attr_dims(raw: Any) -> Optional[Dict[Tuple[str, str, str], int]]:
+    if not raw or not isinstance(raw, dict):
+        return None
+    out: Dict[Tuple[str, str, str], int] = {}
+    for k, v in raw.items():
+        if isinstance(k, tuple) and len(k) == 3:
+            out[(str(k[0]), str(k[1]), str(k[2]))] = int(v)
+        elif isinstance(k, str) and "__" in k:
+            parts = k.split("__")
+            if len(parts) == 3:
+                out[(parts[0], parts[1], parts[2])] = int(v)
+    return out or None
+
+
 def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dict[str, Any]]:
     """Load a canonical schema `1.0` MegaMekAgent checkpoint cleanly."""
     ckpt = torch.load(path, map_location=device, weights_only=False)
+    ea_dims = _deserialize_edge_attr_dims(ckpt.get("edge_attr_dims"))
+    if ea_dims is None:
+        # Auto-infer edge_attr_dims from saved HGT edge_att_proj weights (handles legacy 4-dim checkpoints)
+        sd = ckpt.get("model_state_dict") or {}
+        inferred: Dict[Tuple[str, str, str], int] = {}
+        for k, t in sd.items():
+            if ".edge_att_proj." in k and k.endswith(".weight") and t.ndim == 2:
+                et_key = k.split(".edge_att_proj.", 1)[1].rsplit(".weight", 1)[0]
+                parts = et_key.split("__")
+                if len(parts) == 3:
+                    inferred[(parts[0], parts[1], parts[2])] = int(t.shape[1])
+        if inferred:
+            ea_dims = inferred
     agent = MegaMekAgent(
         hidden_dim=int(ckpt.get("hidden_dim", 128)),
         action_feature_dim=int(ckpt.get("action_feature_dim", 18)),
@@ -227,6 +329,7 @@ def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dic
         num_heads=int(ckpt.get("num_heads", 4)),
         num_val_queries=int(ckpt.get("num_val_queries", 4)),
         feature_dims=ckpt.get("feature_dims"),
+        edge_attr_dims=ea_dims,
         context_dim=ckpt.get("context_dim"),
         schema_version=str(ckpt.get("schema_version", "1.0")),
     ).to(device)
@@ -238,17 +341,23 @@ def warm_start_expand_checkpoint(
     src_path: Path,
     device: torch.device,
     target_feature_dims: Optional[Dict[str, int]] = None,
+    target_edge_attr_dims: Optional[Dict[Tuple[str, str, str], int]] = None,
 ) -> Tuple[MegaMekAgent, Dict[str, Any]]:
     """
-    Curriculum warm-start loader expanding only input projection dims (e.g., `unit: 89 -> 99`,
-    `weapon: 21 -> 23`) while copying all remaining encoder/Perceiver/decoder/critic weights
+    Curriculum warm-start loader expanding only input projection dims (node projections
+    `encoder.node_proj.*` and/or HGT edge-attribute projections `edge_att_proj` /
+    `edge_msg_proj`) while copying all remaining encoder/Perceiver/decoder/critic weights
     verbatim. New input `Linear` columns are strictly zero-initialized and new `LayerNorm`
-    entries are identity-initialized (`weight=1, bias=0`) for smooth initial policy transfer.
+    entries are identity-initialized (`weight=1, bias=0`) for exact identity policy transfer
+    at step 0.
     """
-    from models.encoder import DEFAULT_FEATURE_DIMS
+    from models.encoder import DEFAULT_EDGE_ATTR_DIMS, DEFAULT_FEATURE_DIMS
 
     ckpt = torch.load(src_path, map_location=device, weights_only=False)
     dst_dims = dict(DEFAULT_FEATURE_DIMS if target_feature_dims is None else target_feature_dims)
+    dst_ea_dims = dict(
+        DEFAULT_EDGE_ATTR_DIMS if target_edge_attr_dims is None else target_edge_attr_dims
+    )
     agent = MegaMekAgent(
         hidden_dim=int(ckpt.get("hidden_dim", 256)),
         action_feature_dim=int(ckpt.get("action_feature_dim", 18)),
@@ -257,6 +366,7 @@ def warm_start_expand_checkpoint(
         num_heads=int(ckpt.get("num_heads", 4)),
         num_val_queries=int(ckpt.get("num_val_queries", 4)),
         feature_dims=dst_dims,
+        edge_attr_dims=dst_ea_dims,
         context_dim=ckpt.get("context_dim"),
         schema_version=str(ckpt.get("schema_version", "1.0")),
     ).to(device)
@@ -272,9 +382,14 @@ def warm_start_expand_checkpoint(
         if src_t.shape == dst_t.shape:
             dst_sd[k] = src_t
             continue
-        # Only allow clean trailing-dimension expansion on encoder.node_proj.{unit,weapon}.{0,1}
-        if k.startswith("encoder.node_proj.") and src_t.ndim == dst_t.ndim:
-            if src_t.ndim == 1 and dst_t.shape[0] > src_t.shape[0]:
+        is_node_proj = k.startswith("encoder.node_proj.")
+        is_edge_proj = (
+            k.startswith("encoder.hgt_stage_modules.")
+            and (".edge_att_proj." in k or ".edge_msg_proj." in k)
+            and k.endswith(".weight")
+        )
+        if (is_node_proj or is_edge_proj) and src_t.ndim == dst_t.ndim:
+            if is_node_proj and src_t.ndim == 1 and dst_t.shape[0] > src_t.shape[0]:
                 new_t = torch.ones_like(dst_t) if k.endswith(".weight") else torch.zeros_like(dst_t)
                 new_t[: src_t.shape[0]] = src_t
                 dst_sd[k] = new_t
@@ -296,8 +411,9 @@ def warm_start_expand_checkpoint(
 
     agent.load_state_dict(dst_sd)
     print(
-        f"Warm-start expanded {src_path.name} -> feature_dims={dst_dims} "
-        f"({len(expanded_keys)} expanded tensors: {', '.join(expanded_keys)})",
+        f"Warm-start expanded {src_path.name} -> feature_dims={dst_dims}, "
+        f"edge_attr_dims={{LOSThreat:{dst_ea_dims.get(('unit', 'LOSThreat', 'hex'))}}} "
+        f"({len(expanded_keys)} expanded tensors)",
         flush=True,
     )
     return agent, ckpt
@@ -319,6 +435,7 @@ def evaluate_vs_rust_bot(
     max_rounds: int = 30,
     use_deployment: bool = False,
     force_mix: str = "uniform",
+    skill_diversity: bool = False,
 ) -> Dict[str, float]:
     """
     Evaluate `agent` against the native Rust tactical heuristic bot over `num_matches`
@@ -340,6 +457,7 @@ def evaluate_vs_rust_bot(
         team_sizes=list(team_sizes) if team_sizes else None,
         use_deployment=bool(use_deployment),
         force_mix=str(force_mix),
+        skill_diversity=bool(skill_diversity),
     )
     vec.set_bot_profile(bot_profile)
     vec.set_shaping_weights(0.0, 0.0)

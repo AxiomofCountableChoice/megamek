@@ -23,6 +23,7 @@ from training.backends import (
 from training.bc import BCSample
 from training.common import (
     compute_annealed_weight,
+    enforce_gpu_thermal_guard,
     evaluate_vs_rust_bot,
     save_checkpoint_atomic,
 )
@@ -90,6 +91,9 @@ def train_stage1_vs_bot(
     max_rounds: int = 30,
     use_deployment: bool = False,
     force_mix: str = "uniform",
+    skill_diversity: bool = False,
+    max_gpu_temp: int = 54,
+    input_proj_lr_mult: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Purely model-free Pure 1-Pass Macro-Level IMPALA V-Trace vs. stationary opponent
@@ -117,6 +121,7 @@ def train_stage1_vs_bot(
         resume_opt_state=resume_opt_state,
         role_name="stage1",
         seed=seed,
+        input_proj_lr_mult=input_proj_lr_mult,
     )
     if const_lr:
         scheduler = torch.optim.lr_scheduler.LambdaLR(engine.optimizer, lr_lambda=lambda _e: 1.0)
@@ -174,6 +179,7 @@ def train_stage1_vs_bot(
                 max_rounds=max_rounds,
                 use_deployment=use_deployment,
                 force_mix=force_mix,
+                skill_diversity=skill_diversity,
             )
         backends.append(be)
         workers.append(
@@ -232,6 +238,7 @@ def train_stage1_vs_bot(
 
             if not in_critic_warmup:
                 scheduler.step()
+            enforce_gpu_thermal_guard(max_core_temp_c=max_gpu_temp)
 
             elapsed = max(time.perf_counter() - t_start, 1e-6)
             sps = engine.total_env_steps / elapsed
@@ -401,7 +408,7 @@ def train_stage2_league(
     bv_weight_final: float = 0.0,
     kill_weight_init: float = 0.0,
     kill_weight_final: float = 0.0,
-    psi_prob: float = 0.25,
+    psi_prob: float = 0.0,
     bot_profile: str = "princess_varied",
     include_legacy_anchor: bool = False,
     anchor_prob: float = 0.25,
@@ -437,6 +444,9 @@ def train_stage2_league(
     max_rounds: int = 30,
     use_deployment: bool = False,
     force_mix: str = "uniform",
+    skill_diversity: bool = False,
+    max_gpu_temp: int = 54,
+    input_proj_lr_mult: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Stage 2 Self-Play League entrypoint delegating directly to `NashLeagueCoordinator`.
@@ -500,6 +510,8 @@ def train_stage2_league(
         max_rounds=max_rounds,
         use_deployment=use_deployment,
         force_mix=force_mix,
+        skill_diversity=skill_diversity,
+        max_gpu_temp=max_gpu_temp,
     )
     if tournament_only:
         return coord.run_tournament_checkpoint(

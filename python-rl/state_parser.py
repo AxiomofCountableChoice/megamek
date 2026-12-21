@@ -32,7 +32,7 @@ class StateParser:
     GLOBAL_CTX_DIM = 12
     ACTION_FEAT_DIM = 18
     LOS_TARGET_ATTR_DIM = 7
-    LOS_THREAT_ATTR_DIM = 4
+    LOS_THREAT_ATTR_DIM = 6
 
     # Canonical Sub-Action Type IDs (0..10) matching schema/state_schema.json
     ACTION_SELECT_UNIT = 0

@@ -542,6 +542,11 @@ class ImpalaActorWorker:
         self._main_sides = [i % 2 for i in range(backend.num_envs)]
         # Per-env episode-bound opponent assignments (fixed for entire episode duration)
         self._env_opponents: List[Optional[OpponentAssignment]] = [None] * backend.num_envs
+        # Per-env policy-step counters and leading opponent-turn reward accumulator (Fixes 3B/3C & telemetry)
+        self._env_ep_steps: List[int] = [0] * backend.num_envs
+        self._pending_pre_step_rew: List[float] = [0.0] * backend.num_envs
+        self._aborted_outcomes: List[EpisodeOutcome] = []
+        self.max_guard_mult: int = 48  # G_max = 48*T + 64 = 1600 at T=32 (>4x legal 6v1 ceiling)
         self._snapshot_cache: Optional[SnapshotGPUCache] = snapshot_cache
         if two_player and self._snapshot_cache is None and opp_agent_template is not None:
             self._snapshot_cache = SnapshotGPUCache(
@@ -553,6 +558,9 @@ class ImpalaActorWorker:
 
     def reset_backend(self) -> None:
         self._obs_list = self.backend.reset()
+        self._env_ep_steps = [0] * self.backend.num_envs
+        self._pending_pre_step_rew = [0.0] * self.backend.num_envs
+        self._aborted_outcomes.clear()
         if self.two_player and self.opponent_selector is not None:
             self._env_opponents = [self.opponent_selector() for _ in range(self.backend.num_envs)]
 
@@ -597,6 +605,8 @@ class ImpalaActorWorker:
 
         for _t_idx in range(T):
             if self._stop_event is not None and self._stop_event.is_set():
+                self._obs_list = obs_list
+                self._aborted_outcomes.extend(outcomes)
                 return None
             paths, mu_lps_cpu, vp_cpu, step_lps, _step_ver = self.replica.act_batch_obs(
                 obs_list,
@@ -608,6 +618,11 @@ class ImpalaActorWorker:
             tac_tot.add_inplace(extract_tactical_telemetry(obs_list, paths))
 
             step_res = self.backend.step(paths)
+            for i in range(num_envs):
+                self._env_ep_steps[i] += 1
+            for oc in step_res.outcomes:
+                oc.policy_steps = int(self._env_ep_steps[oc.env_idx])
+                self._env_ep_steps[oc.env_idx] = 0
             traj_obs.append(obs_list)
             traj_paths.append(paths)
             traj_mu_lps.append(mu_lps_cpu)
@@ -679,10 +694,12 @@ class ImpalaActorWorker:
         outcomes: List[EpisodeOutcome] = []
         tac_tot = TacticalTelemetry()
 
-        max_guard = T * 24 + 32
+        max_guard = T * int(self.max_guard_mult) + 64
 
         for _guard in range(max_guard):
             if self._stop_event is not None and self._stop_event.is_set():
+                self._obs_list = obs_list
+                self._aborted_outcomes.extend(outcomes)
                 return None
             players = self.backend.active_players()
             for i in range(num_envs):
@@ -776,6 +793,7 @@ class ImpalaActorWorker:
             rews_np = step_res.rewards
             dones_np = step_res.dones
             winners = step_res.winners
+            from_psi_flags = step_res.from_psi_flags or [False] * num_envs
 
             for i in range(num_envs):
                 if frozen[i]:
@@ -784,12 +802,15 @@ class ImpalaActorWorker:
                 r_main = float(rews_np[i, ms])
                 is_done = bool(dones_np[i])
                 if players[i] == ms:
+                    self._env_ep_steps[i] += 1
+                    r_total = r_main + self._pending_pre_step_rew[i]
+                    self._pending_pre_step_rew[i] = 0.0
                     per_env_obs[i].append(obs_list[i])
                     per_env_paths[i].append(chosen_paths[i])
                     per_env_lps[i].append(chosen_lps[i])
                     per_env_step_lps[i].append(chosen_slps[i])
                     per_env_vps[i].append(chosen_vps[i])
-                    per_env_rews[i].append(r_main)
+                    per_env_rews[i].append(r_total)
                     per_env_dones[i].append(1.0 if is_done else 0.0)
                     if len(per_env_obs[i]) == T and is_done:
                         boot_obs[i] = next_obs[i]
@@ -802,6 +823,12 @@ class ImpalaActorWorker:
                             if len(per_env_obs[i]) == T:
                                 boot_obs[i] = next_obs[i]
                                 frozen[i] = True
+                    else:
+                        # Fix 3C: carry leading opponent-turn shaping reward onto step 0; clear if terminated
+                        if is_done:
+                            self._pending_pre_step_rew[i] = 0.0
+                        else:
+                            self._pending_pre_step_rew[i] += r_main
 
                 if is_done:
                     w = winners[i]
@@ -814,45 +841,59 @@ class ImpalaActorWorker:
                             won=won,
                             policy_side=ms,
                             opponent_name=ep_opp.name,
+                            from_psi=bool(from_psi_flags[i]),
+                            policy_steps=int(self._env_ep_steps[i]),
                         )
                     )
+                    self._env_ep_steps[i] = 0
+                    self._pending_pre_step_rew[i] = 0.0
                     # Draw a fresh episode-bound opponent ONLY for the new reset episode
                     self._env_opponents[i] = self.opponent_selector()
             obs_list = next_obs
 
         self._obs_list = obs_list
-        min_t = min(len(x) for x in per_env_obs)
-        if min_t <= 0:
-            raise RuntimeError(f"Actor {self.role_name} collected zero transitions in two-player unroll")
+        if not all(frozen):
+            # Fix 3B: Loud hang detector instead of silent min_t slicing (which desyncs self._obs_list!)
+            stuck = [
+                (
+                    i,
+                    len(per_env_obs[i]),
+                    int(self.backend.active_players()[i]),
+                    int(main_sides[i]),
+                    self._env_opponents[i].name if self._env_opponents[i] is not None else "none",
+                )
+                for i in range(num_envs)
+                if not frozen[i]
+            ]
+            raise RuntimeError(
+                f"ImpalaActorWorker({self.role_name}) hit max_guard={max_guard} (T={T}) before all "
+                f"{num_envs} envs completed their unroll — possible simulator hang! "
+                f"Stuck envs (idx, len, active_p, main_side, opp): {stuck[:8]}"
+            )
 
-        # Exact truncation-safe bootstrap: if max_guard triggered and `min_t < T`, any env `i`
-        # with `len(per_env_obs[i]) > min_t` MUST bootstrap step `min_t - 1` from `per_env_obs[i][min_t]`,
-        # NOT from `boot_obs[i]` captured at step `T`!
         final_boot = [
-            per_env_obs[i][min_t]
-            if len(per_env_obs[i]) > min_t
-            else (boot_obs[i] if boot_obs[i] is not None else obs_list[i])
+            boot_obs[i] if boot_obs[i] is not None else obs_list[i]
             for i in range(num_envs)
         ]
         v_boot_cpu = torch.zeros(num_envs, dtype=torch.float32)
 
-        obs_tn = [[per_env_obs[i][t] for i in range(num_envs)] for t in range(min_t)]
-        paths_tn = [[per_env_paths[i][t] for i in range(num_envs)] for t in range(min_t)]
-        slps_tn = [[per_env_step_lps[i][t] for i in range(num_envs)] for t in range(min_t)]
+        obs_tn = [[per_env_obs[i][t] for i in range(num_envs)] for t in range(T)]
+        paths_tn = [[per_env_paths[i][t] for i in range(num_envs)] for t in range(T)]
+        slps_tn = [[per_env_step_lps[i][t] for i in range(num_envs)] for t in range(T)]
         mu_tn = torch.tensor(
-            [[per_env_lps[i][t] for i in range(num_envs)] for t in range(min_t)],
+            [[per_env_lps[i][t] for i in range(num_envs)] for t in range(T)],
             dtype=torch.float32,
         )
         vp_tn = torch.tensor(
-            [[per_env_vps[i][t] for i in range(num_envs)] for t in range(min_t)],
+            [[per_env_vps[i][t] for i in range(num_envs)] for t in range(T)],
             dtype=torch.float32,
         )
         rew_tn = torch.tensor(
-            [[per_env_rews[i][t] for i in range(num_envs)] for t in range(min_t)],
+            [[per_env_rews[i][t] for i in range(num_envs)] for t in range(T)],
             dtype=torch.float32,
         )
         done_tn = torch.tensor(
-            [[per_env_dones[i][t] for i in range(num_envs)] for t in range(min_t)],
+            [[per_env_dones[i][t] for i in range(num_envs)] for t in range(T)],
             dtype=torch.float32,
         )
 
@@ -864,7 +905,7 @@ class ImpalaActorWorker:
             role_name=self.role_name,
             policy_version=chunk_version,
             num_envs=num_envs,
-            unroll_length=min_t,
+            unroll_length=T,
             obs_per_step=obs_tn,
             boot_obs=final_boot,
             paths=paths_tn,
@@ -883,6 +924,134 @@ class ImpalaActorWorker:
             weapons_fired=tac_tot.weapons_fired,
             tactical=tac_tot,
         )
+
+    @torch.no_grad()
+    def drain_in_flight_episodes(
+        self,
+        only_started: bool = True,
+        max_ticks: int = 4096,
+    ) -> List[EpisodeOutcome]:
+        """
+        Final-shutdown episode drain (Decision 1): step all currently active in-flight
+        matches to natural completion (freezing each env via no-op `[]` the instant its
+        current match ends so zero new matches start) purely to record unbiased, 0%-censored
+        final W/L outcomes into the online `PayoffMatrix`.
+        """
+        if not self.two_player or self._obs_list is None:
+            return []
+        assert isinstance(self.backend, RustSimBackend)
+        obs_list = self._obs_list
+        num_envs = self.backend.num_envs
+        main_sides = self._main_sides
+
+        outcomes: List[EpisodeOutcome] = list(self._aborted_outcomes)
+        self._aborted_outcomes.clear()
+        finished = [
+            (only_started and self._env_ep_steps[i] <= 0) or (self._env_opponents[i] is None)
+            for i in range(num_envs)
+        ]
+        if all(finished):
+            return outcomes
+
+        self.replica.begin_unroll()
+        try:
+            for _tick in range(max_ticks):
+                if all(finished):
+                    break
+                players = self.backend.active_players()
+                main_idx = [i for i in range(num_envs) if not finished[i] and players[i] == main_sides[i]]
+                opp_idx = [i for i in range(num_envs) if not finished[i] and players[i] != main_sides[i]]
+                chosen_paths: List[List[int]] = [[] for _ in range(num_envs)]
+
+                if main_idx:
+                    p_m, _, _, _, _ = self.replica.act_batch_obs(
+                        [obs_list[i] for i in main_idx],
+                        collate_fn=self.backend.collate_obs,
+                        deterministic=False,
+                        temperature=self.rollout_temperature,
+                        return_step_log_probs=False,
+                    )
+                    for k_i, ei in enumerate(main_idx):
+                        chosen_paths[ei] = p_m[k_i]
+
+                if opp_idx:
+                    bot_groups: Dict[Tuple[str, float], List[int]] = {}
+                    replica_groups: Dict[int, Tuple[ModelReplicaSync, List[int]]] = {}
+                    frozen_groups: Dict[str, Tuple[Dict[str, torch.Tensor], List[int]]] = {}
+                    for ei in opp_idx:
+                        env_opp = self._env_opponents[ei]
+                        assert env_opp is not None
+                        if env_opp.is_rust_bot:
+                            bot_groups.setdefault((env_opp.bot_profile, env_opp.bot_temperature), []).append(ei)
+                        elif env_opp.live_replica is not None:
+                            rid = id(env_opp.live_replica)
+                            if rid not in replica_groups:
+                                replica_groups[rid] = (env_opp.live_replica, [])
+                            replica_groups[rid][1].append(ei)
+                        else:
+                            assert env_opp.frozen_state_dict is not None
+                            if env_opp.name not in frozen_groups:
+                                frozen_groups[env_opp.name] = (env_opp.frozen_state_dict, [])
+                            frozen_groups[env_opp.name][1].append(ei)
+                    for (prof, temp), e_list in bot_groups.items():
+                        bot_all = self.backend.bot_action_paths(temp, prof)
+                        for ei in e_list:
+                            chosen_paths[ei] = bot_all[ei]
+                    for rep, e_list in replica_groups.values():
+                        p_o, _, _, _, _ = rep.act_batch_obs(
+                            [obs_list[i] for i in e_list],
+                            collate_fn=self.backend.collate_obs,
+                            deterministic=False,
+                            temperature=1.0,
+                            return_step_log_probs=False,
+                        )
+                        for k_i, ei in enumerate(e_list):
+                            chosen_paths[ei] = p_o[k_i]
+                    for snap_name, (sd, e_list) in frozen_groups.items():
+                        assert self._snapshot_cache is not None
+                        p_o = self._snapshot_cache.act_batch_obs(
+                            snap_name,
+                            sd,
+                            [obs_list[i] for i in e_list],
+                            collate_fn=self.backend.collate_obs,
+                            deterministic=False,
+                            temperature=1.0,
+                        )
+                        for k_i, ei in enumerate(e_list):
+                            chosen_paths[ei] = p_o[k_i]
+
+                step_res = self.backend.step_two_player(chosen_paths)
+                obs_list = step_res.obs_list
+                dones_np = step_res.dones
+                winners = step_res.winners
+                from_psi_flags = step_res.from_psi_flags or [False] * num_envs
+                for i in range(num_envs):
+                    if finished[i]:
+                        continue
+                    if players[i] == main_sides[i]:
+                        self._env_ep_steps[i] += 1
+                    if bool(dones_np[i]):
+                        w = winners[i]
+                        won = None if w is None else (int(w) == main_sides[i])
+                        ep_opp = self._env_opponents[i]
+                        assert ep_opp is not None
+                        outcomes.append(
+                            EpisodeOutcome(
+                                env_idx=i,
+                                won=won,
+                                policy_side=main_sides[i],
+                                opponent_name=ep_opp.name,
+                                from_psi=bool(from_psi_flags[i]),
+                                policy_steps=int(self._env_ep_steps[i]),
+                            )
+                        )
+                        self._env_ep_steps[i] = 0
+                        self._pending_pre_step_rew[i] = 0.0
+                        finished[i] = True
+        finally:
+            self.replica.end_unroll()
+        self._obs_list = obs_list
+        return outcomes
 
 
 # ---------------------------------------------------------------------------
@@ -974,9 +1143,13 @@ class AsyncActorPool:
         self._stop_event.set()
         for _ in range(len(self.workers) * (self.max_lag + 1)):
             self._permits.release()
+        worker_by_id = {w.worker_id: w for w in self.workers}
         while True:
             try:
-                self.queue.get_nowait()
+                discarded = self.queue.get_nowait()
+                w_match = worker_by_id.get(discarded.worker_id)
+                if w_match is not None and discarded.outcomes:
+                    w_match._aborted_outcomes.extend(discarded.outcomes)
             except queue.Empty:
                 break
         for t in self._threads:
@@ -1001,22 +1174,42 @@ def build_impala_optimizer(
     lr: float,
     resume_opt_state: Optional[Dict[str, Any]] = None,
     tag: str = "IMPALA",
+    input_proj_lr_mult: float = 1.0,
 ) -> torch.optim.AdamW:
     critic_param_ids = {id(p) for p in agent.critic.parameters()}
-    base_params = [p for p in agent.parameters() if id(p) not in critic_param_ids]
     critic_params = list(agent.critic.parameters())
-    optimizer = torch.optim.AdamW(
-        [
+    if abs(float(input_proj_lr_mult) - 1.0) > 1e-6:
+        proj_params = []
+        base_params = []
+        for name, p in agent.named_parameters():
+            if id(p) in critic_param_ids:
+                continue
+            if name.startswith("encoder.node_proj.unit.") or (
+                (".edge_att_proj." in name or ".edge_msg_proj." in name)
+                and ("LOSThreat" in name or "threatenedByLOS" in name)
+            ):
+                proj_params.append(p)
+            else:
+                base_params.append(p)
+        groups = [
             {"params": base_params, "lr": lr},
             {"params": critic_params, "lr": lr * 2.0},
-        ],
-        weight_decay=1e-4,
-    )
+            {"params": proj_params, "lr": lr * float(input_proj_lr_mult)},
+        ]
+    else:
+        base_params = [p for p in agent.parameters() if id(p) not in critic_param_ids]
+        groups = [
+            {"params": base_params, "lr": lr},
+            {"params": critic_params, "lr": lr * 2.0},
+        ]
+    optimizer = torch.optim.AdamW(groups, weight_decay=1e-4)
     if resume_opt_state is not None:
         try:
             optimizer.load_state_dict(resume_opt_state)
             optimizer.param_groups[0]["lr"] = lr
             optimizer.param_groups[1]["lr"] = lr * 2.0
+            if len(optimizer.param_groups) >= 3:
+                optimizer.param_groups[2]["lr"] = lr * float(input_proj_lr_mult)
             print(f"[{tag}] Resumed AdamW optimizer momentum/variance state cleanly.", flush=True)
         except Exception as exc:
             print(f"[{tag}] Could not resume optimizer state ({exc}); starting fresh AdamW.", flush=True)
@@ -1059,6 +1252,7 @@ class ImpalaEngine:
         shared_infer_lock: Optional[threading.Lock] = None,
         role_name: str = "main",
         seed: int = 42,
+        input_proj_lr_mult: float = 1.0,
     ) -> None:
         self.learner_agent = agent
         self.device = device
@@ -1077,9 +1271,14 @@ class ImpalaEngine:
         self.max_grad_norm = float(max_grad_norm)
         self.role_name = str(role_name)
         self.rng = random.Random(seed)
+        self.input_proj_lr_mult = float(input_proj_lr_mult)
 
         self.optimizer = build_impala_optimizer(
-            self.learner_agent, lr=lr, resume_opt_state=resume_opt_state, tag=role_name
+            self.learner_agent,
+            lr=lr,
+            resume_opt_state=resume_opt_state,
+            tag=role_name,
+            input_proj_lr_mult=self.input_proj_lr_mult,
         )
         self.policy_version: int = 0
         self.dropped_stale_chunks: int = 0
@@ -1094,6 +1293,8 @@ class ImpalaEngine:
     def set_lr(self, lr: float) -> None:
         self.optimizer.param_groups[0]["lr"] = float(lr)
         self.optimizer.param_groups[1]["lr"] = float(lr) * 2.0
+        if len(self.optimizer.param_groups) >= 3:
+            self.optimizer.param_groups[2]["lr"] = float(lr) * self.input_proj_lr_mult
 
     def reset_weights(
         self,

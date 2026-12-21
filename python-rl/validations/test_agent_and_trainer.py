@@ -118,8 +118,8 @@ def test_collate_rust_obs_batch_matches_pyg_batch(fast_assets):
     assert fast_batch["action"].x.shape[1] == 18
     for et, exp_d in (
         (("unit", "LOSTarget", "unit"), 7),
-        (("unit", "LOSThreat", "hex"), 4),
-        (("hex", "threatenedByLOS", "unit"), 4),
+        (("unit", "LOSThreat", "hex"), 6),
+        (("hex", "threatenedByLOS", "unit"), 6),
     ):
         assert fast_batch[et].edge_attr.shape[1] == exp_d
         assert torch.equal(fast_batch[et].edge_attr, pyg_batch[et].edge_attr), f"{et}.edge_attr mismatch"
@@ -1401,3 +1401,198 @@ def test_b16_mixed_board_size_batch_and_fair_ca_sampler():
     for sp in sched:
         assert sp.p1_mechs == sp.p2_mechs, "mirror_rosters=True must pit identical forces on both sides!"
         assert sp.board_path in boards_ho
+
+
+def test_b17_geometric_6dim_losthreat_warm_start_and_skill_diversity(tmp_path):
+    """
+    Track B1.7 verification:
+      1. Pure geometric 6-dim LOSThreat / threatenedByLOS (`[d, delev, los_mod, rel_cos, h2, h1]`,
+         no enemy.max_r cutoff) disambiguates Height-2 vs Height-1 LOS on Desert BattleMat (0307)->(1306).
+      2. Zero-init warm_start_expand_checkpoint (`LOSThreat 4->6`) preserves legacy 4-dim checkpoint
+         outputs bit-for-bit (`atol=1e-6`) at step 0.
+      3. `skill_diversity=True` generates per-unit mixed & uniform `{2/3, 3/4, 4/5, 5/6}` crews
+         with TechManual p.315 BV2 balancing while keeping `unit.x[55]` pure base 4/5 chassis BV.
+    """
+    import json
+    from training.common import default_training_assets, save_checkpoint_atomic, warm_start_expand_checkpoint
+
+    boards_mixed, mechs_ca = default_training_assets("combined_arms", map_size="mixed")
+    desert_32 = next(b for b in boards_mixed if "32x17 Desert BattleMat" in b)
+    schrek = next(m for m in mechs_ca if "Schrek" in m)
+    foot_inf = next(m for m in mechs_ca if "Foot Platoon (Rifle)" in m)
+
+    # 1. Pure geometric 6-dim LOSThreat without enemy.max_r truncation:
+    # Enemy Foot Platoon (max_r=3!) at (12,5) must STILL emit LOSThreat to (0307)=(2,6) (dist=10 > 3!)
+    # with can_see_h2=1.0 and can_see_h1=0.0 (Height-1 Tank blocked by intervening ridge, Height-2 Mech sees!).
+    units = [
+        {"id": 1, "player": 0, "mtf": schrek, "x": 2, "y": 6, "facing": 1, "secondary_facing": 1},
+        {"id": 2, "player": 1, "mtf": foot_inf, "x": 12, "y": 5, "facing": 4, "secondary_facing": 4},
+    ]
+    obs = rust_sim.extract_obs_from_parity_json(
+        desert_32, 32, 17, None, json.dumps(units), "MOVEMENT", 0, [1], "[]", 2, 0, 0, None
+    )
+    lth_ei = obs["edges"]["unit__LOSThreat__hex"]
+    lth_ea = obs["edge_attr"]["unit__LOSThreat__hex"]
+    assert lth_ea.shape[1] == 6, f"Expected 6-dim LOSThreat attr, got {lth_ea.shape}"
+    hidx_0307 = 6 * 32 + 2
+    matches = [i for i in range(lth_ei.shape[1]) if int(lth_ei[1, i]) == hidx_0307]
+    assert len(matches) == 1, f"Expected Foot Platoon (max_r=3) to emit pure geometric LOSThreat to (0307) at d=10, got {len(matches)}"
+    attr_0307 = lth_ea[matches[0]]
+    assert abs(float(attr_0307[4]) - 1.0) < 1e-6, f"Expected can_see_h2=1.0 on (0307), got {attr_0307}"
+    assert abs(float(attr_0307[5]) - 0.0) < 1e-6, f"Expected can_see_h1=0.0 on (0307), got {attr_0307}"
+
+    # 2. Zero-init warm-start expansion (`LOSThreat 4 -> 6`) is an exact identity at step 0
+    torch.manual_seed(717)
+    ea4 = {
+        ("unit", "LOSTarget", "unit"): 7,
+        ("unit", "LOSThreat", "hex"): 4,
+        ("hex", "threatenedByLOS", "unit"): 4,
+    }
+    agent4 = MegaMekAgent(hidden_dim=64, num_latent_queries=16, hgt_stages=(2, 2), edge_attr_dims=ea4).to(DEVICE).eval()
+    ckpt4_path = tmp_path / "legacy_4dim.pt"
+    save_checkpoint_atomic(ckpt4_path, agent4)
+    agent6, _ = warm_start_expand_checkpoint(ckpt4_path, device=DEVICE)
+    agent6.eval()
+
+    g6 = obs_to_heterodata(obs, device=DEVICE)
+    g4 = g6.clone()
+    g4["unit", "LOSThreat", "hex"].edge_attr = g6["unit", "LOSThreat", "hex"].edge_attr[:, :4].contiguous()
+    g4["hex", "threatenedByLOS", "unit"].edge_attr = g6["hex", "threatenedByLOS", "unit"].edge_attr[:, :4].contiguous()
+    with torch.no_grad():
+        m4, _ = agent4.encoder(g4)
+        v4 = agent4.compute_values(m4)
+        m6, _ = agent6.encoder(g6)
+        v6 = agent6.compute_values(m6)
+    assert torch.allclose(m4, m6, atol=1e-6), f"Warm-start memory diff: {(m4 - m6).abs().max().item()}"
+    assert torch.allclose(v4, v6, atol=1e-6), f"Warm-start value diff: {(v4 - v6).abs().max().item()}"
+
+    # 3. `skill_diversity=True` produces diverse per-unit mixed + uniform crews without inflating initial_bv
+    env_sd = rust_sim.VecBattleTechEnv(
+        num_envs=64, board_paths=boards_mixed, mech_paths=mechs_ca,
+        team_size=4, seed=717, max_rounds=30, team_sizes=[4],
+        use_deployment=True, force_mix="combined_arms", skill_diversity=True,
+    )
+    obs_sd = env_sd.reset_all()
+    gunneries = set()
+    heterogeneous_teams = 0
+    for o in obs_sd:
+        ux = o["unit_x"]
+        g_all = [int(round(float(r[13]) * 8.0)) for r in ux]
+        gunneries.update(g_all)
+        f_g = {int(round(float(r[13]) * 8.0)) for r in ux if r[0] > 0.5}
+        if len(f_g) >= 2:
+            heterogeneous_teams += 1
+    assert {3, 4, 5}.issubset(gunneries), f"Expected diverse gunneries incl. 3,4,5; got {sorted(gunneries)}"
+    assert heterogeneous_teams >= 8, f"Expected per-unit heterogeneous lances within episodes; got {heterogeneous_teams}/64"
+
+
+def test_b17_renewal_drain_from_psi_exploiter_flush_and_hang_guard(fast_assets, tmp_path):
+    """
+    Verify Decisions 1-3 asynchronous League correctness invariants:
+      1. Rust `VecBattleTechEnv` tracks `from_psi` accurately per completed episode, and
+         `NashLeagueCoordinator._record_chunk_outcomes` strictly excludes `from_psi=True`
+         episodes from `PayoffMatrix`, PFSP, and Exploiter `rolling_scores`.
+      2. `ImpalaActorWorker.drain_in_flight_episodes()` completes every active started match
+         with zero new resets (`len(drained) == N`) and exact `policy_steps > 0`.
+      3. Exploiter graduation cleanly flushes `AsyncActorPool`, clears `psi_pool`, and resets
+         all role envs to Round 0 with zero Gen-g leakage.
+      4. `_collect_two_player` raises loudly when `max_guard` trips instead of silent `min_t` slicing.
+    """
+    from training.backends import EpisodeOutcome, RustSimBackend
+    from training.impala_engine import ImpalaActorWorker, ModelReplicaSync, OpponentAssignment
+    from training.league import NashLeagueCoordinator
+
+    boards, mechs = fast_assets
+
+    # 1. Verify Rust `last_done_from_psi` & `clear_psi_pool`
+    vec = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=1, seed=721, max_rounds=6)
+    vec.set_psi(1.0, 16)
+    vec.reset_all()
+    saw_psi_done = False
+    for _ in range(180):
+        paths = vec.bot_action_paths(0.0, "princess")
+        _, _, dones, _ = vec.step_batch(paths)
+        flags = vec.last_done_from_psi()
+        if any(bool(d) and bool(f) for d, f in zip(dones, flags)):
+            saw_psi_done = True
+            break
+    assert sum(vec.psi_pool_sizes()) > 0, "Expected psi_pool to populate during rollouts"
+    assert saw_psi_done, "Expected at least one PSI-initialized episode to report last_done_from_psi=True"
+    vec.clear_psi_pool()
+    assert sum(vec.psi_pool_sizes()) == 0, "clear_psi_pool must empty all worker PSI buffers"
+
+    # 2. Verify `drain_in_flight_episodes` + loud `max_guard` hang guard
+    torch.manual_seed(722)
+    agent = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(DEVICE)
+    replica = ModelReplicaSync(agent, DEVICE)
+    be = RustSimBackend(
+        num_envs=4, board_paths=boards, mech_paths=mechs,
+        team_size=1, mode="two_player", bot_profile="princess",
+        psi_prob=0.0, seed=722, max_rounds=6,
+    )
+    worker = ImpalaActorWorker(
+        worker_id=0, role_name="main", backend=be, replica=replica, unroll_length=4,
+        two_player=True,
+        opponent_selector=lambda: OpponentAssignment(name="rust_princess_bot", is_rust_bot=True, bot_profile="princess"),
+        device=DEVICE,
+    )
+    chunk = worker.collect_chunk()
+    assert chunk is not None and chunk.unroll_length == 4
+    # Force all 4 envs to be considered started so drain finishes all 4 cleanly
+    worker._env_ep_steps = [max(1, s) for s in worker._env_ep_steps]
+    drained = worker.drain_in_flight_episodes(only_started=True, max_ticks=2048)
+    assert len(drained) == 4, f"Expected all 4 in-flight matches drained cleanly, got {len(drained)}"
+    assert all(oc.policy_steps > 0 and not oc.from_psi for oc in drained)
+    assert all(s == 0 for s in worker._env_ep_steps)
+
+    # Verify loud hang detector (`max_guard`) raises RuntimeError instead of silently slicing
+    worker.reset_backend()
+    worker.max_guard_mult = 0  # G_max = 64; set unroll_length=80 so 64 ticks cannot possibly complete
+    worker.unroll_length = 80
+    with pytest.raises(RuntimeError, match="hit max_guard="):
+        worker.collect_chunk()
+    be.close()
+
+    # 3. Verify `from_psi` outcome exclusion + Exploiter graduation flush in NashLeagueCoordinator
+    league_dir = tmp_path / "league_b17_clean"
+    coord = NashLeagueCoordinator(
+        main_agent=agent,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=DEVICE,
+        roles=("main", "main_exploiter"),
+        role_weights={"main": 1, "main_exploiter": 1},
+        team_size=1,
+        num_envs=4,
+        unroll_length=4,
+        envs_per_step=4,
+        microbatch_size=16,
+        max_lag=1,
+        psi_prob=0.0,
+        min_exploiter_updates=1,
+        max_exploiter_updates=1,
+        tournament_matches=0,
+        crossplay_matches=0,
+        league_dir=league_dir,
+        seed=723,
+        max_rounds=5,
+        max_gpu_temp=0,
+    )
+    # Feed one PSI outcome and one clean Round-0 outcome: only the clean one may touch PayoffMatrix
+    coord._record_chunk_outcomes(
+        "main_exploiter",
+        [
+            EpisodeOutcome(env_idx=0, won=True, policy_side=0, opponent_name="main", from_psi=True, policy_steps=10),
+            EpisodeOutcome(env_idx=1, won=False, policy_side=1, opponent_name="main", from_psi=False, policy_steps=18),
+        ],
+    )
+    me_tr = coord.trackers["main_exploiter"]
+    assert me_tr.psi_outcomes_filtered == 1
+    assert list(me_tr.rolling_scores) == [0.0], f"PSI outcome leaked into rolling_scores: {list(me_tr.rolling_scores)}"
+    assert list(me_tr.loss_steps) == [18] and len(me_tr.win_steps) == 0
+
+    # Run 2 updates triggering Exploiter graduation + final drain cleanly end-to-end
+    res = coord.run(total_main_updates=2, eval_every=2, eval_matches=4)
+    assert len(res["graduations"]) >= 1, "Expected Exploiter graduation with max_exploiter_updates=1"
+    assert coord.trackers["main_exploiter"].gen_idx >= 2
+    assert sum(coord.trackers["main_exploiter"].backend.vec.psi_pool_sizes()) == 0

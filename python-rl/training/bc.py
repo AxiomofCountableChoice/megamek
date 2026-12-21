@@ -26,7 +26,11 @@ from torch_geometric.loader import DataLoader
 
 from models.agent import MegaMekAgent
 from rust_env_adapter import collate_rust_obs_batch
-from training.common import compute_weight_norm, save_checkpoint_atomic
+from training.common import (
+    compute_weight_norm,
+    enforce_gpu_thermal_guard,
+    save_checkpoint_atomic,
+)
 
 
 @dataclass
@@ -53,6 +57,7 @@ def generate_rust_bot_bc_dataset(
     max_rounds: int = 30,
     use_deployment: bool = False,
     force_mix: str = "uniform",
+    skill_diversity: bool = False,
 ) -> List[BCSample]:
     """
     Generate schema-exact `(obs, canonical_action_path, discounted_mc_return)` demonstrations
@@ -70,6 +75,7 @@ def generate_rust_bot_bc_dataset(
         team_sizes=list(team_sizes) if team_sizes else None,
         use_deployment=bool(use_deployment),
         force_mix=str(force_mix),
+        skill_diversity=bool(skill_diversity),
     )
     vec.set_bot_profile(bot_profile)
     vec.set_shaping_weights(bv_weight, kill_weight)
@@ -124,6 +130,7 @@ def run_bc_epoch(
     critic_weight: float = 0.25,
     grad_clip: float = 1.0,
     rng: Optional[random.Random] = None,
+    max_gpu_temp: int = 54,
 ) -> Dict[str, float]:
     """Run one pure teacher-forcing training (`optimizer != None`) or validation BC epoch."""
     is_train = optimizer is not None
@@ -143,6 +150,7 @@ def run_bc_epoch(
 
     ctx_mgr = torch.enable_grad() if is_train else torch.no_grad()
     use_amp = device.type == "cuda"
+    step_idx = 0
     with ctx_mgr:
         for start in range(0, len(indices), batch_size):
             idx_chunk = indices[start : start + batch_size]
@@ -170,6 +178,9 @@ def run_bc_epoch(
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(agent.parameters(), grad_clip)
                 optimizer.step()
+                step_idx += 1
+                if max_gpu_temp > 0 and (step_idx % 20 == 0):
+                    enforce_gpu_thermal_guard(max_core_temp_c=max_gpu_temp)
 
             n_g = len(idx_chunk)
             tot_ce += float(ce_loss.item()) * float(valid_steps.item())

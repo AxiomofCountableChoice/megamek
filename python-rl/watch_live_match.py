@@ -19,6 +19,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import datetime
 import math
 import os
 import signal
@@ -117,8 +118,28 @@ def main() -> None:
         action="store_true",
         help="Run without launching the Swing GUI window (diagnostic smoke test mode)",
     )
-    parser.add_argument("--export-replay", type=Path, default=None, help="Optional HTML replay output path")
+    parser.add_argument(
+        "--export-replay",
+        type=Path,
+        default=None,
+        help="HTML replay output path (defaults to auto-saved timestamped file in python-rl/replays/)",
+    )
+    parser.add_argument(
+        "--no-replay",
+        action="store_true",
+        help="Disable automatic HTML replay capture",
+    )
     args = parser.parse_args()
+
+    if not args.no_replay and args.export_replay is None:
+        ts_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        skill_tag = (args.princess_skill or "4_5").replace("/", "_")
+        replay_dir = SCRIPT_DIR / "replays"
+        replay_dir.mkdir(parents=True, exist_ok=True)
+        args.export_replay = (
+            replay_dir
+            / f"live_{ts_str}_{args.team_size}v{args.team_size}_{args.princess_profile}_{skill_tag}.html"
+        )
 
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {args.checkpoint}")
@@ -160,8 +181,10 @@ def main() -> None:
     )
     print(f"  Checkpoint : {args.checkpoint} (device={device}, beam={args.beam_width})", flush=True)
     print(f"  Board      : {board_name}", flush=True)
-    print(f"  Team 1 (RL): {', '.join(p1_names)}", flush=True)
-    print(f"  Team 2 (PR): {', '.join(p2_names)}", flush=True)
+    print(f"  Team 1 (RL): {', '.join(p1_names)} [Skill 4/5]", flush=True)
+    print(f"  Team 2 (PR): {', '.join(p2_names)} [Skill {args.princess_skill}]", flush=True)
+    if args.export_replay is not None:
+        print(f"  Replay Out : {args.export_replay}", flush=True)
     print(f"  Ports      : MegaMek Server=127.0.0.1:{mm_port} | RL Bridge=127.0.0.1:{rl_port}", flush=True)
     print("=" * 88, flush=True)
 

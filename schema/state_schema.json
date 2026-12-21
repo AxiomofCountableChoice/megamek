@@ -228,21 +228,25 @@
       ]
     },
     "unit__LOSThreat__hex": {
-      "dim": 4,
+      "dim": 6,
       "features": [
         "dist(e, h) / 24.0",
         "(abs_elev_e - abs_elev_h) / 10.0",
         "los_mod / 4.0",
-        "cos(coords_radian(e, h) - e.facing * pi/3)"
+        "cos(coords_radian(e, h) - e.facing * pi/3)",
+        "can_see_h2 (1.0 if enemy has geometric LOS to a standing Height-2 Mek on hex else 0.0)",
+        "can_see_h1 (1.0 if enemy has geometric LOS to a Height-1 Tank/Infantry/Prone-Mek/Hover-surface on hex else 0.0)"
       ]
     },
     "hex__threatenedByLOS__unit": {
-      "dim": 4,
+      "dim": 6,
       "features": [
         "dist(e, h) / 24.0",
         "(abs_elev_e - abs_elev_h) / 10.0",
         "los_mod / 4.0",
-        "cos(coords_radian(e, h) - e.facing * pi/3)"
+        "cos(coords_radian(e, h) - e.facing * pi/3)",
+        "can_see_h2 (1.0 if enemy has geometric LOS to a standing Height-2 Mek on hex else 0.0)",
+        "can_see_h1 (1.0 if enemy has geometric LOS to a Height-1 Tank/Infantry/Prone-Mek/Hover-surface on hex else 0.0)"
       ]
     }
   },

@@ -63,6 +63,7 @@ class MegaMekAgent(nn.Module):
         num_decoder_layers: int = 2,
         num_val_queries: int = 4,
         feature_dims=None,
+        edge_attr_dims=None,
         context_dim: int | None = None,
         schema_version: str = "1.0",
     ):
@@ -76,6 +77,7 @@ class MegaMekAgent(nn.Module):
         self.encoder = MegaMekHGTEncoder(
             hidden_dim=hidden_dim,
             feature_dims=feature_dims,
+            edge_attr_dims=edge_attr_dims,
             context_dim=context_dim,
             num_latent_queries=num_latent_queries,
             hgt_stages=hgt_stages,

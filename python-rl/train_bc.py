@@ -50,6 +50,17 @@ def main() -> None:
     parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed"], default="1sheet", help="Board pool: 1sheet (16x17), 2sheet (32x17), or mixed (scale-aware 16x17 + 32x17)")
     parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--force-mix", choices=["uniform", "combined_arms"], default="uniform")
+    parser.add_argument(
+        "--skill-diversity",
+        action="store_true",
+        help="Enable per-unit mixed + TechManual p.315 BV2-balanced pilot skills ({2/3, 3/4, 4/5, 5/6}) in rust-sim",
+    )
+    parser.add_argument(
+        "--max-gpu-temp",
+        type=int,
+        default=54,
+        help="Active GPU core ceiling (°C) to keep core & GDDR7 memory strictly < 60°C (0=disable)",
+    )
     parser.add_argument("--team-size", type=int, default=2)
     parser.add_argument(
         "--team-sizes",
@@ -170,6 +181,7 @@ def main() -> None:
         max_rounds=args.max_rounds,
         use_deployment=args.use_deployment,
         force_mix=args.force_mix,
+        skill_diversity=args.skill_diversity,
     )
     print(f"Generated {len(bc_dataset)} BC samples in {time.perf_counter() - t0:.2f}s.", flush=True)
 
@@ -185,10 +197,23 @@ def main() -> None:
 
     for ep in range(1, args.epochs + 1):
         tr = run_bc_epoch(
-            agent, train_set, optimizer, args.batch_size, device, critic_weight=args.critic_weight, rng=rng
+            agent,
+            train_set,
+            optimizer,
+            args.batch_size,
+            device,
+            critic_weight=args.critic_weight,
+            rng=rng,
+            max_gpu_temp=args.max_gpu_temp,
         )
         va = run_bc_epoch(
-            agent, val_set, None, args.batch_size, device, critic_weight=args.critic_weight
+            agent,
+            val_set,
+            None,
+            args.batch_size,
+            device,
+            critic_weight=args.critic_weight,
+            max_gpu_temp=args.max_gpu_temp,
         )
         scheduler.step()
         print(
