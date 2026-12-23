@@ -39,7 +39,7 @@ def build_mock_topology():
 
 
 def _make_unit(is_friendly, x, y, facing_idx=0):
-    u = [0.0] * 99
+    u = [0.0] * 100
     u[0] = 1.0 if is_friendly else 0.0
     u[1] = 2.0 * (float(x) / 3.0) - 1.0
     u[2] = 2.0 * (float(y) / 3.0) - 1.0
@@ -74,6 +74,7 @@ def _make_unit(is_friendly, x, y, facing_idx=0):
     u[85] = 1.0 / 30.0  # committed_round_heat
     u[86] = 3.0 / 15.0  # hexes_moved_norm
     u[89] = 1.0         # move_mode BIPED
+    u[99] = 1.0         # is_deployed
     return u
 
 
@@ -185,7 +186,7 @@ def test_bc_and_inference_parsing():
     assert g_move["unit"].x.shape == (3, 100)
     assert g_move["weapon"].x.shape == (3, 23)
     assert g_move.global_context.shape == (1, 12)
-    assert g_move["action"].x.shape[1] == 21
+    assert g_move["action"].x.shape[1] == 18
     assert g_move["unit", "LOSTarget", "unit"].edge_attr.shape == (2, 7)
     assert g_move["unit", "LOSThreat", "hex"].edge_attr.shape == (2, 7)
     assert g_move["hex", "threatenedByLOS", "unit"].edge_attr.shape == (2, 7)
@@ -607,7 +608,7 @@ def test_rewards_and_state_schema(g_move):
     assert abs(r_friendly_loss - (-0.25)) < 1e-6, f"Expected friendly loss reward -0.25, got {r_friendly_loss}"
 
     # 2. Verify schema/state_schema.json structural integrity ("1.0")
-    assert g_move.global_context.size(-1) == 12 and g_move["action"].x.size(-1) == 21
+    assert g_move.global_context.size(-1) == 12 and g_move["action"].x.size(-1) == 18
     schema_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "schema", "state_schema.json"))
     assert os.path.exists(schema_path), f"Missing schema file: {schema_path}"
     with open(schema_path, "r", encoding="utf-8") as f:
@@ -634,7 +635,7 @@ def test_rewards_and_state_schema(g_move):
     assert ea_spec["hex__threatenedByLOS__unit"]["dim"] == 7
 
     act_spec = schema["action_tree"]
-    assert act_spec["feature_dim"] == 21 and act_spec["one_hot_dim"] == 11 and act_spec["continuous_dim"] == 10
+    assert act_spec["feature_dim"] == 18 and act_spec["one_hot_dim"] == 11 and act_spec["continuous_dim"] == 7
     assert act_spec["dynamic_step_heat_dim"] == 2 and len(act_spec["node_binding_slots"]) == 3
     assert [sa["id"] for sa in act_spec["sub_action_types"]] == list(range(11))
 

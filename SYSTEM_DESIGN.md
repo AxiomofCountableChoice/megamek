@@ -7,7 +7,7 @@ The system decouples **high-throughput simulation and training** (`rust-sim/` + 
 * **Training Engine (`rust-sim/`):** A formally verified **TRO 3025 Ground Combined Arms** Classic BattleTech engine (Biped & Quad Mechs, Tracked/Wheeled/Hover Vehicles, Foot/Motorized/Jump Conventional Infantry, Alternating Edge Deployment, Backwards & Lateral Movement) written in Rust with PyO3 + Rayon bindings. It loads authentic MegaMek `.mtf` Mechs, `.blk` Vehicles/Infantry, and `.board` maps from `../mm-data`, augments every board with its exact **$R_{180}$ odd-q automorphism**, runs parallel `1v1..6v6` mixed-force games in RAM ($\ge 10{,}000$ bot steps/sec), clones mid-game snapshots in microseconds for in-memory PSI, and passes zero-copy contiguous NumPy/PyTorch tensors directly to the RTX 5090 learner—used for **all** trajectory generation while keeping RL training **100% model-free** (no rollback/oracle lookahead).
 * **Unified Sync/Async Training Library (`python-rl/training/` + CLIs):** Decomposes Stage 0 BC (`train_bc.py`) and unified Sync/Async Pure 1-Pass Macro-Level IMPALA V-Trace + Prefix Radon–Nikodym Entropy RL & 3-Role AlphaStar Nash Self-Play League (`train_rl.py`) over shared primitives (`backends.py`, `impala_engine.py`, `league.py`, `vtrace.py`, `common.py`, `bc.py`, `rl_loops.py`).
 * **Verification Harness (`RLParityOracle.java` + `GoldenTraceRecorder.java` + `parity_diagnostics.py`):** 4-Layer verification pipeline combining AWS Kani SMT proofs inside Rust with zero-tolerance differential oracle queries, `TapeMMRandom` golden trace replay, and `atol=1e-6` Layer 4 neural tensor & geometric `edge_attr` parity.
-* **Live MegaMek Deployment & Validation Bridge (`RLTensorBuilder.java` + `RLBotClient.java` + `RLDataPipeline.java` + `eval_princess_gauntlet.py`):** Implements the identical `1.0` Combined-Arms schema (`hex:16, unit:99, weapon:23, global_context:12, action:18`, plus $SE(2)$-invariant `LOSTarget:7` & `LOSThreat:4` `edge_attr`, live `GamePhase.DEPLOYMENT`, and persistent Tank turrets) directly in Java with **zero runtime dependency on `rust-sim`**, reserved strictly for Layer 2–4 parity verification, held-out harder-Princess validation gauntlets (`hard4` + Veteran `3/4` stress tests), and live play.
+* **Live MegaMek Deployment & Validation Bridge (`RLTensorBuilder.java` + `RLBotClient.java` + `RLDataPipeline.java` + `eval_princess_gauntlet.py`):** Implements the identical `1.0` Combined-Arms schema (`hex:16, unit:100, weapon:23, global_context:12, action:18`, plus $SE(2)$-invariant `LOSTarget:7` & `LOSThreat:7` `edge_attr`, live `GamePhase.DEPLOYMENT`, and persistent Tank turrets) directly in Java with **zero runtime dependency on `rust-sim`**, reserved strictly for Layer 2–4 parity verification, held-out harder-Princess validation gauntlets (`hard4` + Veteran `3/4` stress tests), and live play.
 
 ```mermaid
 flowchart TD
@@ -19,10 +19,10 @@ flowchart TD
         BOT["Rust Tactical Heuristic Bot<br/>(PrincessVaried: 3/8 DEFAULT + 2/8 HARD_TACTICAL + 3/8 Modes)"]
     end
 
-    subgraph TrainingPkg["python-rl/training/ + CLIs (RTX 5090 GPU)"]
-        NET["MegaMekAgent (14.84M @ d=256, K=48)<br/>(Geometric C_6+SE(2) HGT + Perceiver + AttentionPooledCritic + 3-Slot Pointer)"]
+    subgraph TrainingPkg["python-rl/training/ + CLIs (RTX 5090 GPU, <60°C Thermal Guard)"]
+        NET["MegaMekAgent (15.41M @ d=256, K=48)<br/>(Geometric HGT + Perceiver + AttentionPooledCritic + MoveCandidateUnitCrossAttn Pointer)"]
         CLIS["train_bc.py | train_rl.py | distill_policy.py"]
-        VT["training/impala_engine.py + vtrace.py + league.py<br/>Unified Sync/Async Pure 1-Pass Macro IMPALA + Prefix-RN Entropy + 3-Role Nash League"]
+        VT["training/impala_engine.py + vtrace.py + league.py<br/>Unified Sync/Async M_eff=6144 Pure 1-Pass IMPALA + Prefix-RN Entropy/KL + 3-Role Nash League"]
     end
 
     subgraph Verify["4-Layer Verification Pyramid"]
@@ -61,17 +61,17 @@ flowchart TD
 flowchart TD
     subgraph Inputs["Graph Inputs (state_schema.json v1.0)"]
         XH["Hex Nodes<br/>(N_H, 16) — Centered [-1, 1]"]
-        XU["Unit Nodes<br/>(N_U, 99) — Full Combined-Arms Sigma-Algebra"]
+        XU["Unit Nodes<br/>(N_U, 100) — Full Combined-Arms Sigma-Algebra + is_deployed"]
         XW["Weapon Nodes<br/>(N_W, 23) — 8-dim Loc + Burst/Infantry"]
         CTX["Global Context p_t<br/>(B, 12) — Bounded turn/300"]
-        E28["28 Bidirectional Typed Edges<br/>+ SE(2) edge_attr (LOSTarget:7, LOSThreat:4)"]
+        E28["28 Bidirectional Typed Edges<br/>+ SE(2) edge_attr (LOSTarget:7, LOSThreat:7)"]
     end
 
-    subgraph Encoder["Shared Geometric Encoder (12.33M @ d=256, K=48)"]
+    subgraph Encoder["Shared Geometric Encoder (12.34M @ d=256, K=48)"]
         PROJ["Per-Type Projection<br/>LayerNorm -> Linear -> d"]
-        HGT1["Stage 1: 4x Geometric Pre-Norm<br/>ResidualHGTLayer (C_6 hexAdj + SE(2) edge_attr)"]
+        HGT1["Stage 1: 4x Geometric Pre-Norm ResidualHGTLayer<br/>(Fused R_180 hexAdj + SE(2) edge_attr + Rel-Deg Softmax)"]
         PRPW["Interstitial Perceiver RPW<br/>Read(K=48 over all nodes) -> 2x SelfAttn -> Gated Write"]
-        HGT2["Stage 2: 2x Geometric Pre-Norm<br/>ResidualHGTLayer (C_6 hexAdj + SE(2) edge_attr)"]
+        HGT2["Stage 2: 2x Geometric Pre-Norm ResidualHGTLayer<br/>(Fused R_180 hexAdj + SE(2) edge_attr + Rel-Deg Softmax)"]
         PFIN["Final Perceiver Read<br/>Read(K=48) -> 1x SelfAttn -> Z_latent (B, 48, d)"]
         CMLP["Context MLP<br/>LN(12) -> d -> GELU -> d -> z_ctx (B, 1, d)"]
         MEM["Shared Latent Memory M_t<br/>[Z_latent ; z_ctx] (B, 49, d)"]
@@ -83,13 +83,14 @@ flowchart TD
         VOUT["Scalar Value V(g_t)<br/>(B, 1) — MSE vs Pure Macro V-Trace v_t"]
     end
 
-    subgraph Actor["ActionConditionedPointer Actor (1.98M @ d=256)"]
-        ACT_IN["Action Tree Nodes x_a (N_A, 18)<br/>11 one-hot (incl. DECLARE_FIRE) + 7 cont."]
+    subgraph Actor["ActionConditionedPointer Actor (2.54M @ d=256)"]
+        ACT_IN["Pure Atomic Action Tree Nodes x_a (N_A, 18)<br/>11 one-hot (incl. DECLARE_FIRE) + 7 atomic cont."]
         GATHER["3-Slot Node Gather<br/>H_srcUnit + H_target(hex/unit) + H_weapon + x_a"]
         AMLP["ActionMLP<br/>Linear(3d+18, d) -> LN -> GELU -> Linear(d, d) -> e_a"]
+        MCA["MoveCandidateUnitCrossAttention (0.554M, fp32)<br/>MOVE_HEX/MOVE_PATH <-> Live Units via 11-dim SE(2) r_{a,j}<br/>+ Factored Edge Attn + FFN + out_norm -> e_a'"]
         HIST["Causal Action History<br/>[START, e_{a_0}+h_heat, ..., e_{a_{k-1}}+h_heat] + PosEnc"]
         TDEC["2-Layer Causal TransformerDecoder<br/>Cross-Attending to M_t (B, 49, d) -> s_k (B, d)"]
-        PTR["Scaled Bilinear Pointer<br/>Logits(zeta) = (s_k W_ptr e_zeta) / sqrt(d)<br/>Masked Softmax over Legal Children C(a_{k-1})"]
+        PTR["Scaled Bilinear Pointer (fp32)<br/>Logits(zeta) = (s_k W_ptr e_zeta) / sqrt(d)<br/>Masked Softmax over Legal Children C(a_{k-1})"]
     end
 
     XH & XU & XW --> PROJ
@@ -102,11 +103,11 @@ flowchart TD
 
     MEM --> VQ --> VFLAT --> VOUT
 
-    HGT2 --> GATHER
-    ACT_IN --> GATHER --> AMLP
-    AMLP --> HIST --> TDEC
+    HGT2 --> GATHER & MCA
+    ACT_IN --> GATHER --> AMLP --> MCA
+    MCA --> HIST --> TDEC
     MEM --> TDEC
-    TDEC & AMLP --> PTR
+    TDEC & MCA --> PTR
 ```
 
 ---
@@ -115,7 +116,7 @@ flowchart TD
 
 1. **Layer 1 — Internal Formal Verification (`rust-sim/src/invariants.rs`, `kani_proofs.rs`):**
    * Compile-time newtypes (`HexIdx`, `Facing(0..6)`, `Location(0..8)`, `Phase`) eliminate illegal states by construction.
-   * **AWS Kani (`cargo kani`)** proves 9 SMT harnesses over *all* symbolic inputs (zero panics/overflows, symmetric bounded `intervening_hexes`, gap-free 6-sector firing arcs, acyclic $\le 3$-hop damage-transfer DAG, bounded monotonic cluster tables).
+   * **AWS Kani (`cargo kani`)** proves 10 SMT harnesses over *all* symbolic inputs (zero panics/overflows, symmetric bounded `intervening_hexes`, gap-free 6-sector firing arcs, acyclic $\le 3$-hop damage-transfer DAG, bounded monotonic cluster tables, and exact $R_{180}$ hex-coordinate involution).
    * `GameState::verify_invariants()` runs inductively across randomized rollouts.
 2. **Layer 2 — Pure-Function Differential Oracle (`RLParityOracle.java`):**
    * Headless stdin/stdout JSON-Lines CLI calling MegaMek's live classes (`MekFileParser`, `Board`, `LosEffects`, `ShortestPathFinder`, `WeaponAttackAction`, physical actions, `MekBVCalculator`).
@@ -146,11 +147,11 @@ flowchart TD
 ### 4.2 `python-rl/` Package & CLI Layout
 | File | Responsibility |
 | :--- | :--- |
-| `models/encoder.py`, `actor.py`, `agent.py` | Multi-stage HGT + Interstitial Perceiver Encoder (`M_t`), `AttentionPooledCritic` (`4` value queries), and `ActionConditionedPointer` (`MegaMekAgent`) |
+| `models/encoder.py`, `actor.py`, `agent.py` | Multi-stage Relation-Degree-Balanced Geometric HGT + Interstitial Perceiver Encoder (`M_t`), `AttentionPooledCritic` (`4` value queries), and `ActionConditionedPointer` with `MoveCandidateUnitCrossAttention` (`0.554M`, `out_norm`, `fp32` scoring) (`MegaMekAgent`, `15.41M` @ `d=256`) |
 | `state_parser.py`, `rust_env_adapter.py`, `rewards.py`, `env.py` | Bit-exact `1.0` PyG `HeteroData` builders for MegaMek TCP and `rust_sim`, plus zero-sum `RewardCalculator` (`beta_bv`, `beta_kill`, `beta_vp`) |
-| `training/common.py` | Asset presets, cosine/linear annealing, `compute_weight_norm`, atomic `1.0` checkpoint save/load, Rust-bot evaluator, HTML replay export |
+| `training/common.py` | Asset presets, cosine/linear annealing, `compute_weight_norm`, active `< 60°C` `enforce_gpu_thermal_guard`, atomic `1.0` checkpoint save/load (auto-inferring `use_move_unit_cross_attn`), Rust-bot evaluator, HTML replay export |
 | `training/backends.py` | Unified `BatchedEnvBackend` protocol (`RustSimBackend` + concurrent `MegaMekSocketBackend` JVM pool + shared match scheduling & process-group hygiene) |
-| `training/impala_engine.py` | Unified Sync (`max_lag=0`) / Async (`max_lag>=1`) In-Memory IMPALA Engine (`RolloutChunk` pinned host-RAM queues, dual-stream `<0.1ms` GPU replica sync, Prefix-RN `mu_step_log_probs`, per-env episode-bound opponent mixtures + LRU `SnapshotGPUCache`, zero-overhead `TacticalTelemetry`) |
+| `training/impala_engine.py` | Unified Sync (`max_lag=0`) / Async (`max_lag>=1`) In-Memory IMPALA Engine (`RolloutChunk` pinned host-RAM queues, chunk-boundary replica sync, `learn_from_chunks` `M_eff = 6,144` exact gradient accumulation, Borkar MTSA `critic_lr_mult` + Polyak-EMA Prefix-RN Reverse KL, Prefix-RN `mu_step_log_probs`, per-env episode-bound opponent mixtures + microbatched `SnapshotGPUCache(max_cached=28)`, intra-update `< 60°C` thermal guard, zero-overhead `TacticalTelemetry`) |
 | `training/league.py` | AlphaStar-style 3-Role Nash Self-Play League (`Main`, `MainExploiter`, `LeagueExploiter`), Dual-Layer `PayoffMatrix` (online EWMA $\lambda=0.98$ + stationary deterministic `eval_payoff`), Anchored Bradley–Terry GLM + Fisher-Information 95% CIs, `pfsp_lag_mae`/`pfsp_weight_tv` bias–variance compass, Regret Matching+ Empirical Nash & `DetNashExploitability` |
 | `render_league_dashboard.py` | Auto-generated standalone interactive HTML Proof-of-Work dashboard reading `league_state.json` + `league_history.jsonl` (Bradley–Terry Elo $\pm$ 95% Fisher CI bands, EWMA $\lambda$ diagnostics, dual PayoffMatrix heatmap toggle, tactical telemetry, optional live MegaMek A/B summary) |
 | `training/vtrace.py` | Canonical Pure 1-Pass Macro-Level IMPALA V-Trace (exact Espeholt contraction, zero PPO surrogates, Schulman $k_3$ KL diagnostic) |
@@ -166,8 +167,8 @@ flowchart TD
 | Tensor | Shape | Summary |
 | :--- | :--- | :--- |
 | `data['hex'].x` | `(N_hex, 16)` | Centered `[-1, 1]` coords + physical border margins (`min(x,W-1-x)/16`, `min(y,H-1-y)/17`) + elevation/woods/water/rough/pavement/road/objectives |
-| `data['unit'].x` | `(N_unit, 99)` | Centered coords, facing/turret, heat/cap, TMM, MP, skills, status flags, Mek/Quad/Tank crits, class one-hot (`Biped/Vehicle/Infantry/Quad`), 8 front + 3 rear + 8 internal ratios (`0..7`), `initial_bv/3000`, `crew_hits/6`, `is_secondary_facing_locked`, 8 per-location explosive ammo potentials, 8 abs front (`clamp 100/50`) + 3 abs rear + 8 abs internal pts, `committed_round_heat`, `hexes_moved_norm`, `arm_fired_la/ra`, 7-dim `EntityMovementMode` one-hot, `motive_penalty/6`, `stabilizer_damage_frac`, `tank_crew_pen/2` |
+| `data['unit'].x` | `(N_unit, 100)` | Centered coords, facing/turret, heat/cap, TMM, MP, skills, status flags, Mek/Quad/Tank crits, class one-hot (`Biped/Vehicle/Infantry/Quad`), 8 front + 3 rear + 8 internal ratios (`0..7`), `initial_bv/3000`, `crew_hits/6`, `is_secondary_facing_locked`, 8 per-location explosive ammo potentials, 8 abs front (`clamp 100/50`) + 3 abs rear + 8 abs internal pts, `committed_round_heat`, `hexes_moved_norm`, `arm_fired_la/ra`, 7-dim `EntityMovementMode` one-hot, `motive_penalty/6`, `stabilizer_damage_frac`, `tank_crew_pen/2`, `is_deployed` |
 | `data['weapon'].x` | `(N_weapon, 23)` | Normalized ranges, damage (squad-weighted for Infantry), operable, cluster/rack, pooled `ammo_ratio`, heat, flamer flag, 8-dim categorical location one-hot (`0..7`), `is_rear_mounted`, `tracks_secondary_facing`, `is_anti_infantry_burst`, `is_infantry_weapon` |
 | `data.global_context` | `(1, 12)` | `[min(turn,300)/300, round/30, phase/3 (0=Deploy..3=Phys), is_init_winner, my_act/12, enemy_act/12, bv1_norm, bv2_norm, vp1, vp2, W/32, H/34]` |
-| `data['action'].x` | `(N_act, 18)` | 11 canonical sub-action type one-hots (including `10: DECLARE_FIRE`) + 7 normalized continuous features (incl. $C_6$ `TORSO_TWIST` `[sin, cos, tw/3]` & `MOVE_PATH` `ends_prone`); bound via 3-slot `ActionMLP` (`H_sourceUnit ⊕ H_targetNode ⊕ H_weapon ⊕ x_action`) + 2-dim dynamic committed heat token |
-| HGT Edges & `edge_attr` | 28 edge types | 6 $C_6$ shared-base `hexAdj_0..5` + 12 forward + 10 reverse (all canonically sorted), with $SE(2)$-invariant `edge_attr` on `LOSTarget` (7 dims) and `LOSThreat`/`threatenedByLOS` (4 dims) |
+| `data['action'].x` | `(N_act, 18)` | Pure atomic 11 canonical sub-action type one-hots (including `10: DECLARE_FIRE`) + 7 normalized atomic continuous features (incl. $C_6$ `TORSO_TWIST` `[sin, cos, tw/3]` & `MOVE_PATH` `ends_prone`); bound via 3-slot `ActionMLP` (`H_sourceUnit ⊕ H_targetNode ⊕ H_weapon ⊕ x_action`), refined on `MOVE_HEX`/`MOVE_PATH` via `MoveCandidateUnitCrossAttention` (`11`-dim $SE(2)/R_{180}$ pairwise geometry over all live deployed units, `out_norm`, `fp32`) + 2-dim dynamic committed heat token |
+| HGT Edges & `edge_attr` | 28 edge types | 6 fused $R_{180}$ shared-base `hexAdj_0..5` + 12 forward + 10 reverse (all canonically sorted, Relation-Degree-Balanced Softmax), with $SE(2)$-invariant `edge_attr` on `LOSTarget` (7 dims) and `LOSThreat`/`threatenedByLOS` (7 dims: `[dist/24, elev/10, los_mod/4, rel_cos, can_see_h2, can_see_h1, enemy_in_range]`) |

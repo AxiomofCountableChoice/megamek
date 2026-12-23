@@ -48,7 +48,7 @@ We define 28 edge types capturing both battlefield geometry and bidirectional me
    $$\mathcal{E}_{\text{moveTypeTMM}_i}: \mathcal{V}_U \to \mathcal{V}_H, \quad \mathcal{E}_{\text{reachableTMM}_i}: \mathcal{V}_H \to \mathcal{V}_U$$
 5. Bidirectional enemy movement-threat edges (`movementThreat`, `threatenedByMove`):
    $$\mathcal{E}_{\text{movementThreat}}: \mathcal{V}_U \to \mathcal{V}_H, \quad \mathcal{E}_{\text{threatenedByMove}}: \mathcal{V}_H \to \mathcal{V}_U$$
-6. Bidirectional pure-geometric enemy-to-candidate-hex LOS edges (`LOSThreat`, `threatenedByLOS`, emitted without `enemy.max_r` range truncation whenever `can_see_h2 || can_see_h1`), each carrying a **6-dim $SE(2)$-invariant `edge_attr`** `e_LOSThreat = [dist/24, (elev_e - elev_h)/10, los_mod/4, cos(bearing(e->h) - facing_e), can_see_h2, can_see_h1]` *(disambiguating Height-2 standing Mech LOS at `-water_depth` vs. Height-1 Tank/Infantry/Prone-Mech/Hover-surface LOS at `elev = 0`, and exposing full-board sightlines during `32x17` Deployment and asymmetric range matchups)*:
+6. Bidirectional pure-geometric enemy-to-candidate-hex LOS edges (`LOSThreat`, `threatenedByLOS`, emitted without `enemy.max_r` range truncation whenever `can_see_h2 || can_see_h1`), each carrying a **7-dim $SE(2)$-invariant `edge_attr`** `e_LOSThreat = [dist/24, (elev_e - elev_h)/10, los_mod/4, cos(bearing(e->h) - facing_e), can_see_h2, can_see_h1, enemy_in_range]` *(disambiguating Height-2 standing Mech LOS at `-water_depth` vs. Height-1 Tank/Infantry/Prone-Mech/Hover-surface LOS at `elev = 0`, marking `dist <= enemy.max_ready_weapon_range` without suppressing long-range geometric visibility, and exposing full-board sightlines during `32x17` Deployment and asymmetric range matchups)*:
    $$\mathcal{E}_{\text{LOSThreat}}: \mathcal{V}_U \to \mathcal{V}_H, \quad \mathcal{E}_{\text{threatenedByLOS}}: \mathcal{V}_H \to \mathcal{V}_U$$
 7. Directed unit-to-unit LOS edges (`LOSTarget`), carrying a **7-dim $SE(2)$-invariant `edge_attr`** `e_LOSTarget = [dist/24, (elev_u - elev_t)/10, los_mod/4, sin/cos(bearing(u->t) - sec_facing_u), sin/cos(bearing(t->u) - facing_t)]` *(strictly invariant under $R_{180}$ board rotation and hex translation!)*:
    $$\mathcal{E}_{\text{LOSTarget}}: \mathcal{V}_U \to \mathcal{V}_U$$
@@ -142,7 +142,7 @@ $$\mathcal{M} = \langle \mathcal{G}, \mathcal{A}^1, \mathcal{A}^2, \mathbb{P}, \
 
 The architecture separates **Shared Global-Local Graph Representation** from **Macro-Value Estimation (Attention-Pooled Scalar Critic)** and **Micro-Tactical Action Selection (3-Slot Autoregressive Latent-Memory Pointer Actor)**.
 
-### 2.0 Complete End-to-End Architecture Diagram (`d=256, K=48` $= 14.84\text{M}$ params)
+### 2.0 Complete End-to-End Architecture Diagram (`d=256, K=48` $= 15.41\text{M}$ params)
 
 ```mermaid
 flowchart TD
@@ -151,14 +151,14 @@ flowchart TD
         XU["Unit Nodes<br/>(N_U, 100) — Full Combined-Arms Sigma-Algebra + is_deployed"]
         XW["Weapon Nodes<br/>(N_W, 23) — 8-dim Loc + Burst/Infantry"]
         CTX["Global Context p_t<br/>(B, 12) — Bounded turn/300"]
-        E28["28 Bidirectional Typed Edges<br/>+ SE(2) edge_attr (LOSTarget:7, LOSThreat:4)"]
+        E28["28 Bidirectional Typed Edges<br/>+ SE(2) edge_attr (LOSTarget:7, LOSThreat:7)"]
     end
 
-    subgraph Encoder["Shared Geometric Encoder (12.33M @ d=256, K=48)"]
+    subgraph Encoder["Shared Geometric Encoder (12.34M @ d=256, K=48)"]
         PROJ["Per-Type Projection<br/>LayerNorm -> Linear -> d"]
-        HGT1["Stage 1: 4x Geometric Pre-Norm<br/>ResidualHGTLayer (Fused R_180 hexAdj + SE(2) edge_attr)"]
+        HGT1["Stage 1: 4x Geometric Pre-Norm ResidualHGTLayer<br/>(Fused R_180 hexAdj + SE(2) edge_attr + Rel-Deg Softmax)"]
         PRPW["Interstitial Perceiver RPW<br/>Read(K=48 over all nodes) -> 2x SelfAttn -> Gated Write"]
-        HGT2["Stage 2: 2x Geometric Pre-Norm<br/>ResidualHGTLayer (Fused R_180 hexAdj + SE(2) edge_attr)"]
+        HGT2["Stage 2: 2x Geometric Pre-Norm ResidualHGTLayer<br/>(Fused R_180 hexAdj + SE(2) edge_attr + Rel-Deg Softmax)"]
         PFIN["Final Perceiver Read<br/>Read(K=48) -> 1x SelfAttn -> Z_latent (B, 48, d)"]
         CMLP["Context MLP<br/>LN(12) -> d -> GELU -> d -> z_ctx (B, 1, d)"]
         MEM["Shared Latent Memory M_t<br/>[Z_latent ; z_ctx] (B, 49, d)"]
@@ -170,13 +170,14 @@ flowchart TD
         VOUT["Scalar Value V(g_t)<br/>(B, 1) — MSE vs Pure Macro V-Trace v_t"]
     end
 
-    subgraph Actor["ActionConditionedPointer Actor (1.98M @ d=256)"]
-        ACT_IN["Action Tree Nodes x_a (N_A, 18)<br/>11 one-hot (incl. DECLARE_FIRE) + 7 cont."]
+    subgraph Actor["ActionConditionedPointer Actor (2.54M @ d=256)"]
+        ACT_IN["Pure Atomic Action Tree Nodes x_a (N_A, 18)<br/>11 one-hot (incl. DECLARE_FIRE) + 7 atomic cont."]
         GATHER["3-Slot Node Gather<br/>H_srcUnit + H_target(hex/unit) + H_weapon + x_a"]
         AMLP["ActionMLP<br/>Linear(3d+18, d) -> LN -> GELU -> Linear(d, d) -> e_a"]
+        MCA["MoveCandidateUnitCrossAttention (0.554M, fp32)<br/>MOVE_HEX/MOVE_PATH <-> Live Units via 11-dim SE(2) r_{a,j}<br/>+ Factored Edge Attn + FFN + out_norm -> e_a'"]
         HIST["Causal Action History<br/>[START, e_{a_0}+h_heat, ..., e_{a_{k-1}}+h_heat] + PosEnc"]
         TDEC["2-Layer Causal TransformerDecoder<br/>Cross-Attending to M_t (B, 49, d) -> s_k (B, d)"]
-        PTR["Scaled Bilinear Pointer<br/>Logits(zeta) = (s_k W_ptr e_zeta) / sqrt(d)<br/>Masked Softmax over Legal Children C(a_{k-1})"]
+        PTR["Scaled Bilinear Pointer (fp32)<br/>Logits(zeta) = (s_k W_ptr e_zeta) / sqrt(d)<br/>Masked Softmax over Legal Children C(a_{k-1})"]
     end
 
     XH & XU & XW --> PROJ
@@ -189,11 +190,11 @@ flowchart TD
 
     MEM --> VQ --> VFLAT --> VOUT
 
-    HGT2 --> GATHER
-    ACT_IN --> GATHER --> AMLP
-    AMLP --> HIST --> TDEC
+    HGT2 --> GATHER & MCA
+    ACT_IN --> GATHER --> AMLP --> MCA
+    MCA --> HIST --> TDEC
     MEM --> TDEC
-    TDEC & AMLP --> PTR
+    TDEC & MCA --> PTR
 ```
 
 ### 2.1 Symmetry-Preserving Geometric HGT with Interstitial Full-Board Perceiver
@@ -204,8 +205,8 @@ The state graph $g_t = (b_t, p_t)$ consists of nodes $n \in \mathcal{V}_{b_t}$, 
    $$\tilde{h}_n^{(l-1)} = \text{LayerNorm}\!\left(h_n^{(l-1)}\right)$$
    $$Q(n_\iota) = \tilde{h}_{n_\iota}^{(l-1)} W_{Q\text{-}\tau(n_\iota)}, \quad K(n_s) = \tilde{h}_{n_s}^{(l-1)} W_{K\text{-}\tau(n_s)}, \quad V(n_s) = \tilde{h}_{n_s}^{(l-1)} W_{V\text{-}\tau(n_s)}$$
    * **Fused $R_{180}$-Equivariant Shared-Base Hex Adjacency:** Rather than allocating 6 completely unshared $(d \times d)$ compass weight matrices (or launching 6 sequential Python loops per layer), all 6 `hexAdj_0..5` edge lists are fused once per forward pass into one batched tensor sharing **one base hex-lattice kernel** $(W^{\text{ATT}}_{\text{hexAdj}}, W^{\text{MSG}}_{\text{hexAdj}})$ modulated by the exact **$R_{180}$-invariant double-angle hex-axis embedding** $v_{\text{axis}}(d) = (\cos(2(d\bmod 3)\pi/3),\, \sin(2(d\bmod 3)\pi/3)) \in \mathbb{R}^2$—preserving all 3 hex-grid corridor axes (N–S, NE–SW, NW–SE) while remaining bit-for-bit invariant under $180^\circ$ rotation $d \mapsto (d+3)\bmod 6$ (cutting `~0.94M` parameters and eliminating 30 redundant kernel launches per forward pass). *(Note: because raw node coordinates `hex.x[0..1]` and compass facings `unit.x[3..6]` still carry global orientation, full network $R_{180}$ symmetry is reinforced via paired `Board::rotated_180()` data augmentation alongside exact $SE(2)$-invariant `edge_attr` and $R_{180}$-equivariant `hexAdj` layers.)*
-   * **$SE(2)$-Invariant Edge Conditioning:** On `LOSTarget` ($d_\varepsilon = 7$) and `LOSThreat` / `threatenedByLOS` ($d_\varepsilon = 4$), edge attributes add a learned per-head attention logit bias $b_{\phi}(e_\varepsilon) \in \mathbb{R}^H$ and residual message offset $m_{\phi}(e_\varepsilon) \in \mathbb{R}^d$, making relative range, elevation differential, woods modifiers, and firing/aspect arcs directly visible in 1-hop message passing:
-   $$\text{Attention}(n_s, \varepsilon_{s,\iota}, n_\iota) = \underset{\forall n_s \in \mathcal{N}_{b_t}(n_\iota)}{\text{Softmax}} \left( \frac{K(n_s) W^{\text{ATT}}_{\phi(\varepsilon_{s,\iota})} Q(n_\iota)^T}{\sqrt{d}} \cdot \mu_{\langle \tau(n_s), \phi(\varepsilon_{s,\iota}), \tau(n_\iota) \rangle} + b_{\phi(\varepsilon_{s,\iota})}(e_{\varepsilon_{s,\iota}}) \right)$$
+   * **$SE(2)$-Invariant Edge Conditioning & Relation-Degree-Balanced Softmax:** On `LOSTarget` ($d_\varepsilon = 7$) and `LOSThreat` / `threatenedByLOS` ($d_\varepsilon = 7$), edge attributes add a learned per-head attention logit bias $b_{\phi}(e_\varepsilon) \in \mathbb{R}^H$ and residual message offset $m_{\phi}(e_\varepsilon) \in \mathbb{R}^d$, making relative range, elevation differential, woods modifiers, Height-1/Height-2 visibility, in-range status, and firing/aspect arcs directly visible in 1-hop message passing. To prevent high-fan-in relations (e.g., `~544` `threatenedByLOS` edges onto a single unit on `32×17` maps) from drowning out low-degree relations (`occupies` degree `1`, `equips` degree `3–6`, `LOSTarget` degree `1–5`) inside the joint per-destination softmax, each relation $\phi$ adds a learnable per-head prior bias $c_\phi \in \mathbb{R}^H$ minus $\log\!\big(\max(\deg_\phi(n_\iota), 1)\big)$, ensuring uniform initial attention mass across edge types regardless of board size (`16×17` vs. `32×17`):
+   $$\text{Attention}(n_s, \varepsilon_{s,\iota}, n_\iota) = \underset{\forall n_s \in \mathcal{N}_{b_t}(n_\iota)}{\text{Softmax}} \left( \frac{K(n_s) W^{\text{ATT}}_{\phi(\varepsilon_{s,\iota})} Q(n_\iota)^T}{\sqrt{d_h}} \cdot \mu_{\langle \tau(n_s), \phi(\varepsilon_{s,\iota}), \tau(n_\iota) \rangle} + b_{\phi(\varepsilon_{s,\iota})}(e_{\varepsilon_{s,\iota}}) + c_{\phi(\varepsilon_{s,\iota})} - \log\!\big(\max(\deg_{\phi(\varepsilon_{s,\iota})}(n_\iota), 1)\big) \right)$$
    $$h_{n_\iota}^{(l)} = h_{n_\iota}^{(l-1)} + \text{GELU} \left( \sum_{n_s \in \mathcal{N}_{b_t}(n_\iota)} \text{Attention}(n_s, \varepsilon_{s,\iota}, n_\iota) \cdot \left(V(n_s) W^{\text{MSG}}_{\phi(\varepsilon_{s,\iota})} + m_{\phi(\varepsilon_{s,\iota})}(e_{\varepsilon_{s,\iota}})\right) W_{A\text{-}\tau(n_\iota)} \right)$$
    * **Exact $R_{180}$ Board Automorphism Augmentation:** On even-width BattleTech odd-q boards (`16x17`, `32x34`), rotating the board $180^\circ$ ($(x, y) \mapsto (W-1-x, H-1-y)$, facing $f \mapsto (f+3)\bmod 6$, `road_exits` bit-rotated by 3) is an **exact graph automorphism** that preserves hex adjacency, LOS, range, elevation, and every $SE(2)$-invariant `edge_attr` bit-for-bit. `VecBattleTechEnv` pairs each board with its exact $R_{180}$ twin during training so West-vs.-East tactical deployment symmetry is learned natively without directional overfitting.
 3. **Interstitial Full-Board Perceiver Read–Process–Write ($O(K \cdot N_{\text{all}})$, zero new edges):**
@@ -219,17 +220,28 @@ The state graph $g_t = (b_t, p_t)$ consists of nodes $n \in \mathcal{V}_{b_t}$, 
 
 ---
 
-### 2.2 3-Slot Action Embeddings & Latent-Memory Transformer Pointer Actor
-Every candidate sub-action $a_k \in \mathcal{V}_{\mathcal{A}_g^\eta}$ uses **three dedicated node-embedding slots** (preventing overwrite between target unit and target weapon; unused slots with `idx = -1` are zero-masked to $\mathbf{0} \in \mathbb{R}^d$, while the 11-dim sub-action type one-hot in $x_{a_k} \in \mathbb{R}^{18}$ provides a learned per-type bias):
+### 2.2 3-Slot Atomic Action Embeddings, Entity-Preserving Movement Cross-Attention & Latent-Memory Pointer Actor
+Every candidate sub-action $a_k \in \mathcal{V}_{\mathcal{A}_g^\eta}$ uses **three dedicated node-embedding slots** (preventing overwrite between target unit and target weapon; unused slots with `idx = -1` are zero-masked to $\mathbf{0} \in \mathbb{R}^d$, while the 11-dim sub-action type one-hot in pure atomic $x_{a_k} \in \mathbb{R}^{18}$ provides a learned per-type bias):
 
-$$e_{a_k} = \text{ActionMLP}\Big( H_{\text{sourceUnit}} \oplus H_{\text{targetNode (hex or unit)}} \oplus H_{\text{weapon}} \oplus x_{a_k} \Big) \quad \forall a_k \in \mathcal{V}_{\mathcal{A}_g^\eta}$$
+$$e_{a_k}^{(0)} = \text{ActionMLP}\Big( H_{\text{sourceUnit}} \oplus H_{\text{targetNode (hex or unit)}} \oplus H_{\text{weapon}} \oplus x_{a_k} \Big) \quad \forall a_k \in \mathcal{V}_{\mathcal{A}_g^\eta}$$
+
+#### Entity-Preserving Movement/Deployment Cross-Attention (`MoveCandidateUnitCrossAttention`, `0.554M` @ $d=256$)
+Because each Movement or Deployment candidate (`MOVE_HEX` or `MOVE_PATH`) represents a **hypothetical future state** $(h_a, f_a)$ for active unit $u$ that does not yet exist on the static board graph, `H_hex[h_a]` alone cannot tell which *specific* enemy sits in `u`'s rear arc from `h_a`, which enemy's weapon brackets match `d(h_a, j)`, or which ally creates a flanking crossfire. Rather than compressing enemy statistics into hand-crafted scalar GATOR/enemy-fraction rollups inside `action.x` (which destroy per-entity identity, ally coordination, and violate the Bitter Lesson), we keep `action.x` strictly **atomic (18 dims)** and refine every `MOVE_HEX` and `MOVE_PATH` embedding $e_a^{(0)}$ via **Factored Edge-Conditioned Multi-Head Cross-Attention** over **all live deployed units** $j \in \mathcal{U}_{\text{live}} \setminus \{u\}$ (both enemies and allies):
+
+1. **Exact GPU-Vectorized 11-Dim $SE(2)/R_{180}$-Invariant Pairwise Geometry $r_{a,j}$:** Computed directly from exact MegaMek odd-q `coords_distance`, `IdealHex` unit direction vectors (zero `atan2`), surface/submerged elevation delta, and the graph's existing `LOSThreat` + `partialCover` tables:
+   $$r_{a,j} = \Big[\tfrac{d(h_a, j)}{24},\; \tfrac{\Delta\text{elev}_{a,j}}{10},\; \text{can\_see}_{\text{eff}},\; \text{can\_see}_{h1},\; \tfrac{\text{los\_mod}_{\text{eff}}}{4},\; \text{pcover}_{\text{eff}},\; \sin\Delta\phi_{a\to j}\cdot\mathbb{I}_{\text{MP}},\; \cos\Delta\phi_{a\to j}\cdot\mathbb{I}_{\text{MP}},\; \sin\Delta\phi_{j\to a},\; \cos\Delta\phi_{j\to a},\; \mathbb{I}_{\text{MP}}\Big] \in \mathbb{R}^{11}$$
+   where $\Delta\phi_{a\to j} = \theta(h_a \to j) - f_a$ (candidate facing arc) and $\Delta\phi_{j\to a} = \theta(j \to h_a) - f_j$ (target's front/flank/rear aspect arc), giving exact bit-for-bit $R_{180}$-equivariance on asymmetric boards and NaN-safe zero-key fallback on empty Turn-0 Deployment boards.
+2. **Factored Bilinear Edge Attention & Bounded-Scale `out_norm` (`fp32`):** Embedding $\tilde{r}_{a,j} = \text{MLP}_{\text{rel}}(r_{a,j}) \in \mathbb{R}^{32}$ avoids materializing $(M, U, H, d_h)$ edge tensors via head-wise projections $(W_{rK}, W_{rQ}, W_{rV})$:
+   $$\alpha_{a,j}^{(h)} = \underset{j \in \mathcal{U}_{\text{live}}\setminus\{u\}}{\text{Softmax}}\!\left(\frac{Q_a^{(h)} K_j^{(h)T} + (Q_a^{(h)} W_{rK}^{(h)})\tilde{r}_{a,j} + (K_j^{(h)} W_{rQ}^{(h)})\tilde{r}_{a,j}}{\sqrt{d_h}}\right), \qquad z_a^{(h)} = \sum_j \alpha_{a,j}^{(h)}\!\left(V_j^{(h)} + \tilde{r}_{a,j} W_{rV}^{(h)}\right)$$
+   $$e_a^{\text{mid}} = e_a^{(0)} + W_O\!\left(\bigoplus_h z_a^{(h)}\right), \qquad e_a = \text{LayerNorm}_{\text{out}}\!\Big(e_a^{\text{mid}} + \text{FFN}\big(\text{LayerNorm}(e_a^{\text{mid}})\big)\Big)$$
+   *Numerical Conditioning & `bfloat16` Parity:* Applying a final bounded-scale `LayerNorm_out` on $e_a$ (mirroring the TransformerDecoder's output norm on $s_k$) and executing `MoveCandidateUnitCrossAttention` + bilinear pointer scoring in **`float32`** prevents supervised Cross-Entropy BC from inflating $\|e_a\|_2 \gg 10^3$ (which otherwise amplifies `0.02` `bfloat16` rounding error into multi-nat logit drift between batched rollout inference and learner evaluation).
 
 Action-tree traversal is modeled as a sequential **Mini-MDP** conditioned on $M_t$ via a 2-layer causal **`TransformerDecoder`**:
 
 1. **Causal Self-Attention + Latent Memory Cross-Attention:**
    $$s_k = \text{TransformerDecoder}\!\Big(\text{tgt} = \big[\text{START},\, e_{a_0} + h_{\text{heat}, 0},\, \dots,\, e_{a_{k-1}} + h_{\text{heat}, k-1}\big],\;\; \text{memory} = M_t\Big)_k$$
    *(During teacher-forcing evaluation, causality allows all steps across a GPU batch to execute in a single parallel FlashAttention/SDPA pass.)*
-2. **Scaled Bilinear Pointer Scoring:**
+2. **Scaled Bilinear Pointer Scoring (`fp32`):**
    $$\text{Logits}(\zeta) = \frac{1}{\sqrt{d}} \, s_k^T W_{\text{pointer}} e_\zeta, \qquad \pi_\theta(a \mid g_t) = \prod_{k=0}^{\varphi(a)-1} \frac{\exp\!\left(\text{Logits}(a_k)\right)}{\sum_{\zeta \in \mathcal{C}(a_{k-1})} \exp\!\left(\text{Logits}(\zeta)\right)}$$
 
 ---
@@ -362,6 +374,12 @@ We also log the non-negative **Schulman $k_3$ KL diagnostic** $\widehat{D}_{\tex
    Why **unclipped** $\rho_{t,<m}^{(w)}$ instead of $\min(1, \rho_{t,<m})$? Because unlike V-Trace's multi-turn product $\prod \gamma \bar{c}_s$, $\rho_{t,<m}^{(w)}$ spans only a single-turn prefix ($m < M(a_t) \le 8$) tightly concentrated around `1.0` under `max_lag <= 1`. Capping an un-baselined positive score term $H_m > 0$ at `1.0` introduces a systematic asymmetric bias $-H_m \sum_{\pi > \mu}(1 - \mu/\pi)\nabla_\theta \pi_\theta \neq 0$ pulling $\pi_\theta$ back toward $\mu$ whenever $\pi > \mu$; leaving $\rho_{t,<m}^{(w)}$ unclipped restores **exact zero bias** (`< 1e-5` on exhaustive variable-depth trees) while preserving exact non-negative forward nats $\hat{\mathbb{E}}[\sum_m \rho_{t,<m} H_m] \ge 0$ and Rao–Blackwellizing all zero-mean $j \ge m$ score terms.
 3. **Stochastic Critic MSE Semi-Gradient:**
    $$\hat{L}_{\text{critic}}(\omega_k) = \frac{1}{NT}\sum_{n=1}^{N}\sum_{t=0}^{T-1}\big(V_{\omega_k}(g_t^{(n)}) - v_t^{(n)}\big)^2, \qquad \hat{g}_{\text{critic}}(\omega_k) = \frac{2}{NT}\sum_{n=1}^{N}\sum_{t=0}^{T-1}\big(V_{\omega_k}(g_t^{(n)}) - v_t^{(n)}\big)\,\nabla_\omega V_{\omega_k}(g_t^{(n)})$$
+4. **Borkar Multi-Timescale Stochastic Approximation (MTSA) & Exact Prefix-RN Moving-Anchor Reverse KL (MDPO / R-NaD):**
+   Because Actor, Critic, and the non-stationary Nash League opponent distribution form a coupled multi-timescale dynamical system, we enforce explicit **3-layer timescale separation** (`impala_engine.py`):
+   * **Fast Critic Timescale (`critic_lr_mult = 2.5–3.0×`):** The scalar `AttentionPooledCritic` steps `2.5–3.0×` faster than the Actor/Encoder so $V_{\omega_k}(g)$ tracks the moving target policy $V^{\pi_{\theta_k}}$ tightly before large policy updates occur.
+   * **Slow Polyak-EMA Magnetic Anchor ($\pi_{\text{ref}}$, `ref_ema_alpha = 0.08–0.15`):** A non-gradient reference copy $\Theta_{\text{ref}} \leftarrow (1 - \alpha_{\text{ref}})\Theta_{\text{ref}} + \alpha_{\text{ref}}\Theta_k$ advances smoothly behind the learner, regularizing each update via the **exact zero-bias variable-depth ActionTree Prefix-RN Reverse KL** $D_{\mathrm{KL}}(\pi_{\theta_k}(\cdot \mid g_t) \,\|\, \pi_{\text{ref}}(\cdot \mid g_t))$:
+     $$\hat{L}_{\text{KL}}(\theta_k) = \frac{1}{NT}\sum_{n,t}\sum_{m=0}^{M(a_t^{(n)})-1} \mathrm{sg}\!\big[\rho_{t,<m}^{(w)}\big]\,\Big(d_m(\theta_k) + \big(\log \pi_{\theta_k}(a_{t,<m}^{(n)} \mid g_t^{(n)}) - \mathrm{sg}[\log \pi_{\theta_k}(a_{t,<m}^{(n)} \mid g_t^{(n)})]\big)\cdot \mathrm{sg}[d_m(\theta_k)]\Big)$$
+     where $d_m(\theta_k) \triangleq \sum_{\zeta \in \mathcal{C}(a_{m-1})} \pi_{\theta_k}(\zeta \mid g_t, a_{<m})\big[\log \pi_{\theta_k}(\zeta \mid g_t, a_{<m}) - \log \pi_{\text{ref}}(\zeta \mid g_t, a_{<m})\big]$. Crucially, both $\hat{L}_{\text{KL}}$ and $\nabla_\theta \hat{L}_{\text{KL}}$ vanish identically at any fixed point $\theta_k = \theta_{\text{ref}}$—providing Mirror-Descent / R-NaD rotational damping across cyclic self-play dynamics without shifting the Nash equilibrium!
 
 #### 3. Exact Unbiasedness & Bias–Variance Accounting
 By the Multi-Behavior Tower Identity (§3.2) and the law of total expectation over randomized environments and workers $\mathcal{M}_k$:
@@ -387,7 +405,7 @@ where $b_{\text{clip}} = \mathbf{0}$ in the exact unbiased regimes above (§3.3)
    $$\Sigma_{\text{traj}}(\Theta_k) \triangleq \mathrm{Cov}\!\left(\frac{1}{T}\sum_{t=0}^{T-1} \hat{g}_t^{(1)} \;\middle|\; \mathcal{F}_k\right) = \frac{1}{T^2}\sum_{t=0}^{T-1}\sum_{t'=0}^{T-1}\mathrm{Cov}\!\big(\hat{g}_t^{(1)}, \hat{g}_{t'}^{(1)} \mid \mathcal{F}_k\big)$$
    Because the $N$ parallel environments in $\mathcal{M}_k$ are conditionally independent given $\mathcal{F}_k$ (independently randomized across maps, lances, team sizes, PSI states, opponent profiles, and 2d6 streams) and accumulated across all $N$ trajectories before a single optimizer step (`--accum-chunks`), the minibatch noise covariance shrinks cleanly inversely with $N$:
    $$\Sigma(\Theta_k) \triangleq \mathrm{Cov}\!\big(\xi_k \mid \mathcal{F}_k\big) = \frac{1}{N}\,\Sigma_{\text{traj}}(\Theta_k)$$
-   *(Effective independent sample count scales primarily with the number of randomized parallel trajectories $N$, explaining empirically why accumulating across $N = 32\text{–}64$ diverse trajectories stabilizes `d=256` far more cleanly than taking sequential updates over smaller subchunks.)*
+   *(Effective independent sample count scales primarily with the number of randomized parallel trajectories $N$—further scaled cleanly to **$M_{\text{eff}} = C \cdot N \cdot T = 6{,}144$** via exact multi-chunk gradient accumulation `ImpalaEngine.learn_from_chunks` (`--chunks-per-update C`, unified $(M_{\text{eff}})$ global advantage stats, antithetic `--paired-mirror-train`, and `infer_microbatch_size = 64` `no_grad` rollout inference) while keeping peak backward VRAM strictly bounded by `envs_per_step = 4` and GPU thermals `< 60°C` via intra-update thermal guards!)*
 2. **Anisotropic Minibatch Noise & Implicit Loss-Landscape Smoothing:**
    Crucially, $\Sigma(\Theta_k)$ is **strongly anisotropic and parameter-dependent** ($\Sigma(\Theta_k) \neq \sigma^2 I$). Near stationary basins, the empirical gradient noise covariance closely aligns with the **Fisher Information / Generalized Gauss–Newton curvature** of the objective—exhibiting large variance along high-curvature (sharp) directions and small variance along flat directions. Under stochastic-gradient diffusion dynamics (Zhu et al., 2019), anisotropic noise preferentially destabilizes **sharp, brittle local optima** (e.g., policies overfit to a single map geometry or one Princess behavioral quirk) while remaining stable inside **wide, flat basins** that generalize across unseen `4v4`/`5v5` boards and harder Princess settings.
    * *Preconditioning Caveat (`AdamW`):* Because `AdamW` rescales each coordinate by $D_k^{-1} = \mathrm{diag}(\sqrt{\hat{v}_k} + \varepsilon)^{-1}$, diagonal preconditioning partially homogenizes coordinate-wise noise variance relative to plain SGD; however, off-diagonal curvature coupling in $D_k^{-1}\Sigma(\Theta_k)D_k^{-1}$ and the finite effective noise scale $\eta / N$ still provide essential implicit landscape smoothing—making moderate randomized trajectory batches ($N = 32\text{–}64$, $NT \approx 1{,}024\text{–}2{,}048$ turns) paired with decoupled weight decay (`1e-4`) superior to both noisy single-trajectory pulls and overly large deterministic batches.
@@ -414,7 +432,7 @@ For $0 < \eta_k \lambda_{\text{wd}} \le 1$, unrolling the recurrence yields a st
 
 $$\|\Theta_k\|_\infty \le \alpha_k \|\Theta_0\|_\infty + (1 - \alpha_k)\frac{C_{\beta_1, \beta_2}}{\lambda_{\text{wd}}} \le R_\Theta := \max\!\left(\|\Theta_0\|_\infty,\; \frac{C_{\beta_1, \beta_2}}{\lambda_{\text{wd}}}\right) \qquad \forall k \ge 0, \quad \alpha_k := \prod_{s=1}^{k}(1 - \eta_s \lambda_{\text{wd}}).$$
 
-Consequently, $\overline{\{\Theta_k\}_{k \ge 0}}$ remains inside a positively invariant **compact** $\ell_\infty$-hypercube $K_\Theta$ without an explicit hard projection operator $\Pi_{B_R}$—acting as a momentum-smoothed Frank–Wolfe dynamics over $\|\Theta\|_\infty \le 1/\lambda_{\text{wd}}$ (Xie & Li, 2024). Because $C_{\beta_1,\beta_2}$ is gradient-independent, this provides a clean **qualitative existence guarantee** justifying DCT interchange on $K_x \times K_\Theta$ (§3.2). Note that numerically $R_\Theta \approx 7.27 / 10^{-4} \approx 72{,}700$ is too loose to serve as a practical stability certificate; empirical training stability at $d=256$ (`14.84M` params) comes from Pre-Norm residuals, gradient clipping (`max_grad_norm = 0.5–1.0`), conservative RL learning rates ($\eta \in [3.5\times 10^{-5}, 6.0\times 10^{-5}]$), and direct monitoring of global $\|w\|_2$.
+Consequently, $\overline{\{\Theta_k\}_{k \ge 0}}$ remains inside a positively invariant **compact** $\ell_\infty$-hypercube $K_\Theta$ without an explicit hard projection operator $\Pi_{B_R}$—acting as a momentum-smoothed Frank–Wolfe dynamics over $\|\Theta\|_\infty \le 1/\lambda_{\text{wd}}$ (Xie & Li, 2024). Because $C_{\beta_1,\beta_2}$ is gradient-independent, this provides a clean **qualitative existence guarantee** justifying DCT interchange on $K_x \times K_\Theta$ (§3.2). Note that numerically $R_\Theta \approx 7.27 / 10^{-4} \approx 72{,}700$ is too loose to serve as a practical stability certificate; empirical training stability at $d=256$ (`15.41M` params) comes from Pre-Norm residuals, `MoveCandidateUnitCrossAttention.out_norm` + `fp32` pointer scoring, gradient clipping (`max_grad_norm = 0.5–1.0`), high-SNR `M_eff = 6,144` multi-chunk accumulation, Borkar MTSA Reverse-KL damping, and direct monitoring of global $\|w\|_2$.
 
 ---
 
@@ -499,7 +517,7 @@ We sequence rule expansions strictly by era authenticity and $\sigma$-algebra cl
 * **Live MegaMek API Contract:** Streams static topology (`V_H`, `E_adj`) once per match and lightweight MessagePack step deltas conforming to [`schema/state_schema.json`](schema/state_schema.json) (`"1.0"`) with zero runtime dependency on `rust-sim/`.
 
 ### 5.2 Inference Time Considerations
-With the lean `AttentionPooledCritic` (`0.53M`) and $C_6$ shared-base `hexAdj` kernels, a full `d=256, K=48` deployment checkpoint is only `14.84M` parameters (`12.33M` Encoder, `1.98M` Actor, `0.53M` Critic) and runs purely via a single forward pass of the Geometric HGT + Perceiver Encoder and Latent-Memory Pointer Decoder at greedy `beam_width=1` (zero simulator rollbacks at runtime), delivering low-latency CPU/CUDA inference and `atol=1e-6` live tensor parity inside MegaMek games.
+With the lean `AttentionPooledCritic` (`0.53M`), $C_6$ shared-base `hexAdj` kernels, and factored `MoveCandidateUnitCrossAttention` (`0.554M`), a full `d=256, K=48` deployment checkpoint is only `15.41M` parameters (`12.34M` Encoder, `2.54M` Actor, `0.53M` Critic) and runs purely via a single forward pass of the Geometric HGT + Perceiver Encoder and Relational Latent-Memory Pointer Decoder at greedy `beam_width=1` (zero simulator rollbacks at runtime), delivering low-latency CPU/CUDA inference and `atol=1e-6` live tensor parity inside MegaMek games.
 
 ---
 

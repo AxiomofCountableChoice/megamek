@@ -481,6 +481,9 @@ class SnapshotGPUCache:
             "context_dim": template_agent.encoder.context_dim,
             "schema_version": template_agent.schema_version,
             "relation_degree_norm": bool(getattr(template_agent.encoder, "relation_degree_norm", True)),
+            "use_move_unit_cross_attn": bool(
+                getattr(template_agent.actor_pointer, "use_move_unit_cross_attn", False)
+            ),
         }
         self.device = device
         self.use_amp = device.type == "cuda"

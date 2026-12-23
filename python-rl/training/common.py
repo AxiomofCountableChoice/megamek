@@ -283,6 +283,7 @@ def save_checkpoint_atomic(
         "num_heads": getattr(agent.encoder, "num_heads", 4),
         "num_val_queries": agent.num_val_queries,
         "relation_degree_norm": bool(getattr(agent.encoder, "relation_degree_norm", True)),
+        "use_move_unit_cross_attn": bool(getattr(agent.actor_pointer, "use_move_unit_cross_attn", False)),
         "model_state_dict": agent.state_dict(),
         "meta": meta or {},
     }
@@ -332,7 +333,11 @@ def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dic
         h_dim = int(ckpt.get("hidden_dim", 128))
         act_feat_dim = int(sd["actor_pointer.action_mlp.0.weight"].shape[1]) - 3 * h_dim
     else:
-        act_feat_dim = 21
+        act_feat_dim = 18
+    if "use_move_unit_cross_attn" in ckpt:
+        use_mv_ca = bool(ckpt["use_move_unit_cross_attn"])
+    else:
+        use_mv_ca = any("move_unit_cross_attn." in k for k in sd.keys())
     agent = MegaMekAgent(
         hidden_dim=int(ckpt.get("hidden_dim", 128)),
         action_feature_dim=act_feat_dim,
@@ -345,6 +350,7 @@ def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dic
         context_dim=ckpt.get("context_dim"),
         schema_version=str(ckpt.get("schema_version", "1.0")),
         relation_degree_norm=rel_deg_norm,
+        use_move_unit_cross_attn=use_mv_ca,
     ).to(device)
     agent.load_state_dict(ckpt["model_state_dict"])
     return agent, ckpt
@@ -384,6 +390,10 @@ def warm_start_expand_checkpoint(
         rel_deg_norm = bool(ckpt["relation_degree_norm"])
     else:
         rel_deg_norm = any(".hex_adj_bias" in k for k in src_sd.keys())
+    if "use_move_unit_cross_attn" in ckpt:
+        use_mv_ca = bool(ckpt["use_move_unit_cross_attn"])
+    else:
+        use_mv_ca = any("move_unit_cross_attn." in k for k in src_sd.keys())
     agent = MegaMekAgent(
         hidden_dim=int(ckpt.get("hidden_dim", 256)),
         action_feature_dim=dst_act_dim,
@@ -396,6 +406,7 @@ def warm_start_expand_checkpoint(
         context_dim=ckpt.get("context_dim"),
         schema_version=str(ckpt.get("schema_version", "1.0")),
         relation_degree_norm=rel_deg_norm,
+        use_move_unit_cross_attn=use_mv_ca,
     ).to(device)
 
     dst_sd = agent.state_dict()

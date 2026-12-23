@@ -67,13 +67,14 @@ class MegaMekAgent(nn.Module):
         context_dim: int | None = None,
         schema_version: str = "1.0",
         relation_degree_norm: bool = True,
+        use_move_unit_cross_attn: bool = True,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.num_val_queries = num_val_queries
         self.schema_version = schema_version
 
-        self.action_feature_dim = int(action_feature_dim) if action_feature_dim is not None else 21
+        self.action_feature_dim = int(action_feature_dim) if action_feature_dim is not None else 18
 
         self.encoder = MegaMekHGTEncoder(
             hidden_dim=hidden_dim,
@@ -95,12 +96,13 @@ class MegaMekAgent(nn.Module):
             num_val_queries=num_val_queries,
         )
 
-        # 2. Latent-Memory Autoregressive Pointer Actor (3-slot ActionMLP + 2-layer TransformerDecoder)
+        # 2. Latent-Memory Autoregressive Pointer Actor (3-slot ActionMLP + Move-Unit Cross-Attn + 2-layer TransformerDecoder)
         self.actor_pointer = ActionConditionedPointer(
             hidden_dim=hidden_dim,
             action_feature_dim=self.action_feature_dim,
             num_heads=num_heads,
             num_decoder_layers=num_decoder_layers,
+            use_move_unit_cross_attn=use_move_unit_cross_attn,
         )
 
     def compute_values(self, memory: torch.Tensor) -> torch.Tensor:
@@ -571,10 +573,10 @@ class MegaMekAgent(nn.Module):
             steps_total = torch.from_numpy(steps_np).to(device=device, non_blocking=True)
             random_correct_total = torch.from_numpy(rand_corr_np).to(device=device, non_blocking=True)
 
-        # Single fused GPU bilinear scoring + exact float32 segmented log_softmax
-        step_states = all_states[step_b_t, step_k_t]  # (S_tot, d)
-        step_q = torch.matmul(step_states, self.actor_pointer.W_pointer) / math.sqrt(self.hidden_dim)
-        all_logits = (step_q[cand_step_t] * e_actions_batched[cand_global_t]).sum(dim=-1).float()
+        # Single fused GPU float32 bilinear scoring + exact float32 segmented log_softmax
+        step_states = all_states[step_b_t, step_k_t].float()  # (S_tot, d)
+        step_q = torch.matmul(step_states, self.actor_pointer.W_pointer.float()) / math.sqrt(self.hidden_dim)
+        all_logits = (step_q[cand_step_t] * e_actions_batched[cand_global_t].float()).sum(dim=-1)
 
         # Numerically stable segmented log_softmax over `cand_step_t` (0..S_tot-1)
         max_l = torch.full((num_steps_tot,), -1e9, device=device, dtype=torch.float32)
@@ -815,8 +817,8 @@ class MegaMekAgent(nn.Module):
             cand_pos_t = torch.from_numpy(np.concatenate(cand_pos_parts)).to(
                 device=device, non_blocking=True
             )
-            q_active = torch.matmul(s_k_active, self.actor_pointer.W_pointer) * scale
-            all_logits = (q_active[cand_pos_t] * e_actions_batched[cand_global_t]).sum(dim=-1).float()
+            q_active = torch.matmul(s_k_active.float(), self.actor_pointer.W_pointer.float()) * scale
+            all_logits = (q_active[cand_pos_t] * e_actions_batched[cand_global_t].float()).sum(dim=-1)
             logits_cpu = all_logits.cpu().numpy()
 
             next_active: list[int] = []

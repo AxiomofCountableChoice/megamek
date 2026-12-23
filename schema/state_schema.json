@@ -253,9 +253,9 @@
     }
   },
   "action_tree": {
-    "feature_dim": 21,
+    "feature_dim": 18,
     "one_hot_dim": 11,
-    "continuous_dim": 10,
+    "continuous_dim": 7,
     "dynamic_step_heat_dim": 2,
     "dynamic_step_heat_features": [
       "committed_heat / 30.0",
@@ -286,10 +286,7 @@
           "has_water",
           "cover_flag",
           "best_tmm / 5.0",
-          "min_enemy_dist / 24.0",
-          "u_los_enemy_frac",
-          "u_in_range_enemy_frac",
-          "threatened_in_range_frac"
+          "0"
         ]
       },
       {
@@ -304,10 +301,7 @@
           "mode / 3.0",
           "tmm / 5.0",
           "psr_risk",
-          "ends_prone",
-          "in_arc_in_range_frac",
-          "rear_arc_exposed_frac",
-          "cos_to_nearest_enemy"
+          "ends_prone"
         ]
       },
       {
