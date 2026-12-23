@@ -30,9 +30,9 @@ class StateParser:
     UNIT_FEAT_DIM = 100
     WEAPON_FEAT_DIM = 23
     GLOBAL_CTX_DIM = 12
-    ACTION_FEAT_DIM = 18
+    ACTION_FEAT_DIM = 21
     LOS_TARGET_ATTR_DIM = 7
-    LOS_THREAT_ATTR_DIM = 6
+    LOS_THREAT_ATTR_DIM = 7
 
     # Canonical Sub-Action Type IDs (0..10) matching schema/state_schema.json
     ACTION_SELECT_UNIT = 0
@@ -168,6 +168,31 @@ class StateParser:
         return xd + ym
 
     @staticmethod
+    def coords_radian(x1: int, y1: int, x2: int, y2: int) -> float:
+        """Exact MegaMek `Coords.radian` / `rust-sim::board::coords_radian`."""
+        x_const = 0.5773502691896257  # tan(pi / 6)
+        cx1 = x1 * x_const * 3.0 + x_const * 2.0
+        cy1 = y1 * 2.0 + (1.0 if (x1 & 1) != 0 else 0.0) + 1.0
+        cx2 = x2 * x_const * 3.0 + x_const * 2.0
+        cy2 = y2 * 2.0 + (1.0 if (x2 & 1) != 0 else 0.0) + 1.0
+        if cy1 == cy2:
+            return (math.pi * 0.5) if cx1 < cx2 else (math.pi * 1.5)
+        r = math.atan((cx2 - cx1) / (cy1 - cy2))
+        if cy1 < cy2:
+            r = math.fmod(r + math.pi, math.pi * 2.0)
+        if r < 0.0:
+            r += math.pi * 2.0
+        return r
+
+    @classmethod
+    def coords_degree(cls, x1: int, y1: int, x2: int, y2: int) -> int:
+        """Exact MegaMek `Coords.degree` / `rust-sim::board::coords_degree`."""
+        if x1 == x2 and y1 == y2:
+            return 0
+        deg = (180.0 / math.pi) * cls.coords_radian(x1, y1, x2, y2)
+        return int(math.floor(deg + 0.5))
+
+    @staticmethod
     def _sort_edge_pairs(pairs: List[List[int]] | List[Tuple[int, int]]) -> torch.Tensor:
         if not pairs:
             return torch.empty((2, 0), dtype=torch.long)
@@ -235,6 +260,9 @@ class StateParser:
         f4: float = 0.0,
         f5: float = 0.0,
         f6: float = 0.0,
+        f7: float = 0.0,
+        f8: float = 0.0,
+        f9: float = 0.0,
     ) -> List[float]:
         vec = [0.0] * cls.ACTION_FEAT_DIM
         if 0 <= action_type_id < 11:
@@ -246,6 +274,9 @@ class StateParser:
         vec[15] = float(f4)
         vec[16] = float(f5)
         vec[17] = float(f6)
+        vec[18] = float(f7)
+        vec[19] = float(f8)
+        vec[20] = float(f9)
         return vec
 
     def handle_topology(self, payload: Dict[str, Any]) -> None:
@@ -566,6 +597,47 @@ class StateParser:
             chosen_path_idx = target_action.get("selected_path_index", -1)
             chosen_path_idx = -1 if chosen_path_idx is None else int(chosen_path_idx)
 
+            # Precompute per-unit max ready weapon range & LOSThreat lookup for exact
+            # SE(2)-invariant MOVE_HEX / MOVE_PATH pure-physics geometry (matching action_tree.rs)
+            num_units_t = unit_x.size(0)
+            unit_max_r = [0] * num_units_t
+            wx_t = data["weapon"].x
+            equips_ei = data["weapon", "equips", "unit"].edge_index
+            if equips_ei.numel() > 0 and wx_t.size(0) > 0:
+                eq_src = equips_ei[0].tolist()
+                eq_dst = equips_ei[1].tolist()
+                for wi_e, ui_e in zip(eq_src, eq_dst):
+                    if 0 <= ui_e < num_units_t and float(wx_t[wi_e, 5].item()) > 0.5:
+                        lr_v = int(round(float(wx_t[wi_e, 3].item()) * 24.0))
+                        if lr_v > unit_max_r[ui_e]:
+                            unit_max_r[ui_e] = lr_v
+
+            los_threat_lookup: Dict[Tuple[int, int], Tuple[bool, bool, bool]] = {}
+            lt_store = data["unit", "LOSThreat", "hex"]
+            if lt_store.edge_index.numel() > 0 and hasattr(lt_store, "edge_attr") and lt_store.edge_attr.size(0) > 0:
+                lt_s = lt_store.edge_index[0].tolist()
+                lt_d = lt_store.edge_index[1].tolist()
+                lt_a = lt_store.edge_attr.tolist()
+                for s_i, d_i, row_a in zip(lt_s, lt_d, lt_a):
+                    los_threat_lookup[(int(s_i), int(d_i))] = (
+                        row_a[4] > 0.5,
+                        row_a[5] > 0.5,
+                        row_a[6] > 0.5,
+                    )
+
+            alive_enemies: List[Tuple[int, int, int, int]] = []
+            for ei_u in range(num_units_t):
+                if (
+                    float(unit_x[ei_u, 0].item()) < 0.5
+                    and float(unit_x[ei_u, 20].item()) < 0.5
+                    and float(unit_x[ei_u, 99].item()) > 0.5
+                ):
+                    ex_u = int(round(((float(unit_x[ei_u, 1].item()) + 1.0) * 0.5) * w_denom))
+                    ey_u = int(round(((float(unit_x[ei_u, 2].item()) + 1.0) * 0.5) * h_denom))
+                    alive_enemies.append((ei_u, ex_u, ey_u, unit_max_r[ei_u]))
+            n_en_f = float(max(len(alive_enemies), 1))
+            pi_over_3 = math.pi / 3.0
+
             for ui in selectable_units:
                 sgid = game_id_of(ui)
                 u_node = push_node(
@@ -602,8 +674,13 @@ class StateParser:
                     )
                     continue
 
-                ux = int(round(((float(unit_x[ui, 1].item()) + 1.0) * 0.5) * w_denom)) if ui < unit_x.size(0) else 0
-                uy = int(round(((float(unit_x[ui, 2].item()) + 1.0) * 0.5) * h_denom)) if ui < unit_x.size(0) else 0
+                ux = int(round(((float(unit_x[ui, 1].item()) + 1.0) * 0.5) * w_denom)) if ui < num_units_t else 0
+                uy = int(round(((float(unit_x[ui, 2].item()) + 1.0) * 0.5) * h_denom)) if ui < num_units_t else 0
+                u_max_r = unit_max_r[ui] if ui < num_units_t else 0
+                is_biped = bool(ui < num_units_t and float(unit_x[ui, 31].item()) > 0.5)
+                is_vehicle = bool(ui < num_units_t and float(unit_x[ui, 32].item()) > 0.5)
+                is_infantry = bool(ui < num_units_t and float(unit_x[ui, 33].item()) > 0.5)
+                sec_locked = bool(ui < num_units_t and float(unit_x[ui, 57].item()) > 0.5)
 
                 by_hex: Dict[int, List[Dict[str, Any]]] = {}
                 for pm in mvs:
@@ -635,9 +712,53 @@ class StateParser:
                     else:
                         dest_elev = has_woods = has_water = cover_flag = 0.0
 
+                    is_h1_hex = is_vehicle or is_infantry or all(bool(m.get("ends_prone", False)) for m in hmvs)
+                    min_ed = 1_000_000
+                    nearest_epos: Optional[Tuple[int, int]] = None
+                    n_los = 0
+                    n_u_in_r = 0
+                    n_e_in_r = 0
+                    for ei_u, ex_u, ey_u, e_max_r in alive_enemies:
+                        d_e = self.coords_distance(dx, dy, ex_u, ey_u)
+                        if d_e < min_ed:
+                            min_ed = d_e
+                            nearest_epos = (ex_u, ey_u)
+                        if d_e == 0:
+                            can_see = True
+                            e_ir = e_max_r > 0
+                        else:
+                            rec = los_threat_lookup.get((ei_u, hidx))
+                            if rec is not None:
+                                can_see = rec[1] if is_h1_hex else rec[0]
+                                e_ir = rec[2]
+                            else:
+                                can_see = False
+                                e_ir = False
+                        if can_see:
+                            n_los += 1
+                            if u_max_r > 0 and d_e <= u_max_r:
+                                n_u_in_r += 1
+                            if e_ir:
+                                n_e_in_r += 1
+                    min_enemy_dist_norm = 0.0 if not alive_enemies else min(min_ed / 24.0, 2.0)
+                    u_los_frac = 0.0 if not alive_enemies else (n_los / n_en_f)
+                    u_in_r_frac = 0.0 if not alive_enemies else (n_u_in_r / n_en_f)
+                    e_in_r_frac = 0.0 if not alive_enemies else (n_e_in_r / n_en_f)
+
                     mh_node = push_node(
                         self.ACTION_MOVE_HEX,
-                        (dist, dest_elev, has_woods, has_water, cover_flag, best_tmm),
+                        (
+                            dist,
+                            dest_elev,
+                            has_woods,
+                            has_water,
+                            cover_flag,
+                            best_tmm,
+                            min_enemy_dist_norm,
+                            u_los_frac,
+                            u_in_r_frac,
+                            e_in_r_frac,
+                        ),
                         u_node,
                         -999,
                         ui,
@@ -664,12 +785,62 @@ class StateParser:
                                 mode = 1
                         tmm_val = float(pm.get("tmm", 0)) / 5.0
                         psr_risk = 1.0 if bool(pm.get("psr_risk", False)) else 0.0
-                        ends_prone = 1.0 if bool(pm.get("ends_prone", False)) else 0.0
+                        ep_bool = bool(pm.get("ends_prone", False))
+                        ends_prone = 1.0 if ep_bool else 0.0
                         pidx = int(pm.get("path_index", -1))
+
+                        is_h1_path = is_vehicle or is_infantry or ep_bool
+                        n_arc_in_r = 0
+                        n_rear_exp = 0
+                        for ei_u, ex_u, ey_u, _ in alive_enemies:
+                            d_e = self.coords_distance(dx, dy, ex_u, ey_u)
+                            if d_e == 0:
+                                can_see = True
+                            else:
+                                rec = los_threat_lookup.get((ei_u, hidx))
+                                can_see = (rec[1] if is_h1_path else rec[0]) if rec is not None else False
+                            if not can_see:
+                                continue
+                            if d_e == 0:
+                                if u_max_r > 0:
+                                    n_arc_in_r += 1
+                                continue
+                            fa = (self.coords_degree(dx, dy, ex_u, ey_u) - facing * 60) % 360
+                            if is_infantry or (is_vehicle and not sec_locked):
+                                in_arc = True
+                            elif is_biped and (not ep_bool) and (not sec_locked):
+                                in_arc = (fa <= 120) or (fa >= 240)
+                            else:
+                                in_arc = (fa <= 60) or (fa >= 300)
+                            if u_max_r > 0 and d_e <= u_max_r and in_arc:
+                                n_arc_in_r += 1
+                            if (not is_infantry) and (150 < fa < 210):
+                                n_rear_exp += 1
+                        in_arc_in_r_frac = 0.0 if not alive_enemies else (n_arc_in_r / n_en_f)
+                        rear_exp_frac = 0.0 if not alive_enemies else (n_rear_exp / n_en_f)
+                        if nearest_epos is None:
+                            cos_nearest = 0.0
+                        elif nearest_epos == (dx, dy):
+                            cos_nearest = 1.0
+                        else:
+                            cos_nearest = math.cos(
+                                self.coords_radian(dx, dy, nearest_epos[0], nearest_epos[1]) - facing * pi_over_3
+                            )
 
                         mp_node = push_node(
                             self.ACTION_MOVE_PATH,
-                            (mp_used, math.sin(fr), math.cos(fr), mode / 3.0, tmm_val, psr_risk, ends_prone),
+                            (
+                                mp_used,
+                                math.sin(fr),
+                                math.cos(fr),
+                                mode / 3.0,
+                                tmm_val,
+                                psr_risk,
+                                ends_prone,
+                                in_arc_in_r_frac,
+                                rear_exp_frac,
+                                cos_nearest,
+                            ),
                             mh_node,
                             -2,
                             ui,

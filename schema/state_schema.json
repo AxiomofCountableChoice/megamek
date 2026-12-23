@@ -228,32 +228,34 @@
       ]
     },
     "unit__LOSThreat__hex": {
-      "dim": 6,
+      "dim": 7,
       "features": [
         "dist(e, h) / 24.0",
         "(abs_elev_e - abs_elev_h) / 10.0",
         "los_mod / 4.0",
         "cos(coords_radian(e, h) - e.facing * pi/3)",
         "can_see_h2 (1.0 if enemy has geometric LOS to a standing Height-2 Mek on hex else 0.0)",
-        "can_see_h1 (1.0 if enemy has geometric LOS to a Height-1 Tank/Infantry/Prone-Mek/Hover-surface on hex else 0.0)"
+        "can_see_h1 (1.0 if enemy has geometric LOS to a Height-1 Tank/Infantry/Prone-Mek/Hover-surface on hex else 0.0)",
+        "enemy_in_range (1.0 if dist(e, h) <= max_ready_weapon_range(e) else 0.0)"
       ]
     },
     "hex__threatenedByLOS__unit": {
-      "dim": 6,
+      "dim": 7,
       "features": [
         "dist(e, h) / 24.0",
         "(abs_elev_e - abs_elev_h) / 10.0",
         "los_mod / 4.0",
         "cos(coords_radian(e, h) - e.facing * pi/3)",
         "can_see_h2 (1.0 if enemy has geometric LOS to a standing Height-2 Mek on hex else 0.0)",
-        "can_see_h1 (1.0 if enemy has geometric LOS to a Height-1 Tank/Infantry/Prone-Mek/Hover-surface on hex else 0.0)"
+        "can_see_h1 (1.0 if enemy has geometric LOS to a Height-1 Tank/Infantry/Prone-Mek/Hover-surface on hex else 0.0)",
+        "enemy_in_range (1.0 if dist(e, h) <= max_ready_weapon_range(e) else 0.0)"
       ]
     }
   },
   "action_tree": {
-    "feature_dim": 18,
+    "feature_dim": 21,
     "one_hot_dim": 11,
-    "continuous_dim": 7,
+    "continuous_dim": 10,
     "dynamic_step_heat_dim": 2,
     "dynamic_step_heat_features": [
       "committed_heat / 30.0",
@@ -277,14 +279,36 @@
         "name": "MOVE_HEX",
         "parent": "SELECT_UNIT",
         "next_parent": "self",
-        "continuous_features": ["dist / 15.0", "dest_elev / 10.0", "has_woods", "has_water", "cover_flag", "best_tmm / 5.0", "0"]
+        "continuous_features": [
+          "dist / 15.0",
+          "dest_elev / 10.0",
+          "has_woods",
+          "has_water",
+          "cover_flag",
+          "best_tmm / 5.0",
+          "min_enemy_dist / 24.0",
+          "u_los_enemy_frac",
+          "u_in_range_enemy_frac",
+          "threatened_in_range_frac"
+        ]
       },
       {
         "id": 2,
         "name": "MOVE_PATH",
         "parent": "MOVE_HEX",
         "next_parent": "terminal (-2)",
-        "continuous_features": ["mp / 15.0", "sin_facing", "cos_facing", "mode / 3.0", "tmm / 5.0", "psr_risk", "ends_prone"]
+        "continuous_features": [
+          "mp / 15.0",
+          "sin_facing",
+          "cos_facing",
+          "mode / 3.0",
+          "tmm / 5.0",
+          "psr_risk",
+          "ends_prone",
+          "in_arc_in_range_frac",
+          "rear_arc_exposed_frac",
+          "cos_to_nearest_enemy"
+        ]
       },
       {
         "id": 3,

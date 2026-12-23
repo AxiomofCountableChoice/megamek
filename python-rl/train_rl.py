@@ -89,6 +89,12 @@ def main() -> None:
     parser.add_argument("--envs-per-step", type=int, default=8)
     parser.add_argument("--accum-chunks", action="store_true", default=True)
     parser.add_argument("--no-accum-chunks", dest="accum_chunks", action="store_false")
+    parser.add_argument(
+        "--chunks-per-update",
+        type=int,
+        default=1,
+        help="Number of RolloutChunks accumulated into one AdamW optimizer step (M_eff = num_envs * unroll_len * chunks_per_update)",
+    )
     parser.add_argument("--lr", type=float, default=8.0e-5)
     parser.add_argument(
         "--input-proj-lr-mult",
@@ -102,6 +108,41 @@ def main() -> None:
     parser.add_argument("--gamma", type=float, default=0.996)
     parser.add_argument("--entropy-coef", type=float, default=0.0003)
     parser.add_argument("--entropy-coef-final", type=float, default=None)
+    parser.add_argument(
+        "--kl-coef",
+        type=float,
+        default=0.0,
+        help="Layer-3 Borkar MTSA moving-anchor Prefix-RN Reverse KL penalty (MDPO / R-NaD)",
+    )
+    parser.add_argument(
+        "--exploiter-kl-coef",
+        type=float,
+        default=None,
+        help="Optional separate Reverse-KL penalty for Stage 2 Exploiters (default: 0.5 * kl_coef)",
+    )
+    parser.add_argument(
+        "--ref-ema-alpha",
+        type=float,
+        default=0.03,
+        help="Polyak EMA step size alpha_ref for moving magnetic anchor theta_ref",
+    )
+    parser.add_argument(
+        "--exploiter-ref-ema-alpha",
+        type=float,
+        default=0.05,
+        help="Polyak EMA step size alpha_ref for Stage 2 Exploiters",
+    )
+    parser.add_argument(
+        "--critic-lr-mult",
+        type=float,
+        default=2.5,
+        help="Layer-1 > Layer-2 Borkar timescale separation: Critic head LR multiplier vs. shared encoder/actor",
+    )
+    parser.add_argument(
+        "--paired-mirror-train",
+        action="store_true",
+        help="Enable antithetic paired_mirror=True side-swapped rollout pairs in training for variance reduction",
+    )
     parser.add_argument("--critic-coef", type=float, default=1.0)
     parser.add_argument("--critic-warmup-updates", type=int, default=0)
     parser.add_argument("--trace-lambda", type=float, default=0.95)
@@ -237,12 +278,13 @@ def main() -> None:
         print(f"Loaded Exploiter reset prior from {args.exploiter_prior}", flush=True)
 
     n_params = sum(p.numel() for p in agent.parameters())
+    m_eff = int(args.num_envs) * int(args.unroll_len) * max(1, int(args.chunks_per_update))
     print(
         f"train_rl | device={device} | backend={args.backend} | max_lag={args.max_lag} | "
         f"stage={args.stage} | {ts_desc} | preset={args.preset} | map={args.map_size} ({len(board_paths)} boards) | "
         f"skill_div={args.skill_diversity} | max_gpu={args.max_gpu_temp}C | bot={args.bot_profile} | "
         f"params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
-        f"pure-1pass-IMPALA+PrefixRN unroll={args.unroll_len}",
+        f"pure-1pass-IMPALA+PrefixRN unroll={args.unroll_len} M_eff={m_eff} ({args.num_envs}x{args.unroll_len}x{args.chunks_per_update})",
         flush=True,
     )
 
@@ -299,6 +341,7 @@ def main() -> None:
             normalize_adv=args.normalize_adv,
             envs_per_step=args.envs_per_step,
             accum_chunks=args.accum_chunks,
+            chunks_per_update=args.chunks_per_update,
             max_lag=args.max_lag,
             num_actors=args.num_actors,
             backend_kind=args.backend,
@@ -314,6 +357,10 @@ def main() -> None:
             skill_diversity=args.skill_diversity,
             max_gpu_temp=args.max_gpu_temp,
             input_proj_lr_mult=args.input_proj_lr_mult,
+            critic_lr_mult=args.critic_lr_mult,
+            kl_coef=args.kl_coef,
+            ref_ema_alpha=args.ref_ema_alpha,
+            paired_mirror_train=args.paired_mirror_train,
         )
 
     if args.stage in ("league", "full"):
@@ -340,6 +387,7 @@ def main() -> None:
             microbatch_size=args.batch_size,
             envs_per_step=args.envs_per_step,
             accum_chunks=args.accum_chunks,
+            chunks_per_update=args.chunks_per_update,
             max_lag=args.max_lag,
             lr=args.lr,
             exploiter_lr=args.exploiter_lr,
@@ -389,6 +437,12 @@ def main() -> None:
             force_mix=args.force_mix,
             skill_diversity=args.skill_diversity,
             max_gpu_temp=args.max_gpu_temp,
+            critic_lr_mult=args.critic_lr_mult,
+            kl_coef=args.kl_coef,
+            exploiter_kl_coef=args.exploiter_kl_coef,
+            ref_ema_alpha=args.ref_ema_alpha,
+            exploiter_ref_ema_alpha=args.exploiter_ref_ema_alpha,
+            paired_mirror_train=args.paired_mirror_train,
         )
         print(
             f"Stage 2 League complete: DetElo={res_l['det_main_elo']:.1f}±{1.96 * res_l['det_main_elo_se']:.1f} "

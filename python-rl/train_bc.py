@@ -251,6 +251,7 @@ def main() -> None:
             max_rounds=args.max_rounds,
             use_deployment=args.use_deployment,
             force_mix=args.force_mix,
+            skill_diversity=args.skill_diversity,
         )
         print(
             f"  >>> Post-BC EVAL vs Rust Bot ({int(ev0['matches'])} matches): "

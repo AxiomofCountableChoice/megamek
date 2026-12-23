@@ -637,10 +637,10 @@ def test_oracle_tensor_parity_scenarios(oracle: OracleClient, parity_assets: Dic
         assert g_java["unit"].x.shape[1] == 100
         assert g_java["weapon"].x.shape[1] == 23
         assert g_java.global_context.shape == (1, 12)
-        assert g_java["action"].x.shape[1] == 18
+        assert g_java["action"].x.shape[1] == 21
         assert g_java["unit", "LOSTarget", "unit"].edge_attr.shape[1] == 7
-        assert g_java["unit", "LOSThreat", "hex"].edge_attr.shape[1] == 6
-        assert g_java["hex", "threatenedByLOS", "unit"].edge_attr.shape[1] == 6
+        assert g_java["unit", "LOSThreat", "hex"].edge_attr.shape[1] == 7
+        assert g_java["hex", "threatenedByLOS", "unit"].edge_attr.shape[1] == 7
 
         if scen["phase"] == "FIRING":
             act = g_java["action"]

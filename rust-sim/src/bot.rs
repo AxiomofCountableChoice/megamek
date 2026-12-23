@@ -350,15 +350,16 @@ fn princess_target_priority(target: &Unit) -> f32 {
     if target.armor_front[1] <= 0 && ct_ratio < 0.75 {
         prio += 0.55 * (1.0 - ct_ratio) + 0.20;
     }
-    // Slight preference for removing dangerous high-firepower units (e.g. HBK-4G)
+    // Weight dangerous high-firepower AND high-skill (Veteran/Ace) units by realistic GATOR output
+    let ref_tn = (target.gunnery as i32 + 2).clamp(2, 12);
     let dps: f32 = target
         .weapons
         .iter()
         .enumerate()
         .filter(|(wi, _)| target.weapon_ready(*wi))
-        .map(|(wi, _)| expected_unit_weapon_damage(target, wi, 2))
+        .map(|(wi, _)| expected_unit_weapon_damage(target, wi, ref_tn))
         .sum();
-    prio += (dps / 40.0).min(0.35);
+    prio += (dps / 35.0).min(0.45);
     prio
 }
 

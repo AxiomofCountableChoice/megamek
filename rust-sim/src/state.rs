@@ -144,6 +144,7 @@ pub struct GameState {
     pub pending_weapon_attacks: Vec<PendingWeaponAttack>,
     pub pending_physical_attacks: Vec<PendingPhysicalAttack>,
     pub initial_team_bv: [f32; 2],
+    pub initial_adj_team_bv: [f32; 2],
     pub prev_team_bv: [f32; 2],
     pub prev_alive_bv: [f32; 2],
     /// Annealable surviving-BV shaping weight (`\beta_BV` in ARCHITECTURE.md §1.4; default 0.25)
@@ -175,10 +176,12 @@ impl GameState {
     ) -> Self {
         units.sort_by_key(|u| u.id);
         let mut init_bv = [0.0f32; 2];
+        let mut init_adj_bv = [0.0f32; 2];
         let mut needs_deploy = false;
         for u in &units {
             if u.player < 2 {
                 init_bv[u.player as usize] += u.initial_bv as f32;
+                init_adj_bv[u.player as usize] += u.adjusted_initial_bv();
             }
             if !u.deployed {
                 needs_deploy = true;
@@ -204,6 +207,7 @@ impl GameState {
             pending_weapon_attacks: Vec::new(),
             pending_physical_attacks: Vec::new(),
             initial_team_bv: init_bv,
+            initial_adj_team_bv: init_adj_bv,
             prev_team_bv: init_bv,
             prev_alive_bv: init_bv,
             bv_weight: 0.25,
@@ -387,6 +391,16 @@ impl GameState {
         bv
     }
 
+    pub fn team_adj_surviving_bv(&self) -> [f32; 2] {
+        let mut bv = [0.0f32; 2];
+        for u in &self.units {
+            if u.player < 2 {
+                bv[u.player as usize] += u.adjusted_surviving_bv();
+            }
+        }
+        bv
+    }
+
     pub fn team_alive_bv(&self) -> [f32; 2] {
         let mut bv = [0.0f32; 2];
         for u in &self.units {
@@ -397,20 +411,49 @@ impl GameState {
         bv
     }
 
+    pub fn team_adj_alive_bv(&self) -> [f32; 2] {
+        let mut bv = [0.0f32; 2];
+        for u in &self.units {
+            if u.player < 2 && u.is_alive() {
+                bv[u.player as usize] += u.adjusted_initial_bv();
+            }
+        }
+        bv
+    }
+
+    /// Recompute cached initial skill-adjusted BV2 totals after modifying unit pilot skills.
+    pub fn refresh_team_bv_totals(&mut self) {
+        let mut init_bv = [0.0f32; 2];
+        let mut init_adj_bv = [0.0f32; 2];
+        for u in &self.units {
+            if u.player < 2 {
+                init_bv[u.player as usize] += u.initial_bv as f32;
+                init_adj_bv[u.player as usize] += u.adjusted_initial_bv();
+            }
+        }
+        self.initial_team_bv = init_bv;
+        self.initial_adj_team_bv = init_adj_bv;
+        self.prev_team_bv = self.team_surviving_bv();
+        self.prev_alive_bv = self.team_alive_bv();
+        self.prev_potential = self.shaping_potential();
+    }
+
     /// Zero-sum BattleTech shaping potential `Phi(s)` for Player 0 (negated for Player 1),
     /// strictly `0.0` at terminal states per Ng, Harada & Russell (1999) / Devlin & Kudenko (2012).
+    /// Uses TechManual p. 315 pilot-skill-adjusted BV2 so BV2-balanced mixed-skill matches start
+    /// at exact `Phi(s_0) ≈ 0.0` and value Veteran/Ace kills accurately.
     pub fn shaping_potential(&self) -> f32 {
         if self.done {
             return 0.0;
         }
-        let total_init_bv = (self.initial_team_bv[0] + self.initial_team_bv[1]).max(1.0);
+        let total_init_bv = (self.initial_adj_team_bv[0] + self.initial_adj_team_bv[1]).max(1.0);
         let mut phi = 0.0f32;
         if self.bv_weight > 0.0 {
-            let cur_bv = self.team_surviving_bv();
+            let cur_bv = self.team_adj_surviving_bv();
             phi += self.bv_weight * (2.0 * (cur_bv[0] - cur_bv[1]) / total_init_bv);
         }
         if self.kill_weight > 0.0 {
-            let cur_alive = self.team_alive_bv();
+            let cur_alive = self.team_adj_alive_bv();
             phi += self.kill_weight * (2.0 * (cur_alive[0] - cur_alive[1]) / total_init_bv);
         }
         phi
@@ -791,9 +834,9 @@ impl GameState {
     }
 
     fn adjudicate_max_rounds(&mut self, reports: &mut Vec<String>) {
-        let bv = self.team_surviving_bv();
-        let r0 = bv[0] / self.initial_team_bv[0].max(1.0);
-        let r1 = bv[1] / self.initial_team_bv[1].max(1.0);
+        let bv = self.team_adj_surviving_bv();
+        let r0 = bv[0] / self.initial_adj_team_bv[0].max(1.0);
+        let r1 = bv[1] / self.initial_adj_team_bv[1].max(1.0);
         self.winner = if (r0 - r1).abs() < 1e-4 {
             Some(2)
         } else if r0 > r1 {

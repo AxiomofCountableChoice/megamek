@@ -115,11 +115,11 @@ def test_collate_rust_obs_batch_matches_pyg_batch(fast_assets):
     assert fast_batch["unit"].x.shape[1] == 100
     assert fast_batch["weapon"].x.shape[1] == 23
     assert fast_batch.global_context.shape[1] == 12
-    assert fast_batch["action"].x.shape[1] == 18
+    assert fast_batch["action"].x.shape[1] == 21
     for et, exp_d in (
         (("unit", "LOSTarget", "unit"), 7),
-        (("unit", "LOSThreat", "hex"), 6),
-        (("hex", "threatenedByLOS", "unit"), 6),
+        (("unit", "LOSThreat", "hex"), 7),
+        (("hex", "threatenedByLOS", "unit"), 7),
     ):
         assert fast_batch[et].edge_attr.shape[1] == exp_d
         assert torch.equal(fast_batch[et].edge_attr, pyg_batch[et].edge_attr), f"{et}.edge_attr mismatch"
@@ -1414,6 +1414,7 @@ def test_b17_geometric_6dim_losthreat_warm_start_and_skill_diversity(tmp_path):
          with TechManual p.315 BV2 balancing while keeping `unit.x[55]` pure base 4/5 chassis BV.
     """
     import json
+    import numpy as np
     from training.common import default_training_assets, save_checkpoint_atomic, warm_start_expand_checkpoint
 
     boards_mixed, mechs_ca = default_training_assets("combined_arms", map_size="mixed")
@@ -1433,22 +1434,40 @@ def test_b17_geometric_6dim_losthreat_warm_start_and_skill_diversity(tmp_path):
     )
     lth_ei = obs["edges"]["unit__LOSThreat__hex"]
     lth_ea = obs["edge_attr"]["unit__LOSThreat__hex"]
-    assert lth_ea.shape[1] == 6, f"Expected 6-dim LOSThreat attr, got {lth_ea.shape}"
+    assert lth_ea.shape[1] == 7, f"Expected 7-dim LOSThreat attr, got {lth_ea.shape}"
     hidx_0307 = 6 * 32 + 2
     matches = [i for i in range(lth_ei.shape[1]) if int(lth_ei[1, i]) == hidx_0307]
     assert len(matches) == 1, f"Expected Foot Platoon (max_r=3) to emit pure geometric LOSThreat to (0307) at d=10, got {len(matches)}"
     attr_0307 = lth_ea[matches[0]]
     assert abs(float(attr_0307[4]) - 1.0) < 1e-6, f"Expected can_see_h2=1.0 on (0307), got {attr_0307}"
     assert abs(float(attr_0307[5]) - 0.0) < 1e-6, f"Expected can_see_h1=0.0 on (0307), got {attr_0307}"
+    assert abs(float(attr_0307[6]) - 0.0) < 1e-6, f"Expected enemy_in_range=0.0 for Foot Platoon (max_r=3) at d=10, got {attr_0307}"
 
-    # 2. Zero-init warm-start expansion (`LOSThreat 4 -> 6`) is an exact identity at step 0
+    # Verify enemy_in_range == 1.0 when enemy Schrek (PPC max_r=18) views (0307) at d=10
+    units_in_r = [
+        {"id": 1, "player": 0, "mtf": schrek, "x": 2, "y": 6, "facing": 1, "secondary_facing": 1},
+        {"id": 2, "player": 1, "mtf": schrek, "x": 12, "y": 5, "facing": 4, "secondary_facing": 4},
+    ]
+    obs_ir = rust_sim.extract_obs_from_parity_json(
+        desert_32, 32, 17, None, json.dumps(units_in_r), "MOVEMENT", 0, [1], "[]", 2, 0, 0, None
+    )
+    ir_ei = obs_ir["edges"]["unit__LOSThreat__hex"]
+    ir_ea = obs_ir["edge_attr"]["unit__LOSThreat__hex"]
+    ir_m = [i for i in range(ir_ei.shape[1]) if int(ir_ei[1, i]) == hidx_0307]
+    assert len(ir_m) == 1 and abs(float(ir_ea[ir_m[0], 6]) - 1.0) < 1e-6, (
+        f"Expected enemy_in_range=1.0 for Schrek (max_r=18) at d=10, got {ir_ea[ir_m[0]] if ir_m else None}"
+    )
+
+    # 2. Zero-init warm-start expansion (`LOSThreat 4 -> 7`, legacy relation_degree_norm=False) is exact identity at step 0
     torch.manual_seed(717)
     ea4 = {
         ("unit", "LOSTarget", "unit"): 7,
         ("unit", "LOSThreat", "hex"): 4,
         ("hex", "threatenedByLOS", "unit"): 4,
     }
-    agent4 = MegaMekAgent(hidden_dim=64, num_latent_queries=16, hgt_stages=(2, 2), edge_attr_dims=ea4).to(DEVICE).eval()
+    agent4 = MegaMekAgent(
+        hidden_dim=64, num_latent_queries=16, hgt_stages=(2, 2), edge_attr_dims=ea4, relation_degree_norm=False
+    ).to(DEVICE).eval()
     ckpt4_path = tmp_path / "legacy_4dim.pt"
     save_checkpoint_atomic(ckpt4_path, agent4)
     agent6, _ = warm_start_expand_checkpoint(ckpt4_path, device=DEVICE)
@@ -1466,7 +1485,7 @@ def test_b17_geometric_6dim_losthreat_warm_start_and_skill_diversity(tmp_path):
     assert torch.allclose(m4, m6, atol=1e-6), f"Warm-start memory diff: {(m4 - m6).abs().max().item()}"
     assert torch.allclose(v4, v6, atol=1e-6), f"Warm-start value diff: {(v4 - v6).abs().max().item()}"
 
-    # 3. `skill_diversity=True` produces diverse per-unit mixed + uniform crews without inflating initial_bv
+    # 3. `skill_diversity=True` produces diverse per-unit mixed + uniform crews AND 100% archetype slot parity!
     env_sd = rust_sim.VecBattleTechEnv(
         num_envs=64, board_paths=boards_mixed, mech_paths=mechs_ca,
         team_size=4, seed=717, max_rounds=30, team_sizes=[4],
@@ -1475,6 +1494,7 @@ def test_b17_geometric_6dim_losthreat_warm_start_and_skill_diversity(tmp_path):
     obs_sd = env_sd.reset_all()
     gunneries = set()
     heterogeneous_teams = 0
+    arch_matches = 0
     for o in obs_sd:
         ux = o["unit_x"]
         g_all = [int(round(float(r[13]) * 8.0)) for r in ux]
@@ -1482,8 +1502,66 @@ def test_b17_geometric_6dim_losthreat_warm_start_and_skill_diversity(tmp_path):
         f_g = {int(round(float(r[13]) * 8.0)) for r in ux if r[0] > 0.5}
         if len(f_g) >= 2:
             heterogeneous_teams += 1
+        def _arch(mask):
+            modes = [int(np.argmax(r[89:96])) for r in ux[mask]]
+            return (
+                sum(1 for m in modes if m in (0, 1)),
+                sum(1 for m in modes if m == 2),
+                sum(1 for m in modes if m == 3),
+                sum(1 for m in modes if m == 4),
+                sum(1 for m in modes if m in (5, 6)),
+            )
+        f_m = ux[:, 0] > 0.5
+        if _arch(f_m) == _arch(~f_m):
+            arch_matches += 1
     assert {3, 4, 5}.issubset(gunneries), f"Expected diverse gunneries incl. 3,4,5; got {sorted(gunneries)}"
     assert heterogeneous_teams >= 8, f"Expected per-unit heterogeneous lances within episodes; got {heterogeneous_teams}/64"
+    assert arch_matches == 64, f"Expected 100% movement-archetype slot parity under skill_diversity=True, got {arch_matches}/64"
+
+    # 4. `paired_mirror=True` guarantees exact side-swapped mirror pairs (2k, 2k+1) on identical board/roster/skills
+    env_pm = rust_sim.VecBattleTechEnv(
+        num_envs=16, board_paths=boards_mixed, mech_paths=mechs_ca,
+        team_size=4, seed=718, max_rounds=30, team_sizes=[2, 3, 4, 5],
+        use_deployment=True, force_mix="combined_arms", skill_diversity=True, paired_mirror=True,
+    )
+    obs_pm = env_pm.reset_all()
+    for p_idx in range(0, 16, 2):
+        o0, o1 = obs_pm[p_idx], obs_pm[p_idx + 1]
+        assert o0["hex_x"].shape == o1["hex_x"].shape, "Paired mirror envs must share board shape"
+        assert np.allclose(o0["hex_x"], o1["hex_x"], atol=1e-6), "Paired mirror envs must share exact board"
+        # Compare canonical sorted unit multisets (ignoring perspective-flipped is_friendly col 0)
+        sig0 = sorted((round(float(r[13]), 3), round(float(r[14]), 3), round(float(r[55]), 4), int(np.argmax(r[89:96]))) for r in o0["unit_x"])
+        sig1 = sorted((round(float(r[13]), 3), round(float(r[14]), 3), round(float(r[55]), 4), int(np.argmax(r[89:96]))) for r in o1["unit_x"])
+        assert sig0 == sig1, f"Paired mirror envs {p_idx}/{p_idx+1} must share exact rosters & pilot skills!"
+
+    # 5. ResidualHGTLayer relation_degree_norm=True is exact degree-invariant when duplicating high-degree edges
+    from models.encoder import DEFAULT_METADATA, ResidualHGTLayer
+
+    torch.manual_seed(719)
+    layer = ResidualHGTLayer(64, DEFAULT_METADATA, heads=4, relation_degree_norm=True).to(DEVICE).eval()
+    x_in = {
+        "hex": torch.randn(40, 64, device=DEVICE),
+        "unit": torch.randn(2, 64, device=DEVICE),
+        "weapon": torch.randn(2, 64, device=DEVICE),
+    }
+    # Unit 0 has 1 occupied_by edge (hex 0) + k identical threatenedByLOS edges (all from hex 1 with identical attr)
+    ea_one = torch.tensor([[0.5, 0.0, 0.25, 1.0, 1.0, 1.0, 1.0]], device=DEVICE)
+    ei_1 = {
+        ("hex", "occupied_by", "unit"): torch.tensor([[0], [0]], dtype=torch.long, device=DEVICE),
+        ("hex", "threatenedByLOS", "unit"): torch.tensor([[1], [0]], dtype=torch.long, device=DEVICE),
+    }
+    ea_1 = {("hex", "threatenedByLOS", "unit"): ea_one}
+    ei_50 = {
+        ("hex", "occupied_by", "unit"): torch.tensor([[0], [0]], dtype=torch.long, device=DEVICE),
+        ("hex", "threatenedByLOS", "unit"): torch.tensor([[1] * 50, [0] * 50], dtype=torch.long, device=DEVICE),
+    }
+    ea_50 = {("hex", "threatenedByLOS", "unit"): ea_one.expand(50, -1).contiguous()}
+    with torch.no_grad():
+        out_1 = layer(x_in, ei_1, ea_1)["unit"][0]
+        out_50 = layer(x_in, ei_50, ea_50)["unit"][0]
+    assert torch.allclose(out_1, out_50, atol=1e-5), (
+        f"Relation-degree-balanced softmax must be invariant to edge-type multiplicity! diff={(out_1 - out_50).abs().max().item()}"
+    )
 
 
 def test_b17_renewal_drain_from_psi_exploiter_flush_and_hang_guard(fast_assets, tmp_path):
@@ -1596,3 +1674,353 @@ def test_b17_renewal_drain_from_psi_exploiter_flush_and_hang_guard(fast_assets, 
     assert len(res["graduations"]) >= 1, "Expected Exploiter graduation with max_exploiter_updates=1"
     assert coord.trackers["main_exploiter"].gen_idx >= 2
     assert sum(coord.trackers["main_exploiter"].backend.vec.psi_pool_sizes()) == 0
+
+
+def test_b19_pure_physics_move_tree_geometry_and_r180_invariance():
+    """Verify B1.9 21-dim pure-physics MOVE_HEX/MOVE_PATH geometry, Schrek H1 LOS, rear-arc, and R_180 invariance."""
+    import json
+    import numpy as np
+    import rust_sim
+    from training.common import default_training_assets
+
+    boards_2s, units_ca = default_training_assets("combined_arms", map_size="2sheet")
+    desert32 = next(b for b in boards_2s if "Desert BattleMat" in b)
+    schrek = next(u for u in units_ca if "Schrek" in u)
+    hbk = next(u for u in units_ca if "Hunchback" in u)
+    cn9 = next(u for u in units_ca if "Centurion" in u)
+
+    # 1. Schrek PPC Carrier (Height 1, Turreted 360°, range 18) at H1-blind (0307) facing enemies at (12,5) & (15,7)
+    units_json = json.dumps([
+        {"id": 1, "unit_file": schrek, "player": 0, "team": 0, "x": 2, "y": 6, "facing": 1, "secondary_facing": 1, "deployed": True},
+        {"id": 2, "unit_file": schrek, "player": 1, "team": 1, "x": 12, "y": 5, "facing": 4, "secondary_facing": 4, "deployed": True},
+        {"id": 3, "unit_file": cn9, "player": 1, "team": 1, "x": 15, "y": 7, "facing": 4, "secondary_facing": 4, "deployed": True},
+    ])
+    obs = rust_sim.extract_obs_from_parity_json(
+        desert32, 32, 17, None, units_json, "MOVEMENT", 0, [1], "[]", 1, 0, 0, None
+    )
+    ax = obs["action_x"]
+    atype = obs["action_type"]
+    t_hex = obs["target_node_idx"]
+    assert ax.shape[1] == 21
+
+    # Check MOVE_HEX: (0307) [x=2, y=6] is H1-blind (u_los=0.0) while some reachable ridge hex has H1-LOS (u_los>0, u_in_r>0)
+    mh_mask = atype == 1
+    mh_by_hex = {int(t_hex[i]): ax[i] for i in np.where(mh_mask)[0]}
+    h_blind = 6 * 32 + 2
+    assert h_blind in mh_by_hex
+    assert abs(float(mh_by_hex[h_blind][18]) - 0.0) < 1e-6, "H1-blind (0307) must have u_los_enemy_frac == 0.0"
+    assert any(float(row[18]) > 0.49 and float(row[19]) > 0.49 for row in mh_by_hex.values()), (
+        "Expected >= 1 reachable MOVE_HEX with positive H1 LOS and in-range coverage"
+    )
+
+    # 2. Biped Mek (Hunchback) rear-arc & cos_to_nearest_enemy exact directional discrimination
+    u_biped = json.dumps([
+        {"id": 1, "unit_file": hbk, "player": 0, "team": 0, "x": 6, "y": 6, "facing": 0, "secondary_facing": 0, "deployed": True},
+        {"id": 2, "unit_file": cn9, "player": 1, "team": 1, "x": 6, "y": 3, "facing": 3, "secondary_facing": 3, "deployed": True},
+    ])
+    clear16 = json.dumps([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]] * (16 * 17))
+    obs_b = rust_sim.extract_obs_from_parity_json(
+        None, 16, 17, clear16, u_biped, "MOVEMENT", 0, [1], "[]", 1, 0, 0, None
+    )
+    ax_b = obs_b["action_x"]
+    at_b = obs_b["action_type"]
+    th_b = obs_b["target_node_idx"]
+    h_orig = 6 * 16 + 6
+    mp_idxs = [i for i in np.where(at_b == 2)[0] if int(th_b[i]) == h_orig]
+    # Facing 0 (North, directly toward enemy at (6,3)): cos_nearest=+1.0, in_arc_in_r=1.0, rear_exp=0.0
+    # Facing 3 (South, directly away from enemy): cos_nearest=-1.0, in_arc_in_r=0.0, rear_exp=1.0
+    f0_rows = [ax_b[i] for i in mp_idxs if abs(float(ax_b[i][12])) < 1e-4 and float(ax_b[i][13]) > 0.99]
+    f3_rows = [ax_b[i] for i in mp_idxs if abs(float(ax_b[i][12])) < 1e-4 and float(ax_b[i][13]) < -0.99]
+    assert f0_rows and f3_rows
+    assert abs(float(f0_rows[0][18]) - 1.0) < 1e-5 and abs(float(f0_rows[0][19]) - 0.0) < 1e-5 and abs(float(f0_rows[0][20]) - 1.0) < 1e-5
+    assert abs(float(f3_rows[0][18]) - 0.0) < 1e-5 and abs(float(f3_rows[0][19]) - 1.0) < 1e-5 and abs(float(f3_rows[0][20]) + 1.0) < 1e-5
+
+    # 3. Exact R_180 invariance on rotated scenario (x' = 15 - x, y' = 16 - y, f' = (f + 3) % 6)
+    u_rot = json.dumps([
+        {"id": 1, "unit_file": hbk, "player": 0, "team": 0, "x": 9, "y": 10, "facing": 3, "secondary_facing": 3, "deployed": True},
+        {"id": 2, "unit_file": cn9, "player": 1, "team": 1, "x": 9, "y": 13, "facing": 0, "secondary_facing": 0, "deployed": True},
+    ])
+    obs_r = rust_sim.extract_obs_from_parity_json(
+        None, 16, 17, clear16, u_rot, "MOVEMENT", 0, [1], "[]", 1, 0, 0, None
+    )
+    ax_r = obs_r["action_x"]
+    at_r = obs_r["action_type"]
+    th_r = obs_r["target_node_idx"]
+    h_rot = 10 * 16 + 9
+    mp_r = [i for i in np.where(at_r == 2)[0] if int(th_r[i]) == h_rot]
+    f3_r = [ax_r[i] for i in mp_r if abs(float(ax_r[i][12])) < 1e-4 and float(ax_r[i][13]) < -0.99]
+    f0_r = [ax_r[i] for i in mp_r if abs(float(ax_r[i][12])) < 1e-4 and float(ax_r[i][13]) > 0.99]
+    assert np.allclose(f0_rows[0][18:21], f3_r[0][18:21], atol=1e-6)
+    assert np.allclose(f3_rows[0][18:21], f0_r[0][18:21], atol=1e-6)
+
+
+def test_b19_prefix_rn_reverse_kl_exact_gradient_and_mtsa(fast_assets):
+    """Verify exact unbiased Prefix-RN Reverse KL gradient on variable-depth ActionTrees, zero fixed-point bias, and MTSA EMA."""
+    import copy
+    import rust_sim
+    from training.impala_engine import ImpalaEngine
+
+    boards, mechs = fast_assets
+    # Construct a variable-depth Firing ActionTree (HOLD_FIRE depth 2 vs DECLARE_FIRE depth 5+)
+    vec = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=1, seed=808, max_rounds=10)
+    obs_list = vec.reset_all()
+    firing_obs = None
+    for _ in range(40):
+        for o in obs_list:
+            if int(round(float(o["global_context"][2]) * 3.0)) == 2 and (o["action_type"] == 10).any():
+                firing_obs = o
+                break
+        if firing_obs is not None:
+            break
+        obs_list, _, _, _ = vec.step_batch(vec.bot_action_paths(0.0, "princess"))
+    assert firing_obs is not None, "Expected a Firing obs with DECLARE_FIRE"
+
+    # Enumerate ALL complete paths a in the variable-depth ActionTree T
+    p_idx = firing_obs["parent_idx"]
+    np_idx = firing_obs["next_parent"]
+    lps = firing_obs["is_last_primary_slot"]
+    hpt = firing_obs["hits_primary_target"]
+    all_paths = []
+
+    def _dfs(prefix, cur_parent, fired_p):
+        cands = [
+            i for i in range(len(p_idx))
+            if int(p_idx[i]) == cur_parent and (fired_p or (not bool(lps[i])) or bool(hpt[i]))
+        ]
+        for c in cands:
+            fp = fired_p or bool(hpt[c])
+            if int(np_idx[c]) == -2:
+                all_paths.append(prefix + [c])
+            else:
+                _dfs(prefix + [c], int(np_idx[c]), fp)
+
+    _dfs([], -1, False)
+    assert len(all_paths) >= 3 and len({len(p) for p in all_paths}) >= 2, "Need variable-depth tree"
+    # Keep test super fast even on large trees: pick a clean small sub-check if > 64 paths
+    torch.manual_seed(809)
+    pi_agent = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1))
+    ref_agent = copy.deepcopy(pi_agent)
+    mu_agent = copy.deepcopy(pi_agent)
+    with torch.no_grad():
+        for p in ref_agent.parameters():
+            p.add_(torch.randn_like(p) * 0.08)
+        for p in mu_agent.parameters():
+            p.add_(torch.randn_like(p) * 0.06)
+    pi_agent.eval()
+    ref_agent.eval()
+    mu_agent.eval()
+
+    # 1. Zero-bias fixed-point test: when ref == pi, BOTH KL value AND grad == 0 identically!
+    b_same = collate_rust_obs_batch([firing_obs], y_sequences=[all_paths[0]], device=torch.device("cpu"))
+    with torch.no_grad():
+        same_ref_lp = pi_agent.evaluate_actions(b_same, return_cand_log_probs=True)[-1][0]
+    pi_agent.zero_grad()
+    out_same = pi_agent.evaluate_actions(b_same, ref_cand_log_probs=same_ref_lp)
+    kl_same = out_same[-1]
+    assert abs(float(kl_same.item())) < 1e-6
+    kl_same.sum().backward()
+    max_g_same = max(
+        float(p.grad.abs().max().item()) for p in pi_agent.parameters() if p.grad is not None
+    )
+    assert max_g_same < 1e-6, f"Expected exact zero grad at theta==theta_ref, got {max_g_same}"
+
+    # 2. Exact unbiased gradient check over ALL paths in T (under off-policy mu != pi != ref)
+    b_all = collate_rust_obs_batch(
+        [firing_obs] * len(all_paths), y_sequences=all_paths, device=torch.device("cpu")
+    )
+    with torch.no_grad():
+        mu_lps, _, _, _, _, mu_slps = mu_agent.evaluate_actions(b_all, return_per_step_log_probs=True)
+        mu_probs = mu_lps.exp()
+        mu_slps_f = [[float(t.item()) for t in row] for row in mu_slps]
+        ref_lps, _, _, _, _, ref_cand_bundle = ref_agent.evaluate_actions(b_all, return_cand_log_probs=True)
+        ref_cand_lp = ref_cand_bundle[0]
+
+    # Exact brute-force tree KL: sum_{a in T} pi(a) * (log pi(a) - log ref(a))
+    pi_agent.zero_grad()
+    pi_lps_exact, _, _, _, _ = pi_agent.evaluate_actions(b_all)
+    exact_kl = (pi_lps_exact.exp() * (pi_lps_exact - ref_lps.detach())).sum()
+    exact_grads = torch.autograd.grad(exact_kl, [p for p in pi_agent.parameters() if p.requires_grad], allow_unused=True)
+
+    # Prefix-RN estimator expectation under mu: sum_{a in T} mu(a) * kl_rn(a)
+    pi_agent.zero_grad()
+    out_rn = pi_agent.evaluate_actions(
+        b_all, mu_step_log_probs=mu_slps_f, entropy_clip_rho=None, ref_cand_log_probs=ref_cand_lp
+    )
+    rn_kl = (mu_probs * out_rn[-1]).sum()
+    rn_grads = torch.autograd.grad(rn_kl, [p for p in pi_agent.parameters() if p.requires_grad], allow_unused=True)
+
+    assert abs(float(exact_kl.item()) - float(rn_kl.item())) < 1e-5, (
+        f"KL value mismatch: exact={exact_kl.item():.6f} vs rn={rn_kl.item():.6f}"
+    )
+    for g_ex, g_rn in zip(exact_grads, rn_grads):
+        if g_ex is None and g_rn is None:
+            continue
+        assert g_ex is not None and g_rn is not None
+        assert torch.allclose(g_ex, g_rn, atol=1e-4, rtol=1e-3), (
+            f"Prefix-RN Reverse KL grad mismatch: max_diff={(g_ex - g_rn).abs().max().item()}"
+        )
+
+    # 3. Verify ImpalaEngine Layer-1 > Layer-2 LR separation + Layer-3 Polyak EMA + reset_weights
+    eng = ImpalaEngine(
+        agent=pi_agent, device=torch.device("cpu"), lr=1e-4, critic_lr_mult=2.5,
+        kl_coef=0.04, ref_ema_alpha=0.10, max_lag=0,
+    )
+    assert abs(eng.optimizer.param_groups[0]["lr"] - 1e-4) < 1e-12
+    assert abs(eng.optimizer.param_groups[1]["lr"] - 2.5e-4) < 1e-12
+    assert eng.ref_agent is not None
+    with torch.no_grad():
+        for p in eng.learner_agent.parameters():
+            p.add_(1.0)
+    before = next(eng.ref_agent.parameters()).clone()
+    eng._update_ref_anchor_ema()
+    after = next(eng.ref_agent.parameters())
+    assert torch.allclose(after - before, torch.full_like(before, 0.10), atol=1e-5)
+    prior_sd = {k: v.clone() for k, v in ref_agent.state_dict().items()}
+    eng.reset_weights(prior_sd, lr=5e-5)
+    for k, v in eng.ref_agent.state_dict().items():
+        assert torch.allclose(v, prior_sd[k], atol=1e-6)
+
+
+def test_b19_large_batch_microbatch_infer_and_multi_chunk_accum(fast_assets):
+    """
+    Verify large-batch variance-reduction primitives:
+      1. Microbatched `ModelReplicaSync.act_batch_obs` / `predict_values_obs` and
+         `SnapshotGPUCache.act_batch_obs` match single-batch inference (`atol=1e-5`).
+      2. `ImpalaEngine.learn_from_chunks([c1, c2])` produces the exact same optimizer step
+         as a single concatenated `2N`-env chunk (`atol=1e-4`), incrementing `policy_version`
+         strictly once.
+    """
+    import copy
+    from training.backends import RustSimBackend
+    from training.impala_engine import (
+        ImpalaActorWorker,
+        ImpalaEngine,
+        RolloutChunk,
+        SnapshotGPUCache,
+        TacticalTelemetry,
+    )
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(911)
+    agent_a = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    agent_b = copy.deepcopy(agent_a).to(cpu)
+
+    be = RustSimBackend(
+        num_envs=6,
+        board_paths=boards,
+        mech_paths=mechs,
+        team_size=2,
+        mode="vs_bot",
+        bot_profile="princess",
+        seed=911,
+        max_rounds=10,
+    )
+    try:
+        obs_list = be.reset()
+        eng_a = ImpalaEngine(
+            agent=agent_a, device=cpu, lr=1e-3, max_lag=0, envs_per_step=2,
+            microbatch_size=8, accum_chunks=True, kl_coef=0.02, ref_ema_alpha=0.05, seed=7,
+        )
+        eng_b = ImpalaEngine(
+            agent=agent_b, device=cpu, lr=1e-3, max_lag=0, envs_per_step=2,
+            microbatch_size=8, accum_chunks=True, kl_coef=0.02, ref_ema_alpha=0.05, seed=7,
+        )
+
+        # 1. Microbatched inference parity (ModelReplicaSync + SnapshotGPUCache)
+        p_full, lp_full, vp_full, slp_full, v_full = eng_a.replica.act_batch_obs(
+            obs_list, be.collate_obs, deterministic=True, infer_microbatch_size=64
+        )
+        p_mb, lp_mb, vp_mb, slp_mb, v_mb = eng_a.replica.act_batch_obs(
+            obs_list, be.collate_obs, deterministic=True, infer_microbatch_size=2
+        )
+        assert p_full == p_mb and v_full == v_mb
+        assert torch.allclose(lp_full, lp_mb, atol=1e-5)
+        assert torch.allclose(vp_full, vp_mb, atol=1e-5)
+        for r1, r2 in zip(slp_full, slp_mb):
+            assert len(r1) == len(r2)
+            for a, b in zip(r1, r2):
+                assert abs(a - b) < 1e-5
+
+        pv_full = eng_a.replica.predict_values_obs(obs_list, be.collate_obs, infer_microbatch_size=64)
+        pv_mb = eng_a.replica.predict_values_obs(obs_list, be.collate_obs, infer_microbatch_size=2)
+        assert torch.allclose(pv_full, pv_mb, atol=1e-5)
+
+        cache = SnapshotGPUCache(agent_a, device=cpu, max_cached=4)
+        sd_cpu = {k: v.detach().cpu().clone() for k, v in agent_a.state_dict().items()}
+        sp_full = cache.act_batch_obs("snap0", sd_cpu, obs_list, be.collate_obs, deterministic=True, infer_microbatch_size=64)
+        sp_mb = cache.act_batch_obs("snap0", sd_cpu, obs_list, be.collate_obs, deterministic=True, infer_microbatch_size=2)
+        assert sp_full == sp_mb
+
+        # 2. Exact equivalence between learn_from_chunks([c1, c2]) and learn_from_chunk(merged_2N)
+        worker = ImpalaActorWorker(
+            worker_id=0, role_name="test", backend=be, replica=eng_a.replica,
+            unroll_length=3, two_player=False, device=cpu,
+        )
+        c1 = worker.collect_chunk()
+        c2 = worker.collect_chunk()
+        assert c1 is not None and c2 is not None
+        assert c1.policy_version == 0 and c2.policy_version == 0
+
+        # Build exact concatenated 2N-env chunk
+        T = c1.unroll_length
+        merged_tac = TacticalTelemetry()
+        merged_tac.add_inplace(c1.tactical)
+        merged_tac.add_inplace(c2.tactical)
+        merged = RolloutChunk(
+            worker_id=0,
+            role_name="test",
+            policy_version=0,
+            num_envs=c1.num_envs + c2.num_envs,
+            unroll_length=T,
+            obs_per_step=[c1.obs_per_step[t] + c2.obs_per_step[t] for t in range(T)],
+            boot_obs=list(c1.boot_obs) + list(c2.boot_obs),
+            paths=[c1.paths[t] + c2.paths[t] for t in range(T)],
+            mu_log_probs=torch.cat([c1.mu_log_probs, c2.mu_log_probs], dim=1),
+            mu_step_log_probs=[c1.mu_step_log_probs[t] + c2.mu_step_log_probs[t] for t in range(T)],
+            v_roll_preds=torch.cat([c1.v_roll_preds, c2.v_roll_preds], dim=1),
+            v_boot_preds=torch.cat([c1.v_boot_preds, c2.v_boot_preds], dim=0),
+            rewards=torch.cat([c1.rewards, c2.rewards], dim=1),
+            dones=torch.cat([c1.dones, c2.dones], dim=1),
+            collate_fn=c1.collate_fn,
+            outcomes=list(c1.outcomes) + list(c2.outcomes),
+            opponent_name=c2.opponent_name,
+            firing_turns=c1.firing_turns + c2.firing_turns,
+            hold_fire_turns=c1.hold_fire_turns + c2.hold_fire_turns,
+            weapons_fired=c1.weapons_fired + c2.weapons_fired,
+            tactical=merged_tac,
+        )
+
+        # Turn off env-order shuffling mismatch by using envs_per_step=0 (full slice) for exact diff check
+        eng_a.envs_per_step = 0
+        eng_b.envs_per_step = 0
+        res_multi = eng_a.learn_from_chunks([c1, c2])
+        res_merged = eng_b.learn_from_chunk(merged)
+
+        assert res_multi["dropped"] is False and res_merged["dropped"] is False
+        assert eng_a.policy_version == 1 and eng_b.policy_version == 1
+        assert int(res_multi["chunks_accumulated"]) == 2
+        assert int(res_multi["batch_transitions"]) == 2 * T * c1.num_envs
+        assert eng_a.total_env_steps == eng_b.total_env_steps == 2 * T * c1.num_envs
+        assert abs(res_multi["actor_loss"] - res_merged["actor_loss"]) < 1e-5
+        assert abs(res_multi["critic_loss"] - res_merged["critic_loss"]) < 1e-5
+        assert abs(res_multi["kl_ref"] - res_merged["kl_ref"]) < 1e-5
+        assert abs(res_multi["grad_norm"] - res_merged["grad_norm"]) < 1e-4
+
+        for (n1, p1), (_, p2) in zip(
+            eng_a.learner_agent.named_parameters(), eng_b.learner_agent.named_parameters()
+        ):
+            if p1.grad is not None and p2.grad is not None:
+                assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-4), (
+                    f"Grad {n1} diverged between multi-chunk and merged 2N chunk: "
+                    f"max_diff={(p1.grad - p2.grad).abs().max().item()}"
+                )
+            assert torch.allclose(p1, p2, atol=5e-4), (
+                f"Param {n1} diverged between multi-chunk and merged 2N chunk: "
+                f"max_diff={(p1 - p2).abs().max().item()}"
+            )
+    finally:
+        be.close()
+
+
+

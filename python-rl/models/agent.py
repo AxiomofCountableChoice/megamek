@@ -66,13 +66,14 @@ class MegaMekAgent(nn.Module):
         edge_attr_dims=None,
         context_dim: int | None = None,
         schema_version: str = "1.0",
+        relation_degree_norm: bool = True,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.num_val_queries = num_val_queries
         self.schema_version = schema_version
 
-        self.action_feature_dim = int(action_feature_dim) if action_feature_dim is not None else 18
+        self.action_feature_dim = int(action_feature_dim) if action_feature_dim is not None else 21
 
         self.encoder = MegaMekHGTEncoder(
             hidden_dim=hidden_dim,
@@ -84,6 +85,7 @@ class MegaMekAgent(nn.Module):
             num_heads=num_heads,
             num_process_layers=num_process_layers,
             schema_version=schema_version,
+            relation_degree_norm=relation_degree_norm,
         )
 
         # 1. Single Attention-Pooled Scalar Critic over shared Perceiver memory M_t
@@ -325,6 +327,7 @@ class MegaMekAgent(nn.Module):
         return_cand_log_probs: bool = False,
         mu_step_log_probs=None,
         entropy_clip_rho: float | None = None,
+        ref_cand_log_probs: torch.Tensor | None = None,
     ):
         """
         Fully vectorized Parallel Teacher-Forcing evaluation over a batched `HeteroData`:
@@ -350,6 +353,7 @@ class MegaMekAgent(nn.Module):
         device = memory.device
         pi_log_prob_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         entropy_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        kl_ref_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         correct_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         top3_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         steps_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
@@ -381,6 +385,8 @@ class MegaMekAgent(nn.Module):
                 ret.append(top3_total)
             if return_cand_log_probs:
                 ret.append(cand_lp_bundle)
+            if ref_cand_log_probs is not None:
+                ret.append(kl_ref_total)
             return tuple(ret)
 
         if y_seq_concat is None or y_seq_concat.size(0) == 0:
@@ -644,6 +650,20 @@ class MegaMekAgent(nn.Module):
             step_entropy + (pi_prefix_lp - pi_prefix_lp.detach()) * step_entropy.detach()
         )
         entropy_total = entropy_total.scatter_add(0, step_b_t, step_entropy_rn)
+
+        # Exact Prefix Radon–Nikodym ActionTree Reverse KL D_KL(pi_theta || pi_ref) (MDPO / R-NaD):
+        #   Forward:  sum_m rho_{<m} * D_KL(p_m || q_m) >= 0
+        #   Backward: sum_m rho_{<m} * (grad D_KL(p_m || q_m) + grad log pi(a_{<m}) * D_KL(p_m || q_m))
+        # Vanishes identically (value = 0 and gradient = 0) at any fixed point theta == theta_ref!
+        if ref_cand_log_probs is not None:
+            step_kl = torch.zeros((num_steps_tot,), device=device, dtype=torch.float32)
+            step_kl = step_kl.scatter_add(
+                0, cand_step_t, probs * (log_probs - ref_cand_log_probs.detach().float())
+            )
+            step_kl_rn = rho_bar_prefix * (
+                step_kl + (pi_prefix_lp - pi_prefix_lp.detach()) * step_kl.detach()
+            )
+            kl_ref_total = kl_ref_total.scatter_add(0, step_b_t, step_kl_rn)
 
         if return_per_step_log_probs:
             sb_cpu = step_b_t.detach().cpu().tolist()

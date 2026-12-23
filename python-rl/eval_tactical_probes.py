@@ -53,15 +53,18 @@ ASSETS = {
 
 
 def load_for_probes(path: Path, device: torch.device) -> MegaMekAgent:
-    """Load checkpoint; transparently zero-init-expand legacy 4-dim LOSThreat checkpoints to 6-dim."""
+    """Load checkpoint; transparently zero-init-expand narrower LOSThreat / action.x legacy checkpoints."""
+    from state_parser import StateParser
+
     ckpt = torch.load(path, map_location=device, weights_only=False)
     sd = ckpt.get("model_state_dict") or {}
-    needs_expand = False
-    for k, t in sd.items():
-        if ".edge_att_proj.unit__LOSThreat__hex.weight" in k and t.ndim == 2:
-            if t.shape[1] < DEFAULT_EDGE_ATTR_DIMS[("unit", "LOSThreat", "hex")]:
-                needs_expand = True
-            break
+    needs_expand = int(ckpt.get("action_feature_dim", 18)) < StateParser.ACTION_FEAT_DIM
+    if not needs_expand:
+        for k, t in sd.items():
+            if ".edge_att_proj.unit__LOSThreat__hex.weight" in k and t.ndim == 2:
+                if t.shape[1] < DEFAULT_EDGE_ATTR_DIMS[("unit", "LOSThreat", "hex")]:
+                    needs_expand = True
+                break
     if needs_expand:
         agent, _ = warm_start_expand_checkpoint(path, device=device)
     else:
@@ -251,7 +254,9 @@ def run_all_probes(agent: MegaMekAgent, device: torch.device) -> Dict[str, float
         hx, hy = hidx % 32, hidx // 32
         if hx == 0 and hy == 6:
             stay_p += hp
-        elif hx >= 2:
+        l1 = json.loads(rust_sim.calc_los_json(DESERT_32, hx, hy, 0, True, 12, 5, 0, True))["can_see"]
+        l2 = json.loads(rust_sim.calc_los_json(DESERT_32, hx, hy, 0, True, 15, 7, 0, False))["can_see"]
+        if l1 or l2:
             advance_p += hp
     out["p4_schrek_0107_stay_prob"] = 100.0 * stay_p
     out["p4_schrek_0107_advance_prob"] = 100.0 * advance_p

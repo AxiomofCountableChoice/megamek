@@ -43,8 +43,8 @@ DEFAULT_FEATURE_DIMS = {"hex": 16, "unit": 100, "weapon": 23}
 DEFAULT_CONTEXT_DIM = 12
 DEFAULT_EDGE_ATTR_DIMS = {
     ("unit", "LOSTarget", "unit"): 7,
-    ("unit", "LOSThreat", "hex"): 6,
-    ("hex", "threatenedByLOS", "unit"): 6,
+    ("unit", "LOSThreat", "hex"): 7,
+    ("hex", "threatenedByLOS", "unit"): 7,
 }
 
 
@@ -62,7 +62,14 @@ class ResidualHGTLayer(nn.Module):
       - Exact per-destination segmented softmax across all incoming edge types + `W_{A-tau}` + residual.
     """
 
-    def __init__(self, hidden_dim: int, metadata, heads: int = 4, edge_attr_dims=None):
+    def __init__(
+        self,
+        hidden_dim: int,
+        metadata,
+        heads: int = 4,
+        edge_attr_dims=None,
+        relation_degree_norm: bool = True,
+    ):
         super().__init__()
         self.node_types = list(metadata[0])
         self.edge_types = list(metadata[1])
@@ -72,6 +79,7 @@ class ResidualHGTLayer(nn.Module):
         assert self.head_dim * heads == hidden_dim, "hidden_dim must be divisible by heads"
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.edge_attr_dims = dict(DEFAULT_EDGE_ATTR_DIMS if edge_attr_dims is None else edge_attr_dims)
+        self.relation_degree_norm = bool(relation_degree_norm)
 
         self.norms = nn.ModuleDict({nt: nn.LayerNorm(hidden_dim) for nt in self.node_types})
         self.kqv_lin = nn.ModuleDict(
@@ -85,6 +93,8 @@ class ResidualHGTLayer(nn.Module):
         self.hex_adj_pri = nn.Parameter(torch.ones(heads))
         nn.init.xavier_uniform_(self.hex_adj_att)
         nn.init.xavier_uniform_(self.hex_adj_msg)
+        if self.relation_degree_norm:
+            self.hex_adj_bias = nn.Parameter(torch.zeros(heads))
         self.hex_dir_att_proj = nn.Linear(2, heads, bias=False)
         self.hex_dir_msg_proj = nn.Linear(2, hidden_dim, bias=False)
         nn.init.zeros_(self.hex_dir_att_proj.weight)
@@ -103,6 +113,7 @@ class ResidualHGTLayer(nn.Module):
         self.rel_att = nn.ParameterDict()
         self.rel_msg = nn.ParameterDict()
         self.rel_pri = nn.ParameterDict()
+        self.rel_bias = nn.ParameterDict()
         self.edge_att_proj = nn.ModuleDict()
         self.edge_msg_proj = nn.ModuleDict()
 
@@ -117,6 +128,8 @@ class ResidualHGTLayer(nn.Module):
             self.rel_att[key] = wa
             self.rel_msg[key] = wm
             self.rel_pri[key] = nn.Parameter(torch.ones(heads))
+            if self.relation_degree_norm:
+                self.rel_bias[key] = nn.Parameter(torch.zeros(heads))
             if et in self.edge_attr_dims:
                 d_e = int(self.edge_attr_dims[et])
                 ea_att = nn.Linear(d_e, heads)
@@ -173,6 +186,12 @@ class ResidualHGTLayer(nn.Module):
             msg_bias_6 = self.hex_dir_msg_proj(dir_vecs_t).view(6, H, D)  # (6, H, D)
             kw = torch.einsum("ehd,hdk->ehk", k_e, self.hex_adj_att)
             score = (kw * q_e).sum(dim=-1) * self.hex_adj_pri * self.scale + att_bias_6[h_dir]
+            if self.relation_degree_norm:
+                n_hex = k_d["hex"].size(0)
+                deg_h = torch.zeros((n_hex,), device=h_dst.device, dtype=torch.float32)
+                deg_h.scatter_add_(0, h_dst, torch.ones((h_dst.size(0),), device=h_dst.device, dtype=torch.float32))
+                log_deg_h = deg_h.clamp(min=1.0).log()[h_dst].unsqueeze(-1).to(score.dtype)
+                score = score + self.hex_adj_bias - log_deg_h
             msg = torch.einsum("ehd,hdk->ehk", v_e, self.hex_adj_msg) + msg_bias_6[h_dir]
             dst_buckets["hex"][0].append(h_dst)
             dst_buckets["hex"][1].append(score)
@@ -203,6 +222,12 @@ class ResidualHGTLayer(nn.Module):
                     ea_t = ea.to(dtype=k_e.dtype)
                     score = score + self.edge_att_proj[key](ea_t)
                     msg = msg + self.edge_msg_proj[key](ea_t).view(-1, H, D)
+            if self.relation_degree_norm:
+                n_dst = q_d[dst_t].size(0)
+                deg_r = torch.zeros((n_dst,), device=dst_idx.device, dtype=torch.float32)
+                deg_r.scatter_add_(0, dst_idx, torch.ones((dst_idx.size(0),), device=dst_idx.device, dtype=torch.float32))
+                log_deg_r = deg_r.clamp(min=1.0).log()[dst_idx].unsqueeze(-1).to(score.dtype)
+                score = score + self.rel_bias[key] - log_deg_r
 
             dst_buckets[dst_t][0].append(dst_idx)
             dst_buckets[dst_t][1].append(score)
@@ -449,6 +474,7 @@ class MegaMekHGTEncoder(nn.Module):
         num_heads: int = 4,
         num_process_layers: int = 2,
         schema_version: str = "1.0",
+        relation_degree_norm: bool = True,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -456,6 +482,7 @@ class MegaMekHGTEncoder(nn.Module):
         self.num_latent_queries = num_latent_queries
         self.num_heads = num_heads
         self.schema_version = schema_version
+        self.relation_degree_norm = bool(relation_degree_norm)
 
         if feature_dims is None:
             feature_dims = dict(DEFAULT_FEATURE_DIMS)
@@ -509,6 +536,7 @@ class MegaMekHGTEncoder(nn.Module):
                             metadata=metadata,
                             heads=num_heads,
                             edge_attr_dims=self.edge_attr_dims,
+                            relation_degree_norm=self.relation_degree_norm,
                         )
                         for _ in range(n_l)
                     ]

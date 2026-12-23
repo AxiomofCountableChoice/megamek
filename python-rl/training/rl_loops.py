@@ -78,6 +78,7 @@ def train_stage1_vs_bot(
     normalize_adv: bool = True,
     envs_per_step: int = 0,
     accum_chunks: bool = True,
+    chunks_per_update: int = 1,
     max_lag: int = 1,
     num_actors: int = 1,
     backend_kind: str = "rust",
@@ -94,6 +95,10 @@ def train_stage1_vs_bot(
     skill_diversity: bool = False,
     max_gpu_temp: int = 54,
     input_proj_lr_mult: float = 1.0,
+    critic_lr_mult: float = 2.5,
+    kl_coef: float = 0.0,
+    ref_ema_alpha: float = 0.04,
+    paired_mirror_train: bool = False,
 ) -> Dict[str, Any]:
     """
     Purely model-free Pure 1-Pass Macro-Level IMPALA V-Trace vs. stationary opponent
@@ -122,6 +127,10 @@ def train_stage1_vs_bot(
         role_name="stage1",
         seed=seed,
         input_proj_lr_mult=input_proj_lr_mult,
+        critic_lr_mult=critic_lr_mult,
+        kl_coef=kl_coef,
+        ref_ema_alpha=ref_ema_alpha,
+        max_gpu_temp=max_gpu_temp,
     )
     if const_lr:
         scheduler = torch.optim.lr_scheduler.LambdaLR(engine.optimizer, lr_lambda=lambda _e: 1.0)
@@ -180,6 +189,7 @@ def train_stage1_vs_bot(
                 use_deployment=use_deployment,
                 force_mix=force_mix,
                 skill_diversity=skill_diversity,
+                paired_mirror=paired_mirror_train,
             )
         backends.append(be)
         workers.append(
@@ -224,17 +234,23 @@ def train_stage1_vs_bot(
             )
             in_critic_warmup = upd <= critic_warmup_updates
 
-            while True:
+            k_chunks = max(1, int(chunks_per_update))
+            fresh_chunks = []
+            while len(fresh_chunks) < k_chunks:
                 chunk = pool.get_chunk() if pool is not None else workers[0].collect_chunk()
-                res = engine.learn_from_chunk(
-                    chunk,
-                    bc_buffer=bc_buffer,
-                    lam_bc=lam_bc,
-                    entropy_coef=cur_ent_c,
-                    in_critic_warmup=in_critic_warmup,
-                )
-                if not res["dropped"]:
-                    break
+                if chunk is None:
+                    continue
+                if engine.is_chunk_stale(chunk):
+                    engine.dropped_stale_chunks += 1
+                    continue
+                fresh_chunks.append(chunk)
+            res = engine.learn_from_chunks(
+                fresh_chunks,
+                bc_buffer=bc_buffer,
+                lam_bc=lam_bc,
+                entropy_coef=cur_ent_c,
+                in_critic_warmup=in_critic_warmup,
+            )
 
             if not in_critic_warmup:
                 scheduler.step()
@@ -254,6 +270,7 @@ def train_stage1_vs_bot(
                 "bc_loss": float(res["bc_loss"]),
                 "lam_bc": lam_bc,
                 "entropy": float(res["entropy"]),
+                "kl_ref": float(res.get("kl_ref", 0.0)),
                 "rho_mean": float(res["rho_mean"]),
                 "rho_p10": float(res["rho_p10"]),
                 "approx_kl": float(res["approx_kl"]),
@@ -283,11 +300,12 @@ def train_stage1_vs_bot(
                 writer.add_scalar("Perf/EnvStepsPerSec", sps, upd)
 
             if upd == 1 or upd % max(1, eval_every // 2) == 0 or upd == total_updates:
+                kl_s = f" KL={metrics['kl_ref']:.4f}" if kl_coef > 0.0 else ""
                 print(
                     f"[Stage1 upd {upd:4d}/{total_updates}] steps={engine.total_env_steps:7d} ({sps:5.0f} sps) "
                     f"bv={cur_bv_w:.2f} kill={cur_kill_w:.2f} | "
                     f"L_act={metrics['actor_loss']:+.3f} L_crit={metrics['critic_loss']:.3f} | "
-                    f"H={metrics['entropy']:.2f} hold={metrics['hold_fire_rate']:.1%} wpn={metrics['wpn_per_fire']:.2f} "
+                    f"H={metrics['entropy']:.2f}{kl_s} hold={metrics['hold_fire_rate']:.1%} wpn={metrics['wpn_per_fire']:.2f} "
                     f"rho={metrics['rho_mean']:.3f}(p10={metrics['rho_p10']:.3f},lag={int(metrics['policy_lag'])}) "
                     f"||w||={metrics['weight_norm']:.1f} | rollWR={metrics['roll_win_rate']:.1%}",
                     flush=True,
@@ -308,6 +326,8 @@ def train_stage1_vs_bot(
                     max_rounds=max_rounds,
                     use_deployment=use_deployment,
                     force_mix=force_mix,
+                    skill_diversity=skill_diversity,
+                    paired_mirror=True,
                 )
                 metrics["eval_win_rate"] = ev["win_rate"]
                 metrics["eval_score_rate"] = ev["score_rate"]
@@ -327,6 +347,8 @@ def train_stage1_vs_bot(
                         max_rounds=max_rounds,
                         use_deployment=use_deployment,
                         force_mix=force_mix,
+                        skill_diversity=skill_diversity,
+                        paired_mirror=True,
                     )
                     metrics["eval_4v4_def"] = ev4["win_rate"]
                     zs_str += f" | [4v4-DEF={ev4['win_rate']:.1%}]"
@@ -345,6 +367,8 @@ def train_stage1_vs_bot(
                         max_rounds=max_rounds,
                         use_deployment=use_deployment,
                         force_mix=force_mix,
+                        skill_diversity=skill_diversity,
+                        paired_mirror=True,
                     )
                     metrics["eval_5v5_hard"] = ev5["win_rate"]
                     zs_str += f" | [5v5-HARD={ev5['win_rate']:.1%}]"
@@ -397,6 +421,7 @@ def train_stage2_league(
     microbatch_size: int = 64,
     envs_per_step: int = 0,
     accum_chunks: bool = True,
+    chunks_per_update: int = 1,
     max_lag: int = 1,
     lr: float = 1.0e-4,
     exploiter_lr: Optional[float] = None,
@@ -447,6 +472,12 @@ def train_stage2_league(
     skill_diversity: bool = False,
     max_gpu_temp: int = 54,
     input_proj_lr_mult: float = 1.0,
+    critic_lr_mult: float = 2.5,
+    kl_coef: float = 0.0,
+    exploiter_kl_coef: Optional[float] = None,
+    ref_ema_alpha: float = 0.015,
+    exploiter_ref_ema_alpha: float = 0.05,
+    paired_mirror_train: bool = False,
 ) -> Dict[str, Any]:
     """
     Stage 2 Self-Play League entrypoint delegating directly to `NashLeagueCoordinator`.
@@ -473,6 +504,7 @@ def train_stage2_league(
         envs_per_step=envs_per_step,
         microbatch_size=microbatch_size,
         accum_chunks=accum_chunks,
+        chunks_per_update=chunks_per_update,
         max_lag=max_lag,
         lr=lr,
         exploiter_lr=exploiter_lr,
@@ -512,6 +544,12 @@ def train_stage2_league(
         force_mix=force_mix,
         skill_diversity=skill_diversity,
         max_gpu_temp=max_gpu_temp,
+        critic_lr_mult=critic_lr_mult,
+        kl_coef=kl_coef,
+        exploiter_kl_coef=exploiter_kl_coef,
+        ref_ema_alpha=ref_ema_alpha,
+        exploiter_ref_ema_alpha=exploiter_ref_ema_alpha,
+        paired_mirror_train=paired_mirror_train,
     )
     if tournament_only:
         return coord.run_tournament_checkpoint(

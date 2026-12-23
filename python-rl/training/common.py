@@ -282,6 +282,7 @@ def save_checkpoint_atomic(
         "num_latent_queries": agent.encoder.num_latent_queries,
         "num_heads": getattr(agent.encoder, "num_heads", 4),
         "num_val_queries": agent.num_val_queries,
+        "relation_degree_norm": bool(getattr(agent.encoder, "relation_degree_norm", True)),
         "model_state_dict": agent.state_dict(),
         "meta": meta or {},
     }
@@ -309,9 +310,9 @@ def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dic
     """Load a canonical schema `1.0` MegaMekAgent checkpoint cleanly."""
     ckpt = torch.load(path, map_location=device, weights_only=False)
     ea_dims = _deserialize_edge_attr_dims(ckpt.get("edge_attr_dims"))
+    sd = ckpt.get("model_state_dict") or {}
     if ea_dims is None:
-        # Auto-infer edge_attr_dims from saved HGT edge_att_proj weights (handles legacy 4-dim checkpoints)
-        sd = ckpt.get("model_state_dict") or {}
+        # Auto-infer edge_attr_dims from saved HGT edge_att_proj weights (handles legacy 4/6-dim checkpoints)
         inferred: Dict[Tuple[str, str, str], int] = {}
         for k, t in sd.items():
             if ".edge_att_proj." in k and k.endswith(".weight") and t.ndim == 2:
@@ -321,9 +322,20 @@ def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dic
                     inferred[(parts[0], parts[1], parts[2])] = int(t.shape[1])
         if inferred:
             ea_dims = inferred
+    if "relation_degree_norm" in ckpt:
+        rel_deg_norm = bool(ckpt["relation_degree_norm"])
+    else:
+        rel_deg_norm = any(".hex_adj_bias" in k for k in sd.keys())
+    if "action_feature_dim" in ckpt:
+        act_feat_dim = int(ckpt["action_feature_dim"])
+    elif "actor_pointer.action_mlp.0.weight" in sd:
+        h_dim = int(ckpt.get("hidden_dim", 128))
+        act_feat_dim = int(sd["actor_pointer.action_mlp.0.weight"].shape[1]) - 3 * h_dim
+    else:
+        act_feat_dim = 21
     agent = MegaMekAgent(
         hidden_dim=int(ckpt.get("hidden_dim", 128)),
-        action_feature_dim=int(ckpt.get("action_feature_dim", 18)),
+        action_feature_dim=act_feat_dim,
         num_latent_queries=int(ckpt.get("num_latent_queries", 32)),
         hgt_stages=tuple(ckpt.get("hgt_stages", (4, 2))),
         num_heads=int(ckpt.get("num_heads", 4)),
@@ -332,6 +344,7 @@ def load_checkpoint(path: Path, device: torch.device) -> Tuple[MegaMekAgent, Dic
         edge_attr_dims=ea_dims,
         context_dim=ckpt.get("context_dim"),
         schema_version=str(ckpt.get("schema_version", "1.0")),
+        relation_degree_norm=rel_deg_norm,
     ).to(device)
     agent.load_state_dict(ckpt["model_state_dict"])
     return agent, ckpt
@@ -342,25 +355,38 @@ def warm_start_expand_checkpoint(
     device: torch.device,
     target_feature_dims: Optional[Dict[str, int]] = None,
     target_edge_attr_dims: Optional[Dict[Tuple[str, str, str], int]] = None,
+    target_action_feature_dim: Optional[int] = None,
 ) -> Tuple[MegaMekAgent, Dict[str, Any]]:
     """
     Curriculum warm-start loader expanding only input projection dims (node projections
-    `encoder.node_proj.*` and/or HGT edge-attribute projections `edge_att_proj` /
-    `edge_msg_proj`) while copying all remaining encoder/Perceiver/decoder/critic weights
-    verbatim. New input `Linear` columns are strictly zero-initialized and new `LayerNorm`
+    `encoder.node_proj.*`, HGT edge-attribute projections `edge_att_proj` /
+    `edge_msg_proj`, and/or `actor_pointer.action_mlp.0.weight` trailing action cols)
+    while copying all remaining encoder/Perceiver/decoder/critic weights verbatim.
+    New input `Linear` columns are strictly zero-initialized and new `LayerNorm`
     entries are identity-initialized (`weight=1, bias=0`) for exact identity policy transfer
     at step 0.
     """
     from models.encoder import DEFAULT_EDGE_ATTR_DIMS, DEFAULT_FEATURE_DIMS
+    from state_parser import StateParser
 
     ckpt = torch.load(src_path, map_location=device, weights_only=False)
     dst_dims = dict(DEFAULT_FEATURE_DIMS if target_feature_dims is None else target_feature_dims)
     dst_ea_dims = dict(
         DEFAULT_EDGE_ATTR_DIMS if target_edge_attr_dims is None else target_edge_attr_dims
     )
+    dst_act_dim = (
+        int(StateParser.ACTION_FEAT_DIM)
+        if target_action_feature_dim is None
+        else int(target_action_feature_dim)
+    )
+    src_sd = ckpt["model_state_dict"]
+    if "relation_degree_norm" in ckpt:
+        rel_deg_norm = bool(ckpt["relation_degree_norm"])
+    else:
+        rel_deg_norm = any(".hex_adj_bias" in k for k in src_sd.keys())
     agent = MegaMekAgent(
         hidden_dim=int(ckpt.get("hidden_dim", 256)),
-        action_feature_dim=int(ckpt.get("action_feature_dim", 18)),
+        action_feature_dim=dst_act_dim,
         num_latent_queries=int(ckpt.get("num_latent_queries", 48)),
         hgt_stages=tuple(ckpt.get("hgt_stages", (4, 2))),
         num_heads=int(ckpt.get("num_heads", 4)),
@@ -369,9 +395,9 @@ def warm_start_expand_checkpoint(
         edge_attr_dims=dst_ea_dims,
         context_dim=ckpt.get("context_dim"),
         schema_version=str(ckpt.get("schema_version", "1.0")),
+        relation_degree_norm=rel_deg_norm,
     ).to(device)
 
-    src_sd = ckpt["model_state_dict"]
     dst_sd = agent.state_dict()
     expanded_keys: List[str] = []
 
@@ -388,7 +414,8 @@ def warm_start_expand_checkpoint(
             and (".edge_att_proj." in k or ".edge_msg_proj." in k)
             and k.endswith(".weight")
         )
-        if (is_node_proj or is_edge_proj) and src_t.ndim == dst_t.ndim:
+        is_act_proj = (k == "actor_pointer.action_mlp.0.weight")
+        if (is_node_proj or is_edge_proj or is_act_proj) and src_t.ndim == dst_t.ndim:
             if is_node_proj and src_t.ndim == 1 and dst_t.shape[0] > src_t.shape[0]:
                 new_t = torch.ones_like(dst_t) if k.endswith(".weight") else torch.zeros_like(dst_t)
                 new_t[: src_t.shape[0]] = src_t
@@ -412,8 +439,8 @@ def warm_start_expand_checkpoint(
     agent.load_state_dict(dst_sd)
     print(
         f"Warm-start expanded {src_path.name} -> feature_dims={dst_dims}, "
-        f"edge_attr_dims={{LOSThreat:{dst_ea_dims.get(('unit', 'LOSThreat', 'hex'))}}} "
-        f"({len(expanded_keys)} expanded tensors)",
+        f"edge_attr_dims={{LOSThreat:{dst_ea_dims.get(('unit', 'LOSThreat', 'hex'))}}}, "
+        f"action_dim={dst_act_dim} ({len(expanded_keys)} expanded tensors)",
         flush=True,
     )
     return agent, ckpt
@@ -436,10 +463,11 @@ def evaluate_vs_rust_bot(
     use_deployment: bool = False,
     force_mix: str = "uniform",
     skill_diversity: bool = False,
+    paired_mirror: bool = True,
 ) -> Dict[str, float]:
     """
     Evaluate `agent` against the native Rust tactical heuristic bot over `num_matches`
-    full skirmishes (balanced 50/50 between P0 and P1 sides, unbiased full waves).
+    full skirmishes (paired side-swapped CRN when `paired_mirror=True` for zero roster/skill skew).
     """
     import rust_sim  # type: ignore
 
@@ -458,6 +486,7 @@ def evaluate_vs_rust_bot(
         use_deployment=bool(use_deployment),
         force_mix=str(force_mix),
         skill_diversity=bool(skill_diversity),
+        paired_mirror=bool(paired_mirror),
     )
     vec.set_bot_profile(bot_profile)
     vec.set_shaping_weights(0.0, 0.0)
@@ -497,6 +526,8 @@ def evaluate_vs_rust_bot(
             obs_list = vec.reset_vs_bot(policy_sides, bot_temperature)
 
     agent.train(was_training)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return {
         "matches": float(completed),
         "wins": float(wins),

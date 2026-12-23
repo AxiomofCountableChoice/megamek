@@ -29,7 +29,7 @@ from models.agent import MegaMekAgent
 from state_parser import StateParser
 from training.backends import BatchedEnvBackend, EpisodeOutcome, RustSimBackend
 from training.bc import BCSample
-from training.common import compute_weight_norm
+from training.common import compute_weight_norm, enforce_gpu_thermal_guard
 from training.vtrace import compute_macro_vtrace
 
 
@@ -231,41 +231,84 @@ class ModelReplicaSync:
         deterministic: bool = False,
         temperature: float = 1.0,
         return_step_log_probs: bool = True,
+        infer_microbatch_size: int = 64,
     ) -> Tuple[List[List[int]], torch.Tensor, torch.Tensor, List[List[float]], int]:
-        # Collate on CPU outside GPU lock so CPU graph packing overlaps with learner GPU ops
-        cpu_batch = collate_fn(obs_list, device=None)
+        n_obs = len(obs_list)
+        if n_obs == 0:
+            empty = torch.empty(0, dtype=torch.float32)
+            with self._lock:
+                version = self.actor_version
+            return [], empty, empty, [], version
+
+        mb_sz = max(1, int(infer_microbatch_size))
         non_blocking = self.device.type == "cuda"
-        with self._lock:
-            version = self.actor_version
-            batch = cpu_batch.to(self.device, non_blocking=non_blocking)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                out = self.actor_agent.act_batch(
-                    batch,
-                    deterministic=deterministic,
-                    temperature=temperature,
-                    return_step_log_probs=return_step_log_probs,
-                )
-            if return_step_log_probs:
-                paths, lps, v_pred, step_lps = out
-            else:
-                paths, lps, v_pred = out
-                step_lps = [[] for _ in paths]
-            return paths, lps.detach().float().cpu(), v_pred.detach().float().cpu(), step_lps, version
+        # Collate microbatches on CPU outside GPU lock so CPU graph packing overlaps with learner GPU ops
+        cpu_batches = [
+            collate_fn(obs_list[s : s + mb_sz], device=None)
+            for s in range(0, n_obs, mb_sz)
+        ]
+
+        all_paths: List[List[int]] = []
+        all_lps: List[torch.Tensor] = []
+        all_vp: List[torch.Tensor] = []
+        all_step_lps: List[List[float]] = []
+        version = 0
+
+        for idx_mb, cpu_batch in enumerate(cpu_batches):
+            with self._lock:
+                if idx_mb == 0:
+                    version = self.actor_version
+                batch = cpu_batch.to(self.device, non_blocking=non_blocking)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                    out = self.actor_agent.act_batch(
+                        batch,
+                        deterministic=deterministic,
+                        temperature=temperature,
+                        return_step_log_probs=return_step_log_probs,
+                    )
+                if return_step_log_probs:
+                    paths, lps, v_pred, step_lps = out
+                else:
+                    paths, lps, v_pred = out
+                    step_lps = [[] for _ in paths]
+                all_paths.extend(paths)
+                all_lps.append(lps.detach().float().cpu())
+                all_vp.append(v_pred.detach().float().cpu())
+                all_step_lps.extend(step_lps)
+
+        return (
+            all_paths,
+            torch.cat(all_lps, dim=0),
+            torch.cat(all_vp, dim=0),
+            all_step_lps,
+            version,
+        )
 
     @torch.no_grad()
     def predict_values_obs(
         self,
         obs_list: Sequence[Any],
         collate_fn: Callable[..., Any],
+        infer_microbatch_size: int = 64,
     ) -> torch.Tensor:
-        cpu_batch = collate_fn(obs_list, device=None)
+        n_obs = len(obs_list)
+        if n_obs == 0:
+            return torch.empty(0, dtype=torch.float32)
+        mb_sz = max(1, int(infer_microbatch_size))
         non_blocking = self.device.type == "cuda"
-        with self._lock:
-            batch = cpu_batch.to(self.device, non_blocking=non_blocking)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                mem, _ = self.actor_agent.encoder(batch)
-                vp = self.actor_agent.compute_values(mem).squeeze(-1)
-            return vp.detach().float().cpu()
+        cpu_batches = [
+            collate_fn(obs_list[s : s + mb_sz], device=None)
+            for s in range(0, n_obs, mb_sz)
+        ]
+        parts: List[torch.Tensor] = []
+        for cpu_batch in cpu_batches:
+            with self._lock:
+                batch = cpu_batch.to(self.device, non_blocking=non_blocking)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                    mem, _ = self.actor_agent.encoder(batch)
+                    vp = self.actor_agent.compute_values(mem).squeeze(-1)
+                parts.append(vp.detach().float().cpu())
+        return torch.cat(parts, dim=0)
 
 
 # ---------------------------------------------------------------------------
@@ -434,8 +477,10 @@ class SnapshotGPUCache:
             "num_heads": int(getattr(template_agent.encoder, "num_heads", 4)),
             "num_val_queries": template_agent.num_val_queries,
             "feature_dims": dict(template_agent.encoder.feature_dims),
+            "edge_attr_dims": dict(template_agent.encoder.edge_attr_dims),
             "context_dim": template_agent.encoder.context_dim,
             "schema_version": template_agent.schema_version,
+            "relation_degree_norm": bool(getattr(template_agent.encoder, "relation_degree_norm", True)),
         }
         self.device = device
         self.use_amp = device.type == "cuda"
@@ -459,29 +504,40 @@ class SnapshotGPUCache:
         collate_fn: Callable[..., Any],
         deterministic: bool = False,
         temperature: float = 1.0,
+        infer_microbatch_size: int = 64,
     ) -> List[List[int]]:
-        cpu_batch = collate_fn(obs_sub, device=None)
+        n_obs = len(obs_sub)
+        if n_obs == 0:
+            return []
+        mb_sz = max(1, int(infer_microbatch_size))
         non_blocking = self.device.type == "cuda"
-        with self._lock:
-            model = self._cache.get(name)
-            if model is not None:
-                self._cache.move_to_end(name)
-            else:
-                if len(self._cache) >= self.max_cached:
-                    _, model = self._cache.popitem(last=False)
+        cpu_batches = [
+            collate_fn(obs_sub[s : s + mb_sz], device=None)
+            for s in range(0, n_obs, mb_sz)
+        ]
+        all_paths: List[List[int]] = []
+        for cpu_batch in cpu_batches:
+            with self._lock:
+                model = self._cache.get(name)
+                if model is not None:
+                    self._cache.move_to_end(name)
                 else:
-                    model = self._new_slot()
-                model.load_state_dict(
-                    {k: v.to(self.device, non_blocking=non_blocking) for k, v in frozen_state_dict.items()}
-                )
-                model.eval()
-                self._cache[name] = model
-            batch = cpu_batch.to(self.device, non_blocking=non_blocking)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                paths, _, _ = model.act_batch(
-                    batch, deterministic=deterministic, temperature=temperature
-                )
-            return paths
+                    if len(self._cache) >= self.max_cached:
+                        _, model = self._cache.popitem(last=False)
+                    else:
+                        model = self._new_slot()
+                    model.load_state_dict(
+                        {k: v.to(self.device, non_blocking=non_blocking) for k, v in frozen_state_dict.items()}
+                    )
+                    model.eval()
+                    self._cache[name] = model
+                batch = cpu_batch.to(self.device, non_blocking=non_blocking)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                    paths, _, _ = model.act_batch(
+                        batch, deterministic=deterministic, temperature=temperature
+                    )
+                all_paths.extend(paths)
+        return all_paths
 
 
 # ---------------------------------------------------------------------------
@@ -1120,7 +1176,7 @@ class AsyncActorPool:
                     self._error = exc
             self._stop_event.set()
 
-    def get_chunk(self, timeout_s: float = 120.0) -> RolloutChunk:
+    def get_chunk(self, timeout_s: float = 300.0) -> RolloutChunk:
         deadline = time.perf_counter() + timeout_s
         while True:
             with self._error_lock:
@@ -1175,9 +1231,11 @@ def build_impala_optimizer(
     resume_opt_state: Optional[Dict[str, Any]] = None,
     tag: str = "IMPALA",
     input_proj_lr_mult: float = 1.0,
+    critic_lr_mult: float = 2.5,
 ) -> torch.optim.AdamW:
     critic_param_ids = {id(p) for p in agent.critic.parameters()}
     critic_params = list(agent.critic.parameters())
+    c_mult = float(critic_lr_mult)
     if abs(float(input_proj_lr_mult) - 1.0) > 1e-6:
         proj_params = []
         base_params = []
@@ -1193,21 +1251,21 @@ def build_impala_optimizer(
                 base_params.append(p)
         groups = [
             {"params": base_params, "lr": lr},
-            {"params": critic_params, "lr": lr * 2.0},
+            {"params": critic_params, "lr": lr * c_mult},
             {"params": proj_params, "lr": lr * float(input_proj_lr_mult)},
         ]
     else:
         base_params = [p for p in agent.parameters() if id(p) not in critic_param_ids]
         groups = [
             {"params": base_params, "lr": lr},
-            {"params": critic_params, "lr": lr * 2.0},
+            {"params": critic_params, "lr": lr * c_mult},
         ]
     optimizer = torch.optim.AdamW(groups, weight_decay=1e-4)
     if resume_opt_state is not None:
         try:
             optimizer.load_state_dict(resume_opt_state)
             optimizer.param_groups[0]["lr"] = lr
-            optimizer.param_groups[1]["lr"] = lr * 2.0
+            optimizer.param_groups[1]["lr"] = lr * c_mult
             if len(optimizer.param_groups) >= 3:
                 optimizer.param_groups[2]["lr"] = lr * float(input_proj_lr_mult)
             print(f"[{tag}] Resumed AdamW optimizer momentum/variance state cleanly.", flush=True)
@@ -1253,6 +1311,10 @@ class ImpalaEngine:
         role_name: str = "main",
         seed: int = 42,
         input_proj_lr_mult: float = 1.0,
+        critic_lr_mult: float = 2.5,
+        kl_coef: float = 0.0,
+        ref_ema_alpha: float = 0.03,
+        max_gpu_temp: int = 0,
     ) -> None:
         self.learner_agent = agent
         self.device = device
@@ -1263,6 +1325,9 @@ class ImpalaEngine:
         self.clip_rho_threshold = float(clip_rho_threshold)
         self.clip_c_threshold = float(clip_c_threshold)
         self.entropy_coef = float(entropy_coef)
+        self.kl_coef = float(kl_coef)
+        self.ref_ema_alpha = float(ref_ema_alpha)
+        self.max_gpu_temp = int(max_gpu_temp)
         self.critic_coef = float(critic_coef)
         self.normalize_adv = bool(normalize_adv)
         self.envs_per_step = int(envs_per_step)
@@ -1272,6 +1337,7 @@ class ImpalaEngine:
         self.role_name = str(role_name)
         self.rng = random.Random(seed)
         self.input_proj_lr_mult = float(input_proj_lr_mult)
+        self.critic_lr_mult = float(critic_lr_mult)
 
         self.optimizer = build_impala_optimizer(
             self.learner_agent,
@@ -1279,6 +1345,7 @@ class ImpalaEngine:
             resume_opt_state=resume_opt_state,
             tag=role_name,
             input_proj_lr_mult=self.input_proj_lr_mult,
+            critic_lr_mult=self.critic_lr_mult,
         )
         self.policy_version: int = 0
         self.dropped_stale_chunks: int = 0
@@ -1289,12 +1356,32 @@ class ImpalaEngine:
             initial_version=0,
             shared_infer_lock=shared_infer_lock,
         )
+        # Layer-3 Borkar MTSA Polyak-EMA Magnetic Anchor for Exact Prefix-RN Reverse KL (MDPO / R-NaD)
+        self.ref_agent: Optional[MegaMekAgent] = None
+        if self.kl_coef > 0.0:
+            self.ref_agent = copy.deepcopy(self.learner_agent).to(device)
+            self.ref_agent.eval()
+            for p in self.ref_agent.parameters():
+                p.requires_grad_(False)
 
     def set_lr(self, lr: float) -> None:
         self.optimizer.param_groups[0]["lr"] = float(lr)
-        self.optimizer.param_groups[1]["lr"] = float(lr) * 2.0
+        self.optimizer.param_groups[1]["lr"] = float(lr) * self.critic_lr_mult
         if len(self.optimizer.param_groups) >= 3:
             self.optimizer.param_groups[2]["lr"] = float(lr) * self.input_proj_lr_mult
+
+    @torch.no_grad()
+    def _update_ref_anchor_ema(self) -> None:
+        if self.ref_agent is None or self.ref_ema_alpha <= 0.0:
+            return
+        a = min(1.0, max(0.0, self.ref_ema_alpha))
+        for p_r, p_l in zip(self.ref_agent.parameters(), self.learner_agent.parameters()):
+            p_r.lerp_(p_l, a)
+        for b_r, b_l in zip(self.ref_agent.buffers(), self.learner_agent.buffers()):
+            if b_r.is_floating_point():
+                b_r.lerp_(b_l, a)
+            else:
+                b_r.copy_(b_l)
 
     def reset_weights(
         self,
@@ -1302,17 +1389,26 @@ class ImpalaEngine:
         lr: float,
         new_seed: Optional[int] = None,
     ) -> None:
-        """Reset learner + fresh AdamW + synced actor replica (used for Exploiter resets)."""
-        self.learner_agent.load_state_dict(
-            {k: v.to(self.device) for k, v in state_dict.items()}
-        )
+        """Reset learner + fresh AdamW + synced actor replica + Layer-3 ref anchor (Exploiter resets)."""
+        dev_sd = {k: v.to(self.device) for k, v in state_dict.items()}
+        self.learner_agent.load_state_dict(dev_sd)
+        if self.ref_agent is not None:
+            self.ref_agent.load_state_dict(dev_sd)
+            self.ref_agent.eval()
         self.optimizer = build_impala_optimizer(
-            self.learner_agent, lr=lr, resume_opt_state=None, tag=self.role_name
+            self.learner_agent,
+            lr=lr,
+            resume_opt_state=None,
+            tag=self.role_name,
+            critic_lr_mult=self.critic_lr_mult,
         )
         self.policy_version += 1
         self.replica.sync_from_learner(self.learner_agent, self.policy_version)
         if new_seed is not None:
             self.rng.seed(int(new_seed))
+
+    def is_chunk_stale(self, chunk: RolloutChunk) -> bool:
+        return self.max_lag >= 0 and (self.policy_version - chunk.policy_version) > self.max_lag
 
     def learn_from_chunk(
         self,
@@ -1320,66 +1416,126 @@ class ImpalaEngine:
         bc_buffer: Optional[List[BCSample]] = None,
         lam_bc: float = 0.0,
         entropy_coef: Optional[float] = None,
+        kl_coef: Optional[float] = None,
         in_critic_warmup: bool = False,
     ) -> Dict[str, Any]:
         """Consume one `RolloutChunk` strictly once under Pure 1-Pass Macro-Level IMPALA V-Trace."""
+        return self.learn_from_chunks(
+            [chunk],
+            bc_buffer=bc_buffer,
+            lam_bc=lam_bc,
+            entropy_coef=entropy_coef,
+            kl_coef=kl_coef,
+            in_critic_warmup=in_critic_warmup,
+        )
+
+    def learn_from_chunks(
+        self,
+        chunks: Sequence[RolloutChunk],
+        bc_buffer: Optional[List[BCSample]] = None,
+        lam_bc: float = 0.0,
+        entropy_coef: Optional[float] = None,
+        kl_coef: Optional[float] = None,
+        in_critic_warmup: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Consume one or more `RolloutChunk`s into a single exact large-batch Pure 1-Pass
+        Macro-Level IMPALA V-Trace optimizer step (`M_eff = sum_c T_c * N_c`).
+
+        Peak backward VRAM stays strictly bounded by `envs_per_step * T` (independent of
+        `num_envs` and `len(chunks)`), while gradient Monte-Carlo variance drops as `1 / M_eff`.
+        """
         t0 = time.perf_counter()
-        policy_lag = self.policy_version - chunk.policy_version
-        if self.max_lag >= 0 and policy_lag > self.max_lag:
-            self.dropped_stale_chunks += 1
+        fresh_chunks: List[RolloutChunk] = []
+        all_outcomes: List[EpisodeOutcome] = []
+        max_seen_lag = 0
+        for ch in chunks:
+            lag = self.policy_version - ch.policy_version
+            if self.max_lag >= 0 and lag > self.max_lag:
+                self.dropped_stale_chunks += 1
+                all_outcomes.extend(ch.outcomes)
+                max_seen_lag = max(max_seen_lag, lag)
+            else:
+                fresh_chunks.append(ch)
+                all_outcomes.extend(ch.outcomes)
+                max_seen_lag = max(max_seen_lag, lag)
+
+        if not fresh_chunks:
             return {
                 "dropped": True,
-                "policy_lag": float(policy_lag),
+                "policy_lag": float(max_seen_lag),
                 "dropped_stale_total": float(self.dropped_stale_chunks),
-                "outcomes": chunk.outcomes,
+                "outcomes": all_outcomes,
             }
 
         cur_ent_coef = self.entropy_coef if entropy_coef is None else float(entropy_coef)
+        cur_kl_coef = self.kl_coef if kl_coef is None else float(kl_coef)
+        use_ref_kl = (not in_critic_warmup) and (self.ref_agent is not None) and (cur_kl_coef > 0.0)
         non_blocking = self.device.type == "cuda"
-        T = chunk.unroll_length
-        N = chunk.num_envs
-        self.total_env_steps += T * N
 
-        mu_lp_tn = chunk.mu_log_probs.to(self.device, non_blocking=non_blocking)
-        v_roll_tn = chunk.v_roll_preds.to(self.device, non_blocking=non_blocking)
-        rew_tn = chunk.rewards.to(self.device, non_blocking=non_blocking)
-        done_tn = chunk.dones.to(self.device, non_blocking=non_blocking)
+        # Precompute GPU tensors, current-learner V_{omega_k}(g_T) bootstrap values, and
+        # exact unified global advantage statistics across ALL fresh chunks (`sum_c T_c * N_c`).
+        prepared: List[Dict[str, Any]] = []
+        adv_parts: List[torch.Tensor] = []
+        total_transitions = 0
+        for ch in fresh_chunks:
+            T = ch.unroll_length
+            N = ch.num_envs
+            total_transitions += T * N
+            self.total_env_steps += T * N
 
-        # Evaluate bootstrap value V_{omega_k}(g_T) directly under current `learner_agent` (no grad)
-        # so V-Trace TD targets never mix learner-version V(g_t) with rollout-version V(g_T).
-        if chunk.boot_obs and len(chunk.boot_obs) == N:
-            boot_cpu_mbs = [
-                chunk.collate_fn(chunk.boot_obs[s : s + self.microbatch_size], device=None)
-                for s in range(0, N, self.microbatch_size)
-            ]
-            vb_parts: List[torch.Tensor] = []
-            with self.replica._lock, torch.no_grad():
-                for b_cpu in boot_cpu_mbs:
-                    b_dev = b_cpu.to(self.device, non_blocking=non_blocking)
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                        b_mem, _ = self.learner_agent.encoder(b_dev)
-                        vb_parts.append(self.learner_agent.compute_values(b_mem).squeeze(-1).float())
-            v_boot_preds = torch.cat(vb_parts, dim=0)
-        else:
-            v_boot_preds = chunk.v_boot_preds.to(self.device, non_blocking=non_blocking)
+            mu_lp_tn = ch.mu_log_probs.to(self.device, non_blocking=non_blocking)
+            v_roll_tn = ch.v_roll_preds.to(self.device, non_blocking=non_blocking)
+            rew_tn = ch.rewards.to(self.device, non_blocking=non_blocking)
+            done_tn = ch.dones.to(self.device, non_blocking=non_blocking)
 
-        # Full-unroll (T*N) advantage mean/std prevents per-chunk sign/variance inversion
+            if ch.boot_obs and len(ch.boot_obs) == N:
+                boot_cpu_mbs = [
+                    ch.collate_fn(ch.boot_obs[s : s + self.microbatch_size], device=None)
+                    for s in range(0, N, self.microbatch_size)
+                ]
+                vb_parts: List[torch.Tensor] = []
+                with self.replica._lock, torch.no_grad():
+                    for b_cpu in boot_cpu_mbs:
+                        b_dev = b_cpu.to(self.device, non_blocking=non_blocking)
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                            b_mem, _ = self.learner_agent.encoder(b_dev)
+                            vb_parts.append(self.learner_agent.compute_values(b_mem).squeeze(-1).float())
+                v_boot_preds = torch.cat(vb_parts, dim=0)
+            else:
+                v_boot_preds = ch.v_boot_preds.to(self.device, non_blocking=non_blocking)
+
+            if self.normalize_adv and (N > 1 or len(fresh_chunks) > 1):
+                with torch.no_grad():
+                    vt_full = compute_macro_vtrace(
+                        pi_log_probs=mu_lp_tn,
+                        mu_log_probs=mu_lp_tn,
+                        rewards=rew_tn,
+                        dones=done_tn,
+                        v_preds=v_roll_tn,
+                        v_boot_preds=v_boot_preds,
+                        gamma=self.gamma,
+                        trace_lambda=self.trace_lambda,
+                        normalize_adv=False,
+                    )
+                    adv_parts.append(vt_full["advantages"].reshape(-1))
+
+            prepared.append(
+                {
+                    "chunk": ch,
+                    "T": T,
+                    "N": N,
+                    "mu_lp_tn": mu_lp_tn,
+                    "rew_tn": rew_tn,
+                    "done_tn": done_tn,
+                    "v_boot_preds": v_boot_preds,
+                }
+            )
+
         global_adv_stats = None
-        if self.normalize_adv and N > 1:
-            with torch.no_grad():
-                vt_full = compute_macro_vtrace(
-                    pi_log_probs=mu_lp_tn,
-                    mu_log_probs=mu_lp_tn,
-                    rewards=rew_tn,
-                    dones=done_tn,
-                    v_preds=v_roll_tn,
-                    v_boot_preds=v_boot_preds,
-                    gamma=self.gamma,
-                    trace_lambda=self.trace_lambda,
-                    normalize_adv=False,
-                )
-                adv_full = vt_full["advantages"]
-                global_adv_stats = (adv_full.mean(), adv_full.std(unbiased=False))
+        if adv_parts:
+            adv_all = torch.cat(adv_parts, dim=0)
+            global_adv_stats = (adv_all.mean(), adv_all.std(unbiased=False))
 
         # Optional critic warmup (freeze non-critic params cleanly)
         critic_param_ids = {id(p) for p in self.learner_agent.critic.parameters()}
@@ -1390,12 +1546,6 @@ class ImpalaEngine:
                 p.requires_grad_(True)
 
         self.learner_agent.train()
-        chunk_n = N if (self.envs_per_step <= 0 or self.envs_per_step >= N) else self.envs_per_step
-        env_order = list(range(N))
-        if chunk_n < N:
-            self.rng.shuffle(env_order)
-        n_chunks = (N + chunk_n - 1) // chunk_n
-
         if self.accum_chunks:
             self.optimizer.zero_grad(set_to_none=True)
 
@@ -1403,106 +1553,143 @@ class ImpalaEngine:
             "actor_loss": 0.0,
             "critic_loss": 0.0,
             "entropy_mean": 0.0,
+            "kl_ref_mean": 0.0,
             "rho_mean": 0.0,
             "rho_p10": 0.0,
             "approx_kl": 0.0,
         }
         bc_loss_val = 0.0
         grad_norm = 0.0
-        n_opt_parts = 0
+        weight_sum = 0.0
+        slices_done = 0
 
-        for e_start in range(0, N, chunk_n):
-            e_ids = env_order[e_start : e_start + chunk_n]
-            e_idx_t = torch.tensor(e_ids, dtype=torch.long, device=self.device)
-            cn = len(e_ids)
+        for item in prepared:
+            ch = item["chunk"]
+            T = item["T"]
+            N = item["N"]
+            mu_lp_tn = item["mu_lp_tn"]
+            rew_tn = item["rew_tn"]
+            done_tn = item["done_tn"]
+            v_boot_preds = item["v_boot_preds"]
 
-            c_obs = [chunk.obs_per_step[t][i] for t in range(T) for i in e_ids]
-            c_paths = [chunk.paths[t][i] for t in range(T) for i in e_ids]
-            c_mu_steps = [chunk.mu_step_log_probs[t][i] for t in range(T) for i in e_ids]
+            chunk_n = N if (self.envs_per_step <= 0 or self.envs_per_step >= N) else self.envs_per_step
+            env_order = list(range(N))
+            if chunk_n < N:
+                self.rng.shuffle(env_order)
 
-            # Pre-collate microbatches on CPU outside GPU lock so actor inference slides in cleanly
-            cpu_mbs = [
-                (
-                    chunk.collate_fn(
-                        c_obs[s : s + self.microbatch_size],
-                        y_sequences=c_paths[s : s + self.microbatch_size],
-                        device=None,
-                    ),
-                    c_mu_steps[s : s + self.microbatch_size],
-                )
-                for s in range(0, len(c_obs), self.microbatch_size)
-            ]
+            for e_start in range(0, N, chunk_n):
+                e_ids = env_order[e_start : e_start + chunk_n]
+                e_idx_t = torch.tensor(e_ids, dtype=torch.long, device=self.device)
+                cn = len(e_ids)
+                slice_weight = float(T * cn) / float(max(total_transitions, 1))
 
-            with self.replica._lock:
-                pi_parts = []
-                ent_parts = []
-                vp_parts = []
-                for cpu_mb, mb_mu_s in cpu_mbs:
-                    mb = cpu_mb.to(self.device, non_blocking=non_blocking)
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                        pi_lp_m, ent_m, v_pred_m, _, _ = self.learner_agent.evaluate_actions(
-                            mb,
-                            mu_step_log_probs=mb_mu_s,
-                            entropy_clip_rho=None,
+                c_obs = [ch.obs_per_step[t][i] for t in range(T) for i in e_ids]
+                c_paths = [ch.paths[t][i] for t in range(T) for i in e_ids]
+                c_mu_steps = [ch.mu_step_log_probs[t][i] for t in range(T) for i in e_ids]
+
+                # Pre-collate microbatches on CPU outside GPU lock so actor inference slides in cleanly
+                cpu_mbs = [
+                    (
+                        ch.collate_fn(
+                            c_obs[s : s + self.microbatch_size],
+                            y_sequences=c_paths[s : s + self.microbatch_size],
+                            device=None,
+                        ),
+                        c_mu_steps[s : s + self.microbatch_size],
+                    )
+                    for s in range(0, len(c_obs), self.microbatch_size)
+                ]
+
+                with self.replica._lock:
+                    pi_parts = []
+                    ent_parts = []
+                    kl_parts = []
+                    vp_parts = []
+                    for cpu_mb, mb_mu_s in cpu_mbs:
+                        mb = cpu_mb.to(self.device, non_blocking=non_blocking)
+                        ref_cand_lp = None
+                        if use_ref_kl and self.ref_agent is not None:
+                            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                                ref_out = self.ref_agent.evaluate_actions(mb, return_cand_log_probs=True)
+                                ref_cand_lp = ref_out[-1][0]
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                            ev_out = self.learner_agent.evaluate_actions(
+                                mb,
+                                mu_step_log_probs=mb_mu_s,
+                                entropy_clip_rho=None,
+                                ref_cand_log_probs=ref_cand_lp,
+                            )
+                        pi_lp_m, ent_m, v_pred_m = ev_out[0], ev_out[1], ev_out[2]
+                        pi_parts.append(pi_lp_m.float())
+                        ent_parts.append(ent_m.float())
+                        vp_parts.append(v_pred_m.float())
+                        if ref_cand_lp is not None:
+                            kl_parts.append(ev_out[-1].float())
+
+                    pi_lp_tn = torch.cat(pi_parts, dim=0).view(T, cn)
+                    ent_tn = torch.cat(ent_parts, dim=0).view(T, cn)
+                    v_preds_tn = torch.cat(vp_parts, dim=0).view(T, cn)
+                    kl_ref_tn = torch.cat(kl_parts, dim=0).view(T, cn) if kl_parts else None
+
+                    vt = compute_macro_vtrace(
+                        pi_log_probs=pi_lp_tn,
+                        mu_log_probs=mu_lp_tn[:, e_idx_t],
+                        rewards=rew_tn[:, e_idx_t],
+                        dones=done_tn[:, e_idx_t],
+                        v_preds=v_preds_tn,
+                        v_boot_preds=v_boot_preds[e_idx_t],
+                        gamma=self.gamma,
+                        clip_rho_threshold=self.clip_rho_threshold,
+                        clip_c_threshold=self.clip_c_threshold,
+                        trace_lambda=self.trace_lambda,
+                        entropy=ent_tn,
+                        entropy_coef=cur_ent_coef,
+                        kl_ref=kl_ref_tn,
+                        kl_coef=cur_kl_coef if use_ref_kl else 0.0,
+                        critic_coef=self.critic_coef,
+                        normalize_adv=self.normalize_adv,
+                        adv_stats=global_adv_stats,
+                    )
+
+                    total_loss = vt["critic_loss"] if in_critic_warmup else vt["total_rl_loss"]
+                    if not in_critic_warmup and bc_buffer and lam_bc > 1e-5:
+                        k_bc = min(len(bc_buffer), self.microbatch_size)
+                        bc_picks = self.rng.sample(bc_buffer, k_bc)
+                        bc_batch = ch.collate_fn(
+                            [x.obs for x in bc_picks],
+                            y_sequences=[x.path for x in bc_picks],
+                            device=self.device,
                         )
-                    pi_parts.append(pi_lp_m.float())
-                    ent_parts.append(ent_m.float())
-                    vp_parts.append(v_pred_m.float())
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                            bc_lp, _, _, _, bc_steps = self.learner_agent.evaluate_actions(bc_batch)
+                        bc_loss = -bc_lp.float().sum() / bc_steps.float().sum().clamp(min=1.0)
+                        total_loss = total_loss + float(lam_bc) * bc_loss
+                        bc_loss_val = float(bc_loss.item())
 
-                pi_lp_tn = torch.cat(pi_parts, dim=0).view(T, cn)
-                ent_tn = torch.cat(ent_parts, dim=0).view(T, cn)
-                v_preds_tn = torch.cat(vp_parts, dim=0).view(T, cn)
+                    if self.accum_chunks:
+                        (total_loss * slice_weight).backward()
+                    else:
+                        self.optimizer.zero_grad(set_to_none=True)
+                        total_loss.backward()
+                        grad_norm = float(
+                            torch.nn.utils.clip_grad_norm_(self.learner_agent.parameters(), 0.5).item()
+                        )
+                        self.optimizer.step()
 
-                vt = compute_macro_vtrace(
-                    pi_log_probs=pi_lp_tn,
-                    mu_log_probs=mu_lp_tn[:, e_idx_t],
-                    rewards=rew_tn[:, e_idx_t],
-                    dones=done_tn[:, e_idx_t],
-                    v_preds=v_preds_tn,
-                    v_boot_preds=v_boot_preds[e_idx_t],
-                    gamma=self.gamma,
-                    clip_rho_threshold=self.clip_rho_threshold,
-                    clip_c_threshold=self.clip_c_threshold,
-                    trace_lambda=self.trace_lambda,
-                    entropy=ent_tn,
-                    entropy_coef=cur_ent_coef,
-                    critic_coef=self.critic_coef,
-                    normalize_adv=self.normalize_adv,
-                    adv_stats=global_adv_stats,
-                )
+                    vt_accum["actor_loss"] += float(vt["actor_loss"].item()) * slice_weight
+                    vt_accum["critic_loss"] += float(vt["critic_loss"].item()) * slice_weight
+                    vt_accum["entropy_mean"] += float(vt["entropy_mean"].item()) * slice_weight
+                    vt_accum["kl_ref_mean"] += float(vt["kl_ref_mean"].item()) * slice_weight
+                    vt_accum["rho_mean"] += float(vt["rho_mean"].item()) * slice_weight
+                    vt_accum["rho_p10"] += float(vt["rho_p10"].item()) * slice_weight
+                    vt_accum["approx_kl"] += float(vt["approx_kl"].item()) * slice_weight
+                    weight_sum += slice_weight
+                    slices_done += 1
 
-                total_loss = vt["critic_loss"] if in_critic_warmup else vt["total_rl_loss"]
-                if not in_critic_warmup and bc_buffer and lam_bc > 1e-5:
-                    k_bc = min(len(bc_buffer), self.microbatch_size)
-                    bc_picks = self.rng.sample(bc_buffer, k_bc)
-                    bc_batch = chunk.collate_fn(
-                        [x.obs for x in bc_picks],
-                        y_sequences=[x.path for x in bc_picks],
-                        device=self.device,
-                    )
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                        bc_lp, _, _, _, bc_steps = self.learner_agent.evaluate_actions(bc_batch)
-                    bc_loss = -bc_lp.float().sum() / bc_steps.float().sum().clamp(min=1.0)
-                    total_loss = total_loss + float(lam_bc) * bc_loss
-                    bc_loss_val = float(bc_loss.item())
-
-                if self.accum_chunks:
-                    (total_loss / float(n_chunks)).backward()
-                else:
-                    self.optimizer.zero_grad(set_to_none=True)
-                    total_loss.backward()
-                    grad_norm = float(
-                        torch.nn.utils.clip_grad_norm_(self.learner_agent.parameters(), 0.5).item()
-                    )
-                    self.optimizer.step()
-
-                vt_accum["actor_loss"] += float(vt["actor_loss"].item())
-                vt_accum["critic_loss"] += float(vt["critic_loss"].item())
-                vt_accum["entropy_mean"] += float(vt["entropy_mean"].item())
-                vt_accum["rho_mean"] += float(vt["rho_mean"].item())
-                vt_accum["rho_p10"] += float(vt["rho_p10"].item())
-                vt_accum["approx_kl"] += float(vt["approx_kl"].item())
-                n_opt_parts += 1
+                # Intra-update thermal guardrail outside GPU lock so large-batch M_eff >= 6,144
+                # updates keep GPU core & GDDR7 memory strictly < 60C throughout backward accumulation.
+                if self.max_gpu_temp > 0 and (slices_done % 12 == 0):
+                    enforce_gpu_thermal_guard(max_core_temp_c=self.max_gpu_temp)
 
         if self.accum_chunks:
             with self.replica._lock:
@@ -1513,30 +1700,50 @@ class ImpalaEngine:
                 )
                 self.optimizer.step()
 
-        # Restore grad flags & atomically publish updated weights to actor replica
+        # Restore grad flags, advance Layer-3 Polyak EMA anchor (outside critic warmup), & sync actor replica
         for p in self.learner_agent.parameters():
             p.requires_grad_(True)
+        if not in_critic_warmup:
+            self._update_ref_anchor_ema()
         self.policy_version += 1
         self.replica.sync_from_learner(self.learner_agent, self.policy_version)
 
         learn_ms = (time.perf_counter() - t0) * 1000.0
-        inv = 1.0 / max(n_opt_parts, 1)
-        roll_eps = len(chunk.outcomes)
-        roll_wins = sum(1 for oc in chunk.outcomes if oc.won is True)
-        roll_draws = sum(1 for oc in chunk.outcomes if oc.won is None)
-        hold_rate = chunk.hold_fire_turns / max(chunk.firing_turns, 1)
-        wpn_per_fire = chunk.weapons_fired / max(chunk.firing_turns - chunk.hold_fire_turns, 1)
-        tac_m = chunk.tactical.to_metrics()
+        inv = 1.0 / max(weight_sum, 1e-12)
+        roll_eps = len(all_outcomes)
+        roll_wins = sum(1 for oc in all_outcomes if oc.won is True)
+        roll_draws = sum(1 for oc in all_outcomes if oc.won is None)
+        tot_firing = sum(ch.firing_turns for ch in fresh_chunks)
+        tot_hold = sum(ch.hold_fire_turns for ch in fresh_chunks)
+        tot_wpns = sum(ch.weapons_fired for ch in fresh_chunks)
+        hold_rate = tot_hold / max(tot_firing, 1)
+        wpn_per_fire = tot_wpns / max(tot_firing - tot_hold, 1)
+        tac_agg = TacticalTelemetry()
+        opp_mix_agg: Dict[str, int] = {}
+        collect_ms_tot = 0.0
+        for ch in fresh_chunks:
+            tac_agg.add_inplace(ch.tactical)
+            collect_ms_tot += ch.collect_ms
+            for k_o, v_o in ch.opponent_mix.items():
+                opp_mix_agg[k_o] = opp_mix_agg.get(k_o, 0) + int(v_o)
+        tac_m = tac_agg.to_metrics()
+        mean_lag = float(
+            sum(self.policy_version - 1 - ch.policy_version for ch in fresh_chunks)
+            / max(len(fresh_chunks), 1)
+        )
 
         return {
             "dropped": False,
             "policy_version": float(self.policy_version),
-            "policy_lag": float(policy_lag),
+            "policy_lag": mean_lag,
             "dropped_stale_total": float(self.dropped_stale_chunks),
             "env_steps": float(self.total_env_steps),
+            "batch_transitions": float(total_transitions),
+            "chunks_accumulated": float(len(fresh_chunks)),
             "actor_loss": vt_accum["actor_loss"] * inv,
             "critic_loss": vt_accum["critic_loss"] * inv,
             "entropy": vt_accum["entropy_mean"] * inv,
+            "kl_ref": vt_accum["kl_ref_mean"] * inv,
             "rho_mean": vt_accum["rho_mean"] * inv,
             "rho_p10": vt_accum["rho_p10"] * inv,
             "approx_kl": vt_accum["approx_kl"] * inv,
@@ -1552,9 +1759,9 @@ class ImpalaEngine:
             "woods_rate": tac_m["woods_rate"],
             "focus_fire_rate": tac_m["focus_fire_rate"],
             "mean_tmm": tac_m["mean_tmm"],
-            "collect_ms": chunk.collect_ms,
+            "collect_ms": collect_ms_tot,
             "learn_ms": learn_ms,
-            "outcomes": chunk.outcomes,
-            "opponent_name": chunk.opponent_name,
-            "opponent_mix": dict(chunk.opponent_mix),
+            "outcomes": all_outcomes,
+            "opponent_name": fresh_chunks[-1].opponent_name,
+            "opponent_mix": opp_mix_agg,
         }

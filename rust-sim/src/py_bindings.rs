@@ -345,6 +345,7 @@ impl BattleTechEnv {
 }
 
 struct EnvWorker {
+    worker_idx: usize,
     board_idx: usize,
     team0_indices: Vec<usize>,
     team1_indices: Vec<usize>,
@@ -382,6 +383,8 @@ pub struct VecBattleTechEnv {
     use_deployment: bool,
     force_mix: String,
     skill_diversity: bool,
+    paired_mirror: bool,
+    base_seed: u64,
     workers: Vec<EnvWorker>,
 }
 
@@ -758,12 +761,125 @@ impl VecBattleTechEnv {
             return (t0.clone(), t0, sk0, sk1);
         }
 
+        // Preserve exact movement-archetype slot counts `(n_mek, n_tracked, n_wheeled, n_hover, n_inf)`
+        // from `t0` when searching for a skill-adjusted BV2-balanced opposing force `t1`!
+        let mut biped_pool = Vec::new();
+        let mut quad_pool = Vec::new();
+        let mut mek_pool = Vec::new();
+        let mut tracked_pool = Vec::new();
+        let mut wheeled_pool = Vec::new();
+        let mut hover_pool = Vec::new();
+        let mut veh_pool = Vec::new();
+        let mut inf_pool = Vec::new();
+        for (idx, u) in mechs.iter().enumerate() {
+            match &u.0 {
+                UnitTemplate::Mek(m) => {
+                    mek_pool.push(idx);
+                    if m.is_quad {
+                        quad_pool.push(idx);
+                    } else {
+                        biped_pool.push(idx);
+                    }
+                }
+                UnitTemplate::Vehicle(v) => {
+                    veh_pool.push(idx);
+                    match v.move_mode {
+                        GroundMoveMode::Tracked => tracked_pool.push(idx),
+                        GroundMoveMode::Wheeled => wheeled_pool.push(idx),
+                        GroundMoveMode::Hover => hover_pool.push(idx),
+                        _ => tracked_pool.push(idx),
+                    }
+                }
+                UnitTemplate::Infantry(_) => inf_pool.push(idx),
+            }
+        }
+        let use_ca_slots = force_mix == "combined_arms" && !mek_pool.is_empty() && !veh_pool.is_empty();
+        let mut n_mek = 0usize;
+        let mut n_tracked = 0usize;
+        let mut n_wheeled = 0usize;
+        let mut n_hover = 0usize;
+        let mut n_inf = 0usize;
+        if use_ca_slots {
+            for &mi in &t0 {
+                match &mechs[mi].0 {
+                    UnitTemplate::Mek(_) => n_mek += 1,
+                    UnitTemplate::Vehicle(v) => match v.move_mode {
+                        GroundMoveMode::Tracked => n_tracked += 1,
+                        GroundMoveMode::Wheeled => n_wheeled += 1,
+                        GroundMoveMode::Hover => n_hover += 1,
+                        _ => n_tracked += 1,
+                    },
+                    UnitTemplate::Infantry(_) => n_inf += 1,
+                }
+            }
+        }
+
+        let draw_from = |pool: &[usize], rng: &mut FastRng| -> usize {
+            pool[rng.random_int(pool.len() as u32) as usize]
+        };
+        let draw_mek_bal = |rng: &mut FastRng| -> usize {
+            if !quad_pool.is_empty() && !biped_pool.is_empty() {
+                if rng.random_int(100) < 25 {
+                    draw_from(&quad_pool, rng)
+                } else {
+                    draw_from(&biped_pool, rng)
+                }
+            } else {
+                draw_from(&mek_pool, rng)
+            }
+        };
+        let draw_matching_cand = |rng: &mut FastRng| -> Vec<usize> {
+            if !use_ca_slots {
+                let mut idxs = Vec::with_capacity(ts);
+                let n = mechs.len();
+                let allow_dups = n < ts || rng.random_int(4) == 0;
+                while idxs.len() < ts {
+                    let m = rng.random_int(n as u32) as usize;
+                    if allow_dups || !idxs.contains(&m) {
+                        idxs.push(m);
+                    }
+                }
+                return idxs;
+            }
+            let mut idxs = Vec::with_capacity(ts);
+            let allow_mek_dups = mek_pool.len() < n_mek || rng.random_int(4) == 0;
+            for _ in 0..n_mek {
+                let mut m = draw_mek_bal(rng);
+                if !allow_mek_dups {
+                    for _ in 0..8 {
+                        if !idxs.contains(&m) {
+                            break;
+                        }
+                        m = draw_mek_bal(rng);
+                    }
+                }
+                idxs.push(m);
+            }
+            for _ in 0..n_tracked {
+                idxs.push(if !tracked_pool.is_empty() { draw_from(&tracked_pool, rng) } else { draw_from(&veh_pool, rng) });
+            }
+            for _ in 0..n_wheeled {
+                idxs.push(if !wheeled_pool.is_empty() { draw_from(&wheeled_pool, rng) } else { draw_from(&veh_pool, rng) });
+            }
+            for _ in 0..n_hover {
+                idxs.push(if !hover_pool.is_empty() { draw_from(&hover_pool, rng) } else { draw_from(&veh_pool, rng) });
+            }
+            for _ in 0..n_inf {
+                if idxs.len() < ts && !inf_pool.is_empty() {
+                    idxs.push(draw_from(&inf_pool, rng));
+                }
+            }
+            while idxs.len() < ts {
+                idxs.push(draw_mek_bal(rng));
+            }
+            idxs
+        };
+
         let adj0 = Self::adjusted_lance_bv(mechs, &t0, &sk0).max(1.0);
-        // Preserve movement-archetype slot parity while matching total TechManual BV2 <= 6%
         let mut best_t1 = t0.clone();
         let mut best_rel = (Self::adjusted_lance_bv(mechs, &t0, &sk1) - adj0).abs() / adj0;
-        for _ in 0..64 {
-            let (_, cand) = Self::sample_balanced_lances(mechs, ts, force_mix, rng);
+        for _ in 0..96 {
+            let cand = draw_matching_cand(rng);
             let adj1 = Self::adjusted_lance_bv(mechs, &cand, &sk1);
             let rel = (adj1 - adj0).abs() / adj0;
             if rel < best_rel {
@@ -795,6 +911,17 @@ impl VecBattleTechEnv {
                 i1 += 1;
             }
         }
+        state.refresh_team_bv_totals();
+    }
+
+    #[inline]
+    fn pair_setup_rng(base_seed: u64, worker_idx: usize, ep_gen: usize) -> FastRng {
+        let pair_id = (worker_idx / 2) as u64;
+        let s = base_seed
+            .wrapping_add(pair_id.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add((ep_gen as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            ^ 0x94D0_49BB_1331_11EB;
+        FastRng::from_seed(s)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -812,18 +939,20 @@ impl VecBattleTechEnv {
         use_deployment: bool,
         force_mix: &str,
         skill_diversity: bool,
+        paired_mirror: bool,
+        base_seed: u64,
     ) {
-        worker.bot_personality = match bot_profile {
-            BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
-            BotProfile::PrincessVaried => PrincessPersonality::sample_varied(&mut worker.rng),
-            _ => PrincessPersonality::default_balanced(),
-        };
-
-        let use_psi = psi_prob > 0.0
+        let use_psi = !paired_mirror
+            && psi_prob > 0.0
             && !worker.psi_pool.is_empty()
             && (worker.rng.random_int(10_000) as f32 / 10_000.0) < psi_prob;
 
         if use_psi {
+            worker.bot_personality = match bot_profile {
+                BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
+                BotProfile::PrincessVaried => PrincessPersonality::sample_varied(&mut worker.rng),
+                _ => PrincessPersonality::default_balanced(),
+            };
             let pick = worker.rng.random_int(worker.psi_pool.len() as u32) as usize;
             let (bi, snap) = &worker.psi_pool[pick];
             worker.board_idx = *bi;
@@ -841,16 +970,33 @@ impl VecBattleTechEnv {
             return;
         }
 
+        let mut pair_rng_opt = if paired_mirror {
+            Some(Self::pair_setup_rng(base_seed, worker.worker_idx, worker.episodes_completed))
+        } else {
+            None
+        };
+        let setup_rng: &mut FastRng = pair_rng_opt.as_mut().unwrap_or(&mut worker.rng);
+
+        worker.bot_personality = match bot_profile {
+            BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
+            BotProfile::PrincessVaried => PrincessPersonality::sample_varied(setup_rng),
+            _ => PrincessPersonality::default_balanced(),
+        };
+
         worker.cur_from_psi = false;
-        let ts = team_sizes[worker.rng.random_int(team_sizes.len() as u32) as usize];
-        let bi = Self::pick_scale_aware_board(boards, ts, &mut worker.rng);
+        let ts = if paired_mirror {
+            team_sizes[(worker.worker_idx / 2 + worker.episodes_completed) % team_sizes.len()]
+        } else {
+            team_sizes[setup_rng.random_int(team_sizes.len() as u32) as usize]
+        };
+        let bi = Self::pick_scale_aware_board(boards, ts, setup_rng);
         worker.board_idx = bi;
         let (t0_idx, t1_idx, sk0, sk1) = Self::sample_balanced_lances_with_skills(
             mechs,
             ts,
             force_mix,
             skill_diversity,
-            &mut worker.rng,
+            setup_rng,
         );
         worker.team0_indices = t0_idx.clone();
         worker.team1_indices = t1_idx.clone();
@@ -956,7 +1102,7 @@ impl VecBattleTechEnv {
 #[pymethods]
 impl VecBattleTechEnv {
     #[new]
-    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false))]
+    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false, paired_mirror=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         num_envs: usize,
@@ -969,6 +1115,7 @@ impl VecBattleTechEnv {
         use_deployment: bool,
         force_mix: &str,
         skill_diversity: bool,
+        paired_mirror: bool,
     ) -> PyResult<Self> {
         if num_envs == 0 || mech_paths.is_empty() {
             return Err(PyValueError::new_err(
@@ -1023,14 +1170,24 @@ impl VecBattleTechEnv {
                 let mut rng = FastRng::from_seed(
                     seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 );
-                let ts = resolved_sizes[i % resolved_sizes.len()];
-                let bi = Self::pick_scale_aware_board(&boards, ts, &mut rng);
+                let mut pair_rng_opt = if paired_mirror {
+                    Some(Self::pair_setup_rng(seed, i, 0))
+                } else {
+                    None
+                };
+                let setup_rng: &mut FastRng = pair_rng_opt.as_mut().unwrap_or(&mut rng);
+                let ts = if paired_mirror {
+                    resolved_sizes[(i / 2) % resolved_sizes.len()]
+                } else {
+                    resolved_sizes[i % resolved_sizes.len()]
+                };
+                let bi = Self::pick_scale_aware_board(&boards, ts, setup_rng);
                 let (t0_idx, t1_idx, sk0, sk1) = Self::sample_balanced_lances_with_skills(
                     &mechs,
                     ts,
                     &fm_owned,
                     skill_diversity,
-                    &mut rng,
+                    setup_rng,
                 );
                 let t0: Vec<(UnitTemplate, String)> = t0_idx
                     .iter()
@@ -1062,6 +1219,7 @@ impl VecBattleTechEnv {
                 let (cur_graph, cur_tree) =
                     build_graph_and_action_tree(&state, &b_arc.2, state.active_player);
                 EnvWorker {
+                    worker_idx: i,
                     board_idx: bi,
                     team0_indices: t0_idx,
                     team1_indices: t1_idx,
@@ -1095,6 +1253,8 @@ impl VecBattleTechEnv {
             use_deployment,
             force_mix: fm_owned,
             skill_diversity,
+            paired_mirror,
+            base_seed: seed,
             workers,
         })
     }
@@ -1197,12 +1357,15 @@ impl VecBattleTechEnv {
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
+        let paired_m = self.paired_mirror;
+        let b_seed = self.base_seed;
         py.allow_threads(|| {
             self.workers.par_iter_mut().for_each(|w| {
                 w.last_done_from_psi = false;
                 Self::reset_worker(
                     w, boards, mechs, team_sizes, max_rounds, bv_weight, kill_weight,
                     shaping_gamma, psi_prob, bot_profile, use_dep, force_mix, skill_div,
+                    paired_m, b_seed,
                 );
                 w.last_policy_phi = w.state.shaping_potential();
             });
@@ -1284,6 +1447,8 @@ impl VecBattleTechEnv {
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
+        let paired_m = self.paired_mirror;
+        let b_seed = self.base_seed;
 
         let res: Vec<Result<(), String>> = py.allow_threads(|| {
             self.workers
@@ -1296,7 +1461,7 @@ impl VecBattleTechEnv {
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
                             kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                            skill_div,
+                            skill_div, paired_m, b_seed,
                         );
                         Self::advance_bot_turns(w, boards, pside, bot_temperature, bot_profile)?;
                         if !w.state.done {
@@ -1358,6 +1523,8 @@ impl VecBattleTechEnv {
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
+        let paired_m = self.paired_mirror;
+        let b_seed = self.base_seed;
 
         let step_results: Vec<Result<(f32, bool, Option<u8>), String>> = py.allow_threads(|| {
             self.workers
@@ -1409,7 +1576,7 @@ impl VecBattleTechEnv {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
                                 kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                                skill_div,
+                                skill_div, paired_m, b_seed,
                             );
                             Self::advance_bot_turns(
                                 w,
@@ -1483,6 +1650,8 @@ impl VecBattleTechEnv {
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
+        let paired_m = self.paired_mirror;
+        let b_seed = self.base_seed;
 
         let step_results: Vec<Result<([f32; 2], bool, Option<u8>), String>> = py.allow_threads(|| {
             self.workers
@@ -1502,7 +1671,7 @@ impl VecBattleTechEnv {
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
                             kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                            skill_div,
+                            skill_div, paired_m, b_seed,
                         );
                         w.last_policy_phi = w.state.shaping_potential();
                     } else {
@@ -1556,6 +1725,8 @@ impl VecBattleTechEnv {
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
+        let paired_m = self.paired_mirror;
+        let b_seed = self.base_seed;
         let total_eps: usize = py.allow_threads(|| {
             self.workers
                 .par_iter_mut()
@@ -1571,7 +1742,7 @@ impl VecBattleTechEnv {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
                                 kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                                skill_div,
+                                skill_div, paired_m, b_seed,
                             );
                         } else {
                             let b_arc = &boards[w.board_idx];
@@ -1611,6 +1782,8 @@ impl VecBattleTechEnv {
         let use_dep = self.use_deployment;
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
+        let paired_m = self.paired_mirror;
+        let b_seed = self.base_seed;
         let total_eps: usize = py.allow_threads(|| {
             self.workers
                 .par_iter_mut()
@@ -1633,7 +1806,7 @@ impl VecBattleTechEnv {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
                                 kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                                skill_div,
+                                skill_div, paired_m, b_seed,
                             );
                         } else {
                             let b_arc = &boards[w.board_idx];

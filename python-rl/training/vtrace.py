@@ -36,6 +36,8 @@ def compute_macro_vtrace(
     trace_lambda: float = 1.0,
     entropy: Optional[torch.Tensor] = None,
     entropy_coef: float = 0.01,
+    kl_ref: Optional[torch.Tensor] = None,
+    kl_coef: float = 0.0,
     critic_coef: float = 0.5,
     normalize_adv: bool = False,
     adv_stats: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
@@ -100,7 +102,17 @@ def compute_macro_vtrace(
         entropy_mean = torch.tensor(0.0, device=device)
         entropy_loss = torch.tensor(0.0, device=device)
 
-    total_rl_loss = actor_loss + critic_coef * critic_loss + entropy_loss
+    if kl_ref is not None and kl_coef > 0.0:
+        kl_ref_mean = kl_ref.mean()
+        kl_ref_loss = float(kl_coef) * kl_ref_mean
+    elif kl_ref is not None:
+        kl_ref_mean = kl_ref.detach().mean()
+        kl_ref_loss = torch.tensor(0.0, device=device)
+    else:
+        kl_ref_mean = torch.tensor(0.0, device=device)
+        kl_ref_loss = torch.tensor(0.0, device=device)
+
+    total_rl_loss = actor_loss + critic_coef * critic_loss + entropy_loss + kl_ref_loss
 
     # Diagnostics (`VTrace/Rho_Mean`, `VTrace/Rho_P10`, exact Schulman k3 KL)
     rhos_flat = rhos.reshape(-1)
@@ -117,6 +129,8 @@ def compute_macro_vtrace(
         "critic_loss": critic_loss,
         "entropy_loss": entropy_loss,
         "entropy_mean": entropy_mean,
+        "kl_ref_loss": kl_ref_loss,
+        "kl_ref_mean": kl_ref_mean,
         "rho_mean": rhos.mean(),
         "rho_p10": rho_p10,
         "approx_kl": approx_kl,

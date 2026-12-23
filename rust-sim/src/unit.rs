@@ -1207,6 +1207,9 @@ impl Unit {
         if !self.is_alive() || self.stunned_turns > 0 {
             return false;
         }
+        if self.unit_class == UnitClass::Vehicle && self.tank_sensor_hits >= 4 {
+            return false;
+        }
         let w = &self.weapons[weapon_idx];
         if w.destroyed
             || w.jammed
@@ -1225,6 +1228,23 @@ impl Unit {
             return false;
         }
         true
+    }
+
+    /// Maximum long range (in hexes) across all currently ready/operable weapons on this unit.
+    pub fn max_ready_weapon_range(&self) -> u16 {
+        let mut max_r = 0u16;
+        for (wi, wm) in self.weapons.iter().enumerate() {
+            if !self.weapon_ready(wi) {
+                continue;
+            }
+            if let Some(iw) = wm.infantry_weapon {
+                let (_, _, lr) = iw.tensor_ranges();
+                max_r = max_r.max(lr as u16);
+            } else {
+                max_r = max_r.max(wm.kind.spec().long_range as u16);
+            }
+        }
+        max_r
     }
 
     pub fn heat_fire_modifier(&self) -> i32 {
@@ -1251,7 +1271,7 @@ impl Unit {
         self.max_internal.iter().sum::<i32>()
     }
 
-    /// Surviving BV proxy (fraction of armor+internal remaining weighted by initial_bv, 0 if dead).
+    /// Surviving base-4/5 BV proxy (fraction of armor+internal remaining weighted by initial_bv, 0 if dead).
     pub fn surviving_bv(&self) -> f32 {
         if !self.is_alive() {
             return 0.0;
@@ -1259,6 +1279,24 @@ impl Unit {
         let max_hp = (self.max_total_armor() + self.max_total_internal()).max(1) as f32;
         let cur_hp = (self.total_armor() + self.total_internal()).max(0) as f32;
         self.initial_bv as f32 * (cur_hp / max_hp)
+    }
+
+    /// Exact TechManual p. 315 pilot-skill-adjusted initial BV2 (matches MegaMek `calculateBattleValue()`).
+    #[inline]
+    pub fn adjusted_initial_bv(&self) -> f32 {
+        let is_inf = self.unit_class == UnitClass::Infantry;
+        (self.initial_bv as f32) * crate::types::bv_skill_multiplier(self.gunnery, self.piloting, is_inf)
+    }
+
+    /// Pilot-skill-adjusted surviving BV2 proxy (used for PBRS potential & max-rounds adjudication).
+    #[inline]
+    pub fn adjusted_surviving_bv(&self) -> f32 {
+        if !self.is_alive() {
+            return 0.0;
+        }
+        let max_hp = (self.max_total_armor() + self.max_total_internal()).max(1) as f32;
+        let cur_hp = (self.total_armor() + self.total_internal()).max(0) as f32;
+        self.adjusted_initial_bv() * (cur_hp / max_hp)
     }
 
     /// Apply a hit to a specific crit slot (used by crit resolution and Oracle state hydration).

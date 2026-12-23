@@ -143,8 +143,8 @@ def build_mock_base_state():
         ],
         "los_threat_edges": [[2, 5], [2, 6]],
         "los_threat_edge_attr": [
-            [2.0 / 24.0, 0.0, 0.0, 0.5, 1.0, 1.0],
-            [1.0 / 24.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+            [2.0 / 24.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            [1.0 / 24.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0],
         ],
         "partial_cover_edges": [[2, 5]],
         "movement_threat_edges": [[2, 9]],
@@ -185,10 +185,10 @@ def test_bc_and_inference_parsing():
     assert g_move["unit"].x.shape == (3, 100)
     assert g_move["weapon"].x.shape == (3, 23)
     assert g_move.global_context.shape == (1, 12)
-    assert g_move["action"].x.shape[1] == 18
+    assert g_move["action"].x.shape[1] == 21
     assert g_move["unit", "LOSTarget", "unit"].edge_attr.shape == (2, 7)
-    assert g_move["unit", "LOSThreat", "hex"].edge_attr.shape == (2, 6)
-    assert g_move["hex", "threatenedByLOS", "unit"].edge_attr.shape == (2, 6)
+    assert g_move["unit", "LOSThreat", "hex"].edge_attr.shape == (2, 7)
+    assert g_move["hex", "threatenedByLOS", "unit"].edge_attr.shape == (2, 7)
     assert g_move.y_sequence.tolist() and len(g_move.y_sequence) == 3, f"Expected 3-step MOVEMENT_BC y_sequence, got {g_move.y_sequence}"
     assert g_move["hex", "occupied_by", "unit"].edge_index.size(1) == 3, "Expected 3 occupied_by reverse edges"
     assert g_move["unit", "equipped_with", "weapon"].edge_index.size(1) == 3, "Expected 3 equipped_with reverse edges"
@@ -607,7 +607,7 @@ def test_rewards_and_state_schema(g_move):
     assert abs(r_friendly_loss - (-0.25)) < 1e-6, f"Expected friendly loss reward -0.25, got {r_friendly_loss}"
 
     # 2. Verify schema/state_schema.json structural integrity ("1.0")
-    assert g_move.global_context.size(-1) == 12 and g_move["action"].x.size(-1) == 18
+    assert g_move.global_context.size(-1) == 12 and g_move["action"].x.size(-1) == 21
     schema_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "schema", "state_schema.json"))
     assert os.path.exists(schema_path), f"Missing schema file: {schema_path}"
     with open(schema_path, "r", encoding="utf-8") as f:
@@ -630,11 +630,11 @@ def test_rewards_and_state_schema(g_move):
 
     ea_spec = schema["edge_attributes"]
     assert ea_spec["unit__LOSTarget__unit"]["dim"] == 7
-    assert ea_spec["unit__LOSThreat__hex"]["dim"] == 6
-    assert ea_spec["hex__threatenedByLOS__unit"]["dim"] == 6
+    assert ea_spec["unit__LOSThreat__hex"]["dim"] == 7
+    assert ea_spec["hex__threatenedByLOS__unit"]["dim"] == 7
 
     act_spec = schema["action_tree"]
-    assert act_spec["feature_dim"] == 18 and act_spec["one_hot_dim"] == 11 and act_spec["continuous_dim"] == 7
+    assert act_spec["feature_dim"] == 21 and act_spec["one_hot_dim"] == 11 and act_spec["continuous_dim"] == 10
     assert act_spec["dynamic_step_heat_dim"] == 2 and len(act_spec["node_binding_slots"]) == 3
     assert [sa["id"] for sa in act_spec["sub_action_types"]] == list(range(11))
 

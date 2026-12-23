@@ -85,7 +85,7 @@ public final class RLTensorBuilder {
     public static final int GLOBAL_CTX_DIM = 12;
     public static final int ACTION_FEAT_DIM = 18;
     public static final int LOS_TARGET_ATTR_DIM = 7;
-    public static final int LOS_THREAT_ATTR_DIM = 6;
+    public static final int LOS_THREAT_ATTR_DIM = 7;
 
     private RLTensorBuilder() {}
 
@@ -1153,6 +1153,17 @@ public final class RLTensorBuilder {
         return shots < 0 || shots > 0;
     }
 
+    /** Maximum long range (in hexes) across all currently ready/operable weapons (matches {@code unit.rs::max_ready_weapon_range}). */
+    public static int maxReadyWeaponRange(CanonicalRoster roster, Entity owner) {
+        int maxR = 0;
+        for (WeaponMounted wm : roster.orderedWeapons(owner)) {
+            if (isWeaponReady(owner, wm)) {
+                maxR = Math.max(maxR, Math.max(0, wm.getType().getLongRange()));
+            }
+        }
+        return maxR;
+    }
+
     /** Exact canonical 23-dim normalized weapon feature vector (Mek + Tank + Infantry, 8-dim location one-hot). */
     public static float[] extractWeaponFeatures(Entity owner, WeaponMounted wm) {
         WeaponType wt = wm.getType();
@@ -1767,6 +1778,7 @@ public final class RLTensorBuilder {
             }
 
             if (!isFriendly(u, localPlayer)) {
+                int uMaxReadyRange = maxReadyWeaponRange(roster, u);
                 for (int hidx : sortedFriendlyCand) {
                     int hx = hidx % width;
                     int hy = hidx / width;
@@ -1850,10 +1862,12 @@ public final class RLTensorBuilder {
                                 + (losRef.getTargetCover() != LosEffects.COVER_NONE ? 1 : 0);
                         float losMod = Math.min(4, Math.max(0, rawMod)) / 4.0f;
                         float relCos = (float) Math.cos(u.getPosition().radian(hc) - uFacing * piOver3);
+                        float enemyInRange = (dist <= uMaxReadyRange) ? 1.0f : 0.0f;
                         losThreatEdges.add(new int[] { ui, hidx });
                         losThreatAttr.add(new float[] {
                                 dist / 24.0f, elevDiff, losMod, relCos,
-                                seeH2 ? 1.0f : 0.0f, seeH1 ? 1.0f : 0.0f
+                                seeH2 ? 1.0f : 0.0f, seeH1 ? 1.0f : 0.0f,
+                                enemyInRange
                         });
                         if (seeH2 && losH2.getTargetCover() != LosEffects.COVER_NONE) {
                             partialCoverEdges.add(new int[] { ui, hidx });

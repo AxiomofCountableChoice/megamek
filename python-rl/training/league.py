@@ -549,6 +549,8 @@ def evaluate_head_to_head_rust(
     infer_lock: Optional[threading.Lock] = None,
     use_deployment: bool = False,
     force_mix: str = "uniform",
+    skill_diversity: bool = False,
+    paired_mirror: bool = True,
 ) -> Dict[str, Any]:
     """
     Deterministic (`temp=0.0`), 50/50 mirrored head-to-head evaluation in `rust-sim` of
@@ -594,6 +596,8 @@ def evaluate_head_to_head_rust(
                 max_rounds=max_rounds,
                 use_deployment=use_deployment,
                 force_mix=force_mix,
+                skill_diversity=skill_diversity,
+                paired_mirror=paired_mirror,
             )
             obs_list = be.reset()
             while completed < num_matches:
@@ -648,6 +652,8 @@ def evaluate_head_to_head_rust(
                 max_rounds=max_rounds,
                 use_deployment=use_deployment,
                 force_mix=force_mix,
+                skill_diversity=skill_diversity,
+                paired_mirror=paired_mirror,
             )
             sides = [i % 2 for i in range(num_envs)]
             obs_list = be.reset()
@@ -911,6 +917,7 @@ class NashLeagueCoordinator:
         envs_per_step: int = 8,
         microbatch_size: int = 128,
         accum_chunks: bool = True,
+        chunks_per_update: int = 1,
         max_lag: int = 1,
         lr: float = 3.0e-5,
         exploiter_lr: Optional[float] = None,
@@ -951,6 +958,12 @@ class NashLeagueCoordinator:
         force_mix: str = "uniform",
         skill_diversity: bool = False,
         max_gpu_temp: int = 54,
+        critic_lr_mult: float = 2.5,
+        kl_coef: float = 0.0,
+        exploiter_kl_coef: Optional[float] = None,
+        ref_ema_alpha: float = 0.015,
+        exploiter_ref_ema_alpha: float = 0.05,
+        paired_mirror_train: bool = False,
     ) -> None:
         self.board_paths = list(board_paths)
         self.mech_paths = list(mech_paths)
@@ -971,6 +984,7 @@ class NashLeagueCoordinator:
         self.team_sizes = list(team_sizes) if team_sizes else None
         self.num_envs = int(num_envs)
         self.unroll_length = int(unroll_length)
+        self.chunks_per_update = max(1, int(chunks_per_update))
         self.max_lag = int(max_lag)
         self.lr = float(lr)
         self.exploiter_lr = float(exploiter_lr if exploiter_lr is not None else max(lr * 1.5, 3.0e-5))
@@ -997,6 +1011,14 @@ class NashLeagueCoordinator:
         self.dashboard_path = dashboard_path
         self.checkpoint_path = checkpoint_path
         self.const_lr = bool(const_lr)
+        self.critic_lr_mult = float(critic_lr_mult)
+        self.kl_coef = float(kl_coef)
+        self.exploiter_kl_coef = (
+            float(exploiter_kl_coef) if exploiter_kl_coef is not None else float(kl_coef) * 0.5
+        )
+        self.ref_ema_alpha = float(ref_ema_alpha)
+        self.exploiter_ref_ema_alpha = float(exploiter_ref_ema_alpha)
+        self.paired_mirror_train = bool(paired_mirror_train)
         self.seed = int(seed)
         self.max_rounds = int(max_rounds)
 
@@ -1018,7 +1040,7 @@ class NashLeagueCoordinator:
         self.snapshot_cache = SnapshotGPUCache(
             main_agent,
             device=device,
-            max_cached=12,
+            max_cached=28,
             shared_lock=self._shared_infer_lock,
         )
 
@@ -1113,6 +1135,10 @@ class NashLeagueCoordinator:
                 shared_infer_lock=self._shared_infer_lock,
                 role_name=role,
                 seed=self.seed + r_idx * 101,
+                critic_lr_mult=self.critic_lr_mult,
+                kl_coef=self.kl_coef if role == "main" else self.exploiter_kl_coef,
+                ref_ema_alpha=self.ref_ema_alpha if role == "main" else self.exploiter_ref_ema_alpha,
+                max_gpu_temp=self.max_gpu_temp,
             )
             engine.total_env_steps = int(rmeta.get("total_env_steps", 0))
             backend = RustSimBackend(
@@ -1132,6 +1158,7 @@ class NashLeagueCoordinator:
                 use_deployment=self.use_deployment,
                 force_mix=self.force_mix,
                 skill_diversity=self.skill_diversity,
+                paired_mirror=self.paired_mirror_train,
             )
             worker = ImpalaActorWorker(
                 worker_id=r_idx,
@@ -1432,6 +1459,8 @@ class NashLeagueCoordinator:
                     infer_lock=self._shared_infer_lock,
                     use_deployment=self.use_deployment,
                     force_mix=self.force_mix,
+                    skill_diversity=self.skill_diversity,
+                    paired_mirror=True,
                 )
                 self.eval_payoff.set_pair_counts("main", opp.name, h2h["wins"], h2h["losses"], h2h["draws"])
                 det_tac.add_inplace(h2h["tactical"])
@@ -1470,6 +1499,8 @@ class NashLeagueCoordinator:
                         infer_lock=self._shared_infer_lock,
                         use_deployment=self.use_deployment,
                         force_mix=self.force_mix,
+                        skill_diversity=self.skill_diversity,
+                        paired_mirror=True,
                     )
                     self.eval_payoff.set_pair_counts(
                         opp.name,
@@ -1521,6 +1552,8 @@ class NashLeagueCoordinator:
                             infer_lock=self._shared_infer_lock,
                             use_deployment=self.use_deployment,
                             force_mix=self.force_mix,
+                            skill_diversity=self.skill_diversity,
+                            paired_mirror=True,
                         )
                         self.eval_payoff.set_pair_counts(
                             snap.name, anc.name, cp_h2h["wins"], cp_h2h["losses"], cp_h2h["draws"]
@@ -1560,6 +1593,8 @@ class NashLeagueCoordinator:
                             infer_lock=self._shared_infer_lock,
                             use_deployment=self.use_deployment,
                             force_mix=self.force_mix,
+                            skill_diversity=self.skill_diversity,
+                            paired_mirror=True,
                         )
                         self.eval_payoff.set_pair_counts(
                             snap_a.name, snap_b.name, cp_h2h["wins"], cp_h2h["losses"], cp_h2h["draws"]
@@ -1638,6 +1673,8 @@ class NashLeagueCoordinator:
                 if m.name in det_nash_w:
                     m.nash_weight = det_nash_w[m.name]
 
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
         return {
             "det_main_elo": float(det_elos.get("main", 1200.0)),
             "det_main_elo_se": float(det_ses.get("main", 0.0)),
@@ -1716,6 +1753,8 @@ class NashLeagueCoordinator:
                     max_rounds=self.max_rounds,
                     use_deployment=self.use_deployment,
                     force_mix=self.force_mix,
+                    skill_diversity=self.skill_diversity,
+                    paired_mirror=True,
                 )
                 ev4_wr = float(ev4["win_rate"])
                 extra_str += f" | [4v4-DEF={ev4_wr:.1%}]"
@@ -1734,6 +1773,8 @@ class NashLeagueCoordinator:
                     max_rounds=self.max_rounds,
                     use_deployment=self.use_deployment,
                     force_mix=self.force_mix,
+                    skill_diversity=self.skill_diversity,
+                    paired_mirror=True,
                 )
                 ev5_wr = float(ev5["win_rate"])
                 extra_str += f" | [5v5-HARD={ev5_wr:.1%}]"
@@ -2003,6 +2044,7 @@ class NashLeagueCoordinator:
                 tr.pool.start()
 
         best_win_rate = -1.0
+        best_det_elo = -1e9
         history: List[Dict[str, Any]] = []
         graduations: List[Dict[str, Any]] = []
         main_upd = 0
@@ -2021,18 +2063,24 @@ class NashLeagueCoordinator:
                 cur_ent = compute_annealed_weight(main_upd, self.entropy_coef, self.entropy_coef_final, 0, decay_u, "cosine")
                 self._set_shaping_weights(cur_bv, cur_kill)
 
-                # Pull next non-stale RolloutChunk for `role`
-                while True:
+                # Pull `chunks_per_update` non-stale RolloutChunks for `role` into one high-SNR step
+                fresh_chunks = []
+                while len(fresh_chunks) < self.chunks_per_update:
                     chunk = tr.pool.get_chunk() if tr.pool is not None else tr.worker.collect_chunk()
-                    in_warmup = (role == "main") and (main_upd < critic_warmup_updates)
-                    res = tr.engine.learn_from_chunk(
-                        chunk,
-                        entropy_coef=cur_ent,
-                        in_critic_warmup=in_warmup,
-                    )
-                    self._record_chunk_outcomes(role, res["outcomes"])
-                    if not res["dropped"]:
-                        break
+                    if chunk is None:
+                        continue
+                    if tr.engine.is_chunk_stale(chunk):
+                        tr.engine.dropped_stale_chunks += 1
+                        self._record_chunk_outcomes(role, chunk.outcomes)
+                        continue
+                    fresh_chunks.append(chunk)
+                in_warmup = (role == "main") and (main_upd < critic_warmup_updates)
+                res = tr.engine.learn_from_chunks(
+                    fresh_chunks,
+                    entropy_coef=cur_ent,
+                    in_critic_warmup=in_warmup,
+                )
+                self._record_chunk_outcomes(role, res["outcomes"])
 
                 tr.updates_done += 1
                 tr.gen_updates += 1
@@ -2089,6 +2137,7 @@ class NashLeagueCoordinator:
                     "actor_loss": float(res["actor_loss"]),
                     "critic_loss": float(res["critic_loss"]),
                     "entropy": float(res["entropy"]),
+                    "kl_ref": float(res.get("kl_ref", 0.0)),
                     "rho_mean": float(res["rho_mean"]),
                     "rho_p10": float(res["rho_p10"]),
                     "approx_kl": float(res["approx_kl"]),
@@ -2133,10 +2182,11 @@ class NashLeagueCoordinator:
                         le = self.trackers["league_exploiter"]
                         le_wr = sum(le.rolling_scores) / max(len(le.rolling_scores), 1) if le.rolling_scores else 0.0
                         exp_info += f" LExp(g{le.gen_idx},u{le.gen_updates})={le_wr:.0%}"
+                    kl_s = f" KL={metrics['kl_ref']:.4f}" if self.kl_coef > 0.0 else ""
                     print(
                         f"[NashLeague upd {main_upd:4d}/{total_main_updates}] steps={tot_steps_all:7d} ({sps:5.0f} sps) "
                         f"MainElo={main_elo:6.1f} expl={nash_expl:+.2f}({hardest_opp}) | "
-                        f"H={metrics['entropy']:.2f} hold={metrics['hold_fire_rate']:.1%} wpn={metrics['wpn_per_fire']:.2f} "
+                        f"H={metrics['entropy']:.2f}{kl_s} hold={metrics['hold_fire_rate']:.1%} wpn={metrics['wpn_per_fire']:.2f} "
                         f"cov={metrics['cover_rate']:.0%} foc={metrics['focus_fire_rate']:.0%} tmm={metrics['mean_tmm']:.2f} "
                         f"rho={metrics['rho_mean']:.3f}(p10={metrics['rho_p10']:.3f},lag={int(metrics['policy_lag'])}) "
                         f"||w||={metrics['weight_norm']:.1f}{exp_info}",
@@ -2180,6 +2230,8 @@ class NashLeagueCoordinator:
                         max_rounds=self.max_rounds,
                         use_deployment=self.use_deployment,
                         force_mix=self.force_mix,
+                        skill_diversity=self.skill_diversity,
+                        paired_mirror=True,
                     )
                     metrics["eval_win_rate"] = ev["win_rate"]
                     metrics["eval_score_rate"] = ev["score_rate"]
@@ -2199,6 +2251,8 @@ class NashLeagueCoordinator:
                             max_rounds=self.max_rounds,
                             use_deployment=self.use_deployment,
                             force_mix=self.force_mix,
+                            skill_diversity=self.skill_diversity,
+                            paired_mirror=True,
                         )
                         metrics["eval_4v4_def"] = ev4["win_rate"]
                         extra_str += f" | [4v4-DEF={ev4['win_rate']:.1%}]"
@@ -2217,6 +2271,8 @@ class NashLeagueCoordinator:
                             max_rounds=self.max_rounds,
                             use_deployment=self.use_deployment,
                             force_mix=self.force_mix,
+                            skill_diversity=self.skill_diversity,
+                            paired_mirror=True,
                         )
                         metrics["eval_5v5_hard"] = ev5["win_rate"]
                         extra_str += f" | [5v5-HARD={ev5['win_rate']:.1%}]"
@@ -2334,11 +2390,18 @@ class NashLeagueCoordinator:
                         save_checkpoint_atomic(
                             latest_path, main_tr.engine.learner_agent, main_tr.engine.optimizer, meta=metrics
                         )
-                        if ev["win_rate"] >= best_win_rate:
-                            best_win_rate = ev["win_rate"]
+                        if tourn.get("is_full_tournament", False):
+                            if det_elo >= best_det_elo:
+                                best_det_elo = det_elo
+                                save_checkpoint_atomic(
+                                    self.checkpoint_path, main_tr.engine.learner_agent, main_tr.engine.optimizer, meta=metrics
+                                )
+                        elif ev["win_rate"] >= best_win_rate:
                             save_checkpoint_atomic(
                                 self.checkpoint_path, main_tr.engine.learner_agent, main_tr.engine.optimizer, meta=metrics
                             )
+                        if ev["win_rate"] >= best_win_rate:
+                            best_win_rate = ev["win_rate"]
                     self.save_league_state()
                     if self.dashboard_path is not None and self.league_dir is not None:
                         try:

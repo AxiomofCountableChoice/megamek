@@ -34,7 +34,7 @@ class ActionConditionedPointer(nn.Module):
     def __init__(
         self,
         hidden_dim: int = 128,
-        action_feature_dim: int = 18,
+        action_feature_dim: int = 21,
         num_heads: int = 4,
         num_decoder_layers: int = 2,
     ):
