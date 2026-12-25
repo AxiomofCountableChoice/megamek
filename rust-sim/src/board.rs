@@ -280,6 +280,61 @@ impl Board {
             mean_elev: self.mean_elev,
         }
     }
+
+    /// Horizontally stitch two map sheets (`west` on columns `0..west.width`, `east` on columns
+    /// `west.width..(west.width + east.width)`), matching MegaMek's `BoardUtilities.combine`.
+    /// Requires `west.height == east.height` and even `west.width` so odd-q hex column parity
+    /// on the east sheet is preserved bit-for-bit.
+    pub fn stitch_horizontal(
+        west: &Board,
+        east: &Board,
+        rot_west: bool,
+        rot_east: bool,
+    ) -> Result<Self, String> {
+        if west.height != east.height {
+            return Err(format!(
+                "Board::stitch_horizontal requires equal heights (got {} vs {})",
+                west.height, east.height
+            ));
+        }
+        if west.width == 0 || east.width == 0 || west.width % 2 != 0 {
+            return Err(format!(
+                "Board::stitch_horizontal requires positive even west.width (got {}, east={})",
+                west.width, east.width
+            ));
+        }
+        let w_src = if rot_west { west.rotated_180() } else { west.clone() };
+        let e_src = if rot_east { east.rotated_180() } else { east.clone() };
+
+        let ww = w_src.width as usize;
+        let ew = e_src.width as usize;
+        let h = w_src.height as usize;
+        let tot_w = ww + ew;
+        let mut hexes = vec![Hex::default(); tot_w * h];
+        let mut elev_sum = 0.0f64;
+
+        for y in 0..h {
+            for x in 0..ww {
+                let hx = w_src.hexes[y * ww + x];
+                elev_sum += hx.elev as f64;
+                hexes[y * tot_w + x] = hx;
+            }
+            for x in 0..ew {
+                let hx = e_src.hexes[y * ew + x];
+                elev_sum += hx.elev as f64;
+                hexes[y * tot_w + ww + x] = hx;
+            }
+        }
+
+        let mean_elev = (elev_sum / (hexes.len().max(1) as f64)) as f32;
+        Ok(Self {
+            width: tot_w as u16,
+            height: w_src.height,
+            hexes,
+            is_clean_v1: w_src.is_clean_v1 && e_src.is_clean_v1,
+            mean_elev,
+        })
+    }
 }
 
 fn extract_first_quoted(s: &str) -> Option<&str> {
@@ -609,5 +664,35 @@ mod tests {
     fn test_rotated_180_rejects_odd_width() {
         let b = Board::new_clear(15, 17);
         let _ = b.rotated_180();
+    }
+
+    #[test]
+    fn test_stitch_horizontal_exact_r180_and_odd_q_parity() {
+        let mut west = Board::new_clear(16, 17);
+        let mut east = Board::new_clear(16, 17);
+        west.get_mut(Coords::new(2, 4)).unwrap().elev = 2;
+        west.get_mut(Coords::new(15, 8)).unwrap().woods = 2;
+        east.get_mut(Coords::new(0, 8)).unwrap().elev = 3;
+        east.get_mut(Coords::new(5, 11)).unwrap().water = 2;
+        east.get_mut(Coords::new(5, 11)).unwrap().road = true;
+        east.get_mut(Coords::new(5, 11)).unwrap().road_exits = 0b000011;
+
+        let ab = Board::stitch_horizontal(&west, &east, false, false).unwrap();
+        assert_eq!((ab.width, ab.height), (32, 17));
+        assert!(ab.is_clean_v1);
+        assert_eq!(ab.get(Coords::new(2, 4)).unwrap().elev, 2);
+        assert_eq!(ab.get(Coords::new(15, 8)).unwrap().woods, 2);
+        assert_eq!(ab.get(Coords::new(16, 8)).unwrap().elev, 3);
+        assert_eq!(ab.get(Coords::new(21, 11)).unwrap().water, 2);
+
+        // Exact seam adjacency: col 15 (odd) NE neighbor is col 16 (even) at same row!
+        assert_eq!(coords_translate(Coords::new(15, 8), 1, 1), Coords::new(16, 8));
+        assert_eq!(coords_distance(Coords::new(15, 8), Coords::new(16, 8)), 1);
+
+        // R_180(stitch(A, B, false, false)) == stitch(B, A, true, true) bit-for-bit!
+        let ab_rot = ab.rotated_180();
+        let ba_flip = Board::stitch_horizontal(&east, &west, true, true).unwrap();
+        assert_eq!(ab_rot.hexes, ba_flip.hexes);
+        assert!((ab_rot.mean_elev - ba_flip.mean_elev).abs() < 1e-6);
     }
 }

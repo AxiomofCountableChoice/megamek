@@ -19,7 +19,31 @@ This workspace skill encodes the empirically verified engineering practices and 
   - Firing Phase branches as `SELECT_UNIT → {END_OR_HOLD_FIRE, DECLARE_FIRE} → valid non-empty TORSO_TWISTs → SELECT_PRIMARY_TARGET → canonical weapon slots` (`action.x: 18`, `global_context: 12`).
   - `DECLARE_FIRE` is emitted iff $\ge 1$ twist has $\ge 1$ ready weapon with `to_hit <= 12`, preventing Hold-Fire probability splitting across twists even at `beam_width=1`.
 
-## 2. Empirical Training Recipes & Guardrails
+## 2. Empirical Training Recipes & Centralized TOML Configs (`python-rl/configs/`)
+- **Centralized Hyperparameter Truth (`training/config.py` + `configs/*.toml`):** All canonical production hyperparameters (`gamma = 1.0`, `trace_lambda = 0.95`, `clip_rho = clip_c = 1.0`, `M_eff = chunks_per_update × num_envs × unroll_len = 2 × 96 × 32 = 6,144`, `envs_per_step = 4`, `map_pool = "full_plus_random"`, `stitch_prob = 0.5`, `max_gpu_temp = 54`, AlphaStar League v2 role mix + 5 archetype anchors + BC-reset Exploiters) live in 4 versioned stdlib-`tomllib` files under `python-rl/configs/`. Pass `--config <file.toml>` to `train_bc.py` or `train_rl.py`; any explicit CLI flag (e.g., `--device cpu`, `--dump-config`) overrides the TOML cleanly, and unknown keys raise `ValueError`.
+- **Canonical Track B2.1 Phase 2 Tabula Rasa Runbook (RTX 5090, `< 60°C` Thermal Guard):**
+  ```bash
+  # (Optional, already generated) Refresh procedural MegaMek map bank (300 clean maps in ~1.3s CPU)
+  java -cp "megamek/build/install/MegaMek/lib/*" megamek.client.bot.rl.MapBankGenerator \
+    --out python-rl/generated_maps --count-1sheet 150 --count-2sheet 150 --seed 20260401
+
+  # Stage 0: Coherent Single-Mode BC (full+procedural+stitched corpus, gamma=1.0 MC Critic)
+  python-rl/venv/bin/python3 python-rl/train_bc.py --config python-rl/configs/stage0_bc.toml
+
+  # Stage 1: High-SNR Pure-IMPALA PBRS Warmup (M_eff=6,144, gamma=1.0 exact zero-rent telescoping)
+  python-rl/venv/bin/python3 python-rl/train_rl.py --config python-rl/configs/stage1_pbrs.toml
+
+  # Stage 1B: Pure-Sparse High-SNR Push (bv=kill=psi=0, gamma=1.0)
+  python-rl/venv/bin/python3 python-rl/train_rl.py --config python-rl/configs/stage1b_sparse.toml
+
+  # Stage 2: AlphaStar League v2 (BC-reset Exploiters w/ f_var + PBRS warmup, 5 archetype anchors, 96m/32m clone-free tournaments)
+  python-rl/venv/bin/python3 python-rl/train_rl.py --config python-rl/configs/stage2_league_v2.toml \
+    --render-dashboard python-rl/model_objects/league_d256_ca_b21/dashboard.html
+
+  # Post-Training Diagnostics: Stratified 5-Archetype Critic Calibration & Held-Out Maps
+  python-rl/venv/bin/python3 python-rl/eval_critic_calibration.py \
+    --ckpt python-rl/model_objects/rl_d256_ca_b21_nash.pt --map-size 2sheet_heldout --matches 32 --team-size 5
+  ```
 
 ### Stage 0 — Behavioral Cloning (`python-rl/train_bc.py`)
 - **Pure Teacher-Forcing CE + Scalar MC Critic MSE (Coherent Single-Mode Teacher):** Use balanced `1v1..5v5` trajectories from `rust-sim` with **`--bot-profile princess`** (the single coherent `DEFAULT` policy) during Stage 0 BC — NOT `princess_varied`, because imitating contradictory unobserved personalities inflates irreducible Bayes entropy. Then switch to **`--bot-profile princess_varied`** (`3/8 DEFAULT` + `2/8 HARD_TACTICAL` + `3/8` specialists) for Stage 1/2 RL.

@@ -346,7 +346,7 @@ impl BattleTechEnv {
 
 struct EnvWorker {
     worker_idx: usize,
-    board_idx: usize,
+    cur_board: Arc<(Board, String, CachedBoardGraph)>,
     team0_indices: Vec<usize>,
     team1_indices: Vec<usize>,
     rng: FastRng,
@@ -361,8 +361,8 @@ struct EnvWorker {
     cur_from_psi: bool,
     /// Whether the most recently completed episode on the last step originated from `psi_pool`
     last_done_from_psi: bool,
-    /// In-memory mid-game PSI snapshot ring buffer `(board_idx, GameState)`
-    psi_pool: Vec<(usize, GameState)>,
+    /// In-memory mid-game PSI snapshot ring buffer `(cur_board, GameState)`
+    psi_pool: Vec<(Arc<(Board, String, CachedBoardGraph)>, GameState)>,
     psi_cursor: usize,
 }
 
@@ -384,47 +384,88 @@ pub struct VecBattleTechEnv {
     force_mix: String,
     skill_diversity: bool,
     paired_mirror: bool,
+    stitch_prob: f32,
     base_seed: u64,
     workers: Vec<EnvWorker>,
 }
 
 impl VecBattleTechEnv {
-    /// Scale-aware board selector: when both 1-sheet (`W<=20 && H<=20`) and 2-sheet (`W>20 || H>20`)
-    /// boards are loaded, naturally pairs `1v1..2v2` onto 1-sheet (`16x17`), `3v3` 50/50 across both,
-    /// and `4v4+` `65%` onto standard 2-sheet (`32x17`) + `35%` onto 1-sheet (`16x17`).
-    fn pick_scale_aware_board(
+    /// Scale-aware board selector with optional on-the-fly tabletop 2-sheet horizontal stitching
+    /// (`Board::stitch_horizontal`, mirroring MegaMek's `BoardUtilities.combine`).
+    /// Pairs `1v1..2v2` onto 1-sheet (`16x17`), `3v3` 50/50 across 1-sheet & 2-sheet (`32x17`),
+    /// and `4v4+` `65%` onto 2-sheet + `35%` onto 1-sheet.
+    fn pick_or_stitch_board(
         boards: &[Arc<(Board, String, CachedBoardGraph)>],
         ts: usize,
+        stitch_prob: f32,
         rng: &mut FastRng,
-    ) -> usize {
+    ) -> Arc<(Board, String, CachedBoardGraph)> {
         if boards.len() <= 1 {
-            return 0;
+            return Arc::clone(&boards[0]);
         }
         let mut small_idxs = Vec::new();
+        let mut sheet16_idxs = Vec::new();
         let mut large_idxs = Vec::new();
         for (i, b) in boards.iter().enumerate() {
             if b.0.width > 20 || b.0.height > 20 {
                 large_idxs.push(i);
             } else {
                 small_idxs.push(i);
+                // Only use canonical un-rotated 16x17 sheets as stitch sources (rotations applied explicitly)
+                if b.0.width == 16 && b.0.height == 17 && !b.1.ends_with("#r180") {
+                    sheet16_idxs.push(i);
+                }
             }
         }
-        if small_idxs.is_empty() || large_idxs.is_empty() {
-            return rng.random_int(boards.len() as u32) as usize;
+        let can_stitch = stitch_prob > 0.0 && sheet16_idxs.len() >= 2;
+        let has_large = !large_idxs.is_empty() || can_stitch;
+        let want_large = if small_idxs.is_empty() {
+            true
+        } else if !has_large {
+            false
+        } else {
+            let large_pct: u32 = if ts <= 2 {
+                0
+            } else if ts == 3 {
+                50
+            } else {
+                65
+            };
+            rng.random_int(100) < large_pct
+        };
+
+        if want_large {
+            let do_stitch = can_stitch
+                && (large_idxs.is_empty()
+                    || (rng.random_int(10_000) as f32 / 10_000.0) < stitch_prob);
+            if do_stitch {
+                let ia = sheet16_idxs[rng.random_int(sheet16_idxs.len() as u32) as usize];
+                let ib = sheet16_idxs[rng.random_int(sheet16_idxs.len() as u32) as usize];
+                let rot_w = rng.random_int(2) == 1;
+                let rot_e = rng.random_int(2) == 1;
+                if let Ok(stitched) =
+                    Board::stitch_horizontal(&boards[ia].0, &boards[ib].0, rot_w, rot_e)
+                {
+                    let cg = CachedBoardGraph::from_board(&stitched);
+                    let name = format!(
+                        "stitched:{}{}||{}",
+                        boards[ia].1,
+                        if rot_w { "#r180" } else { "" },
+                        if rot_e {
+                            format!("{}#r180", boards[ib].1)
+                        } else {
+                            boards[ib].1.clone()
+                        }
+                    );
+                    return Arc::new((stitched, name, cg));
+                }
+            }
+            let pick = large_idxs[rng.random_int(large_idxs.len() as u32) as usize];
+            return Arc::clone(&boards[pick]);
         }
-        let large_pct: u32 = if ts <= 2 {
-            0
-        } else if ts == 3 {
-            50
-        } else {
-            65
-        };
-        let pool = if rng.random_int(100) < large_pct {
-            &large_idxs
-        } else {
-            &small_idxs
-        };
-        pool[rng.random_int(pool.len() as u32) as usize]
+
+        let pick = small_idxs[rng.random_int(small_idxs.len() as u32) as usize];
+        Arc::clone(&boards[pick])
     }
 
     /// Sample a pair of fair, BV-balanced forces of size `ts`.
@@ -940,6 +981,7 @@ impl VecBattleTechEnv {
         force_mix: &str,
         skill_diversity: bool,
         paired_mirror: bool,
+        stitch_prob: f32,
         base_seed: u64,
     ) {
         let use_psi = !paired_mirror
@@ -948,23 +990,21 @@ impl VecBattleTechEnv {
             && (worker.rng.random_int(10_000) as f32 / 10_000.0) < psi_prob;
 
         if use_psi {
-            worker.bot_personality = match bot_profile {
-                BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
-                BotProfile::PrincessVaried => PrincessPersonality::sample_varied(&mut worker.rng),
-                _ => PrincessPersonality::default_balanced(),
-            };
+            worker.bot_personality = bot_profile.personality(&mut worker.rng);
             let pick = worker.rng.random_int(worker.psi_pool.len() as u32) as usize;
-            let (bi, snap) = &worker.psi_pool[pick];
-            worker.board_idx = *bi;
+            let (b_arc, snap) = &worker.psi_pool[pick];
+            worker.cur_board = Arc::clone(b_arc);
             worker.state = snap.clone();
             worker.cur_from_psi = true;
             worker.state.bv_weight = bv_weight;
             worker.state.kill_weight = kill_weight;
             worker.state.shaping_gamma = shaping_gamma;
             worker.state.prev_potential = worker.state.shaping_potential();
-            let b_arc = &boards[*bi];
-            let (g, t) =
-                build_graph_and_action_tree(&worker.state, &b_arc.2, worker.state.active_player);
+            let (g, t) = build_graph_and_action_tree(
+                &worker.state,
+                &worker.cur_board.2,
+                worker.state.active_player,
+            );
             worker.cur_graph = g;
             worker.cur_tree = t;
             return;
@@ -977,11 +1017,7 @@ impl VecBattleTechEnv {
         };
         let setup_rng: &mut FastRng = pair_rng_opt.as_mut().unwrap_or(&mut worker.rng);
 
-        worker.bot_personality = match bot_profile {
-            BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
-            BotProfile::PrincessVaried => PrincessPersonality::sample_varied(setup_rng),
-            _ => PrincessPersonality::default_balanced(),
-        };
+        worker.bot_personality = bot_profile.personality(setup_rng);
 
         worker.cur_from_psi = false;
         let ts = if paired_mirror {
@@ -989,8 +1025,8 @@ impl VecBattleTechEnv {
         } else {
             team_sizes[setup_rng.random_int(team_sizes.len() as u32) as usize]
         };
-        let bi = Self::pick_scale_aware_board(boards, ts, setup_rng);
-        worker.board_idx = bi;
+        let b_arc = Self::pick_or_stitch_board(boards, ts, stitch_prob, setup_rng);
+        worker.cur_board = b_arc;
         let (t0_idx, t1_idx, sk0, sk1) = Self::sample_balanced_lances_with_skills(
             mechs,
             ts,
@@ -1008,15 +1044,14 @@ impl VecBattleTechEnv {
             .iter()
             .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
             .collect();
-        let b_arc = &boards[bi];
-        let ep_max_rounds = if b_arc.0.width > 20 || b_arc.0.height > 20 {
+        let ep_max_rounds = if worker.cur_board.0.width > 20 || worker.cur_board.0.height > 20 {
             max_rounds.max(45)
         } else {
             max_rounds
         };
         worker.state = GameState::new_combined_skirmish(
-            b_arc.0.clone(),
-            b_arc.1.clone(),
+            worker.cur_board.0.clone(),
+            worker.cur_board.1.clone(),
             &t0,
             &t1,
             ep_max_rounds,
@@ -1031,8 +1066,11 @@ impl VecBattleTechEnv {
         worker.state.kill_weight = kill_weight;
         worker.state.shaping_gamma = shaping_gamma;
         worker.state.prev_potential = worker.state.shaping_potential();
-        let (g, t) =
-            build_graph_and_action_tree(&worker.state, &b_arc.2, worker.state.active_player);
+        let (g, t) = build_graph_and_action_tree(
+            &worker.state,
+            &worker.cur_board.2,
+            worker.state.active_player,
+        );
         worker.cur_graph = g;
         worker.cur_tree = t;
     }
@@ -1049,7 +1087,7 @@ impl VecBattleTechEnv {
             if (r0 - r1).abs() > 0.30 || r0 < 0.25 || r1 < 0.25 {
                 return;
             }
-            let entry = (worker.board_idx, worker.state.clone());
+            let entry = (Arc::clone(&worker.cur_board), worker.state.clone());
             if worker.psi_pool.len() < psi_max_pool {
                 worker.psi_pool.push(entry);
             } else {
@@ -1064,7 +1102,6 @@ impl VecBattleTechEnv {
     /// is `policy_side`'s turn again (or the game ends). Returns accumulated policy-side reward.
     fn advance_bot_turns(
         worker: &mut EnvWorker,
-        boards: &[Arc<(Board, String, CachedBoardGraph)>],
         policy_side: u8,
         bot_temperature: f32,
         bot_profile: BotProfile,
@@ -1084,10 +1121,9 @@ impl VecBattleTechEnv {
             let out = worker.state.apply_macro_action(act, &mut worker.rng)?;
             accum_r += out.rewards[policy_side as usize];
             if !worker.state.done {
-                let b_arc = &boards[worker.board_idx];
                 let (g, t) = build_graph_and_action_tree(
                     &worker.state,
-                    &b_arc.2,
+                    &worker.cur_board.2,
                     worker.state.active_player,
                 );
                 worker.cur_graph = g;
@@ -1102,7 +1138,7 @@ impl VecBattleTechEnv {
 #[pymethods]
 impl VecBattleTechEnv {
     #[new]
-    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false, paired_mirror=false))]
+    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false, paired_mirror=false, stitch_prob=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         num_envs: usize,
@@ -1116,6 +1152,7 @@ impl VecBattleTechEnv {
         force_mix: &str,
         skill_diversity: bool,
         paired_mirror: bool,
+        stitch_prob: f32,
     ) -> PyResult<Self> {
         if num_envs == 0 || mech_paths.is_empty() {
             return Err(PyValueError::new_err(
@@ -1163,6 +1200,7 @@ impl VecBattleTechEnv {
             mechs.push(Arc::new((tpl, mp, bv)));
         }
 
+        let stitch_p = stitch_prob.clamp(0.0, 1.0);
         let fm_owned = force_mix.to_string();
         let workers: Vec<EnvWorker> = (0..num_envs)
             .into_par_iter()
@@ -1181,7 +1219,7 @@ impl VecBattleTechEnv {
                 } else {
                     resolved_sizes[i % resolved_sizes.len()]
                 };
-                let bi = Self::pick_scale_aware_board(&boards, ts, setup_rng);
+                let b_arc = Self::pick_or_stitch_board(&boards, ts, stitch_p, setup_rng);
                 let (t0_idx, t1_idx, sk0, sk1) = Self::sample_balanced_lances_with_skills(
                     &mechs,
                     ts,
@@ -1197,7 +1235,6 @@ impl VecBattleTechEnv {
                     .iter()
                     .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
                     .collect();
-                let b_arc = &boards[bi];
                 let ep_max_rounds = if b_arc.0.width > 20 || b_arc.0.height > 20 {
                     max_rounds.max(45)
                 } else {
@@ -1220,7 +1257,7 @@ impl VecBattleTechEnv {
                     build_graph_and_action_tree(&state, &b_arc.2, state.active_player);
                 EnvWorker {
                     worker_idx: i,
-                    board_idx: bi,
+                    cur_board: b_arc,
                     team0_indices: t0_idx,
                     team1_indices: t1_idx,
                     rng,
@@ -1254,6 +1291,7 @@ impl VecBattleTechEnv {
             force_mix: fm_owned,
             skill_diversity,
             paired_mirror,
+            stitch_prob: stitch_p,
             base_seed: seed,
             workers,
         })
@@ -1331,11 +1369,7 @@ impl VecBattleTechEnv {
     fn set_bot_profile(&mut self, profile: &str) -> PyResult<()> {
         self.bot_profile = BotProfile::parse_str(profile).map_err(PyValueError::new_err)?;
         for w in &mut self.workers {
-            w.bot_personality = match self.bot_profile {
-                BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
-                BotProfile::PrincessVaried => PrincessPersonality::sample_varied(&mut w.rng),
-                _ => PrincessPersonality::default_balanced(),
-            };
+            w.bot_personality = self.bot_profile.personality(&mut w.rng);
         }
         Ok(())
     }
@@ -1358,6 +1392,7 @@ impl VecBattleTechEnv {
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
         let paired_m = self.paired_mirror;
+        let stitch_p = self.stitch_prob;
         let b_seed = self.base_seed;
         py.allow_threads(|| {
             self.workers.par_iter_mut().for_each(|w| {
@@ -1365,7 +1400,7 @@ impl VecBattleTechEnv {
                 Self::reset_worker(
                     w, boards, mechs, team_sizes, max_rounds, bv_weight, kill_weight,
                     shaping_gamma, psi_prob, bot_profile, use_dep, force_mix, skill_div,
-                    paired_m, b_seed,
+                    paired_m, stitch_p, b_seed,
                 );
                 w.last_policy_phi = w.state.shaping_potential();
             });
@@ -1401,10 +1436,10 @@ impl VecBattleTechEnv {
             self.workers
                 .par_iter_mut()
                 .map(|w| {
-                    let pers = match prof {
-                        BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
-                        BotProfile::PrincessVaried => w.bot_personality,
-                        _ => PrincessPersonality::default_balanced(),
+                    let pers = if prof == BotProfile::PrincessVaried {
+                        w.bot_personality
+                    } else {
+                        prof.personality(&mut w.rng)
                     };
                     choose_bot_action_path_with_personality(
                         &w.state,
@@ -1448,6 +1483,7 @@ impl VecBattleTechEnv {
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
         let paired_m = self.paired_mirror;
+        let stitch_p = self.stitch_prob;
         let b_seed = self.base_seed;
 
         let res: Vec<Result<(), String>> = py.allow_threads(|| {
@@ -1461,9 +1497,9 @@ impl VecBattleTechEnv {
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
                             kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                            skill_div, paired_m, b_seed,
+                            skill_div, paired_m, stitch_p, b_seed,
                         );
-                        Self::advance_bot_turns(w, boards, pside, bot_temperature, bot_profile)?;
+                        Self::advance_bot_turns(w, pside, bot_temperature, bot_profile)?;
                         if !w.state.done {
                             w.last_policy_phi = sign * w.state.shaping_potential();
                             break;
@@ -1524,6 +1560,7 @@ impl VecBattleTechEnv {
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
         let paired_m = self.paired_mirror;
+        let stitch_p = self.stitch_prob;
         let b_seed = self.base_seed;
 
         let step_results: Vec<Result<(f32, bool, Option<u8>), String>> = py.allow_threads(|| {
@@ -1541,10 +1578,9 @@ impl VecBattleTechEnv {
 
                     if !done {
                         Self::maybe_store_psi(w, psi_max_pool);
-                        let b_arc = &boards[w.board_idx];
                         let (g, t) = build_graph_and_action_tree(
                             &w.state,
-                            &b_arc.2,
+                            &w.cur_board.2,
                             w.state.active_player,
                         );
                         w.cur_graph = g;
@@ -1553,7 +1589,6 @@ impl VecBattleTechEnv {
                         // Advance all intervening bot opponent turns inside rayon
                         let _ = Self::advance_bot_turns(
                             w,
-                            boards,
                             pside,
                             bot_temperature,
                             bot_profile,
@@ -1576,11 +1611,10 @@ impl VecBattleTechEnv {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
                                 kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                                skill_div, paired_m, b_seed,
+                                skill_div, paired_m, stitch_p, b_seed,
                             );
                             Self::advance_bot_turns(
                                 w,
-                                boards,
                                 pside,
                                 bot_temperature,
                                 bot_profile,
@@ -1651,6 +1685,7 @@ impl VecBattleTechEnv {
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
         let paired_m = self.paired_mirror;
+        let stitch_p = self.stitch_prob;
         let b_seed = self.base_seed;
 
         let step_results: Vec<Result<([f32; 2], bool, Option<u8>), String>> = py.allow_threads(|| {
@@ -1671,15 +1706,17 @@ impl VecBattleTechEnv {
                         Self::reset_worker(
                             w, boards, mechs, team_sizes, max_rounds, bv_weight,
                             kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                            skill_div, paired_m, b_seed,
+                            skill_div, paired_m, stitch_p, b_seed,
                         );
                         w.last_policy_phi = w.state.shaping_potential();
                     } else {
                         w.last_done_from_psi = false;
                         Self::maybe_store_psi(w, psi_max_pool);
-                        let b_arc = &boards[w.board_idx];
-                        let (g, t) =
-                            build_graph_and_action_tree(&w.state, &b_arc.2, w.state.active_player);
+                        let (g, t) = build_graph_and_action_tree(
+                            &w.state,
+                            &w.cur_board.2,
+                            w.state.active_player,
+                        );
                         w.cur_graph = g;
                         w.cur_tree = t;
                     }
@@ -1726,6 +1763,7 @@ impl VecBattleTechEnv {
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
         let paired_m = self.paired_mirror;
+        let stitch_p = self.stitch_prob;
         let b_seed = self.base_seed;
         let total_eps: usize = py.allow_threads(|| {
             self.workers
@@ -1742,13 +1780,12 @@ impl VecBattleTechEnv {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
                                 kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                                skill_div, paired_m, b_seed,
+                                skill_div, paired_m, stitch_p, b_seed,
                             );
                         } else {
-                            let b_arc = &boards[w.board_idx];
                             let (g, t) = build_graph_and_action_tree(
                                 &w.state,
-                                &b_arc.2,
+                                &w.cur_board.2,
                                 w.state.active_player,
                             );
                             w.cur_graph = g;
@@ -1783,6 +1820,7 @@ impl VecBattleTechEnv {
         let force_mix = self.force_mix.as_str();
         let skill_div = self.skill_diversity;
         let paired_m = self.paired_mirror;
+        let stitch_p = self.stitch_prob;
         let b_seed = self.base_seed;
         let total_eps: usize = py.allow_threads(|| {
             self.workers
@@ -1806,13 +1844,12 @@ impl VecBattleTechEnv {
                             Self::reset_worker(
                                 w, boards, mechs, team_sizes, max_rounds, bv_weight,
                                 kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                                skill_div, paired_m, b_seed,
+                                skill_div, paired_m, stitch_p, b_seed,
                             );
                         } else {
-                            let b_arc = &boards[w.board_idx];
                             let (g, t) = build_graph_and_action_tree(
                                 &w.state,
-                                &b_arc.2,
+                                &w.cur_board.2,
                                 w.state.active_player,
                             );
                             w.cur_graph = g;
@@ -3128,11 +3165,18 @@ fn extract_obs_from_parity_json<'py>(
     pack_observation(py, &state, &graph, &tree)
 }
 
+#[pyfunction]
+fn inspect_clean_board(board_path: &str) -> PyResult<(u16, u16, bool)> {
+    let b = Board::from_file(board_path).map_err(PyValueError::new_err)?;
+    Ok((b.width, b.height, b.is_clean_v1))
+}
+
 #[pymodule]
 pub fn rust_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BattleTechEnv>()?;
     m.add_class::<VecBattleTechEnv>()?;
     m.add_function(wrap_pyfunction!(schema_version, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_clean_board, m)?)?;
     m.add_function(wrap_pyfunction!(parse_mtf_json, m)?)?;
     m.add_function(wrap_pyfunction!(parse_unit_json, m)?)?;
     m.add_function(wrap_pyfunction!(parse_board_json, m)?)?;

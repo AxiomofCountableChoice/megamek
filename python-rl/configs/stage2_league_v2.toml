@@ -1,0 +1,103 @@
+name = "stage2_league_v2_b21"
+description = "Stage 2 AlphaStar-Principled 3-Role Nash Self-Play League v2 (M_eff=6,144, gamma=1.0, BC-reset Exploiters w/ f_var + self-mirror + PBRS warmup, 5 archetype Rust anchors, 96m/32m clone-free tournaments)."
+
+[model]
+hidden_dim = 256
+num_latent_queries = 48
+hgt_stages = "4,2"
+num_heads = 4
+num_val_queries = 4
+use_move_unit_cross_attn = true
+
+[env]
+backend = "rust"
+preset = "combined_arms"
+map_size = "mixed"
+map_pool = "full_plus_random"
+stitch_prob = 0.5
+team_size = 4
+team_sizes = "2,3,4,5"
+max_rounds = 30
+use_deployment = true
+force_mix = "combined_arms"
+skill_diversity = true
+paired_mirror_train = true
+bot_profile = "princess_varied"
+psi_prob = 0.0
+
+[vtrace]
+gamma = 1.0
+trace_lambda = 0.95
+clip_rho_threshold = 1.0
+clip_c_threshold = 1.0
+critic_coef = 1.0
+entropy_coef = 0.0002
+entropy_coef_final = 0.0001
+kl_coef = 0.010
+exploiter_kl_coef = 0.002
+ref_ema_alpha = 0.08
+exploiter_ref_ema_alpha = 0.15
+normalize_adv = true
+bv_init = 0.0
+bv_final = 0.0
+kill_init = 0.0
+kill_final = 0.0
+
+[batch]
+unroll_len = 32
+num_envs = 96
+chunks_per_update = 2
+envs_per_step = 4
+batch_size = 128
+accum_chunks = true
+max_lag = 1
+num_actors = 1
+
+[optim]
+lr = 1.0e-4
+exploiter_lr = 1.4e-4
+critic_lr_mult = 2.5
+max_grad_norm = 1.0
+weight_decay = 1.0e-4
+const_lr = false
+critic_warmup_updates = 0
+
+[league]
+stage = "league"
+league_updates = 120
+league_mode = "nash"
+league_roles = "main,main_exploiter,league_exploiter"
+role_weights = "main=2,main_exploiter=1,league_exploiter=1"
+mirror_prob = 0.15
+anchor_prob = 0.25
+exploiter_focus_prob = 0.15
+exploiter_mirror_prob = 0.15
+exploiter_pbrs_warmup_updates = 15
+exploiter_pbrs_bv = 0.08
+exploiter_pbrs_kill = 0.25
+use_archetype_anchors = true
+include_legacy_anchor = false
+snapshot_every = 12
+min_exploiter_updates = 24
+max_exploiter_updates = 60
+rolling_window = 64
+main_exploiter_threshold = 0.60
+league_exploiter_threshold = 0.65
+online_payoff_decay = 0.98
+eval_every = 20
+eval_matches = 96
+tournament_matches = 32
+crossplay_matches = 32
+tournament_top_k = 5
+eval_5v5 = true
+
+[paths]
+load = "python-rl/model_objects/rl_d256_ca_b21_stage1b.pt"
+exploiter_prior = "python-rl/model_objects/bc_d256_ca_b21.pt"
+checkpoint = "python-rl/model_objects/rl_d256_ca_b21_nash.pt"
+league_dir = "python-rl/model_objects/league_d256_ca_b21"
+
+[thermal]
+max_gpu_temp = 54
+device = "auto"
+seed = 303

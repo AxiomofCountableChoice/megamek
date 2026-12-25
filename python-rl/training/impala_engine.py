@@ -1235,6 +1235,7 @@ def build_impala_optimizer(
     tag: str = "IMPALA",
     input_proj_lr_mult: float = 1.0,
     critic_lr_mult: float = 2.5,
+    weight_decay: float = 1e-4,
 ) -> torch.optim.AdamW:
     critic_param_ids = {id(p) for p in agent.critic.parameters()}
     critic_params = list(agent.critic.parameters())
@@ -1263,7 +1264,7 @@ def build_impala_optimizer(
             {"params": base_params, "lr": lr},
             {"params": critic_params, "lr": lr * c_mult},
         ]
-    optimizer = torch.optim.AdamW(groups, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(groups, weight_decay=float(weight_decay))
     if resume_opt_state is not None:
         try:
             optimizer.load_state_dict(resume_opt_state)
@@ -1298,7 +1299,7 @@ class ImpalaEngine:
         device: torch.device,
         lr: float = 1.0e-4,
         max_lag: int = 1,
-        gamma: float = 0.996,
+        gamma: float = 1.0,
         trace_lambda: float = 0.95,
         clip_rho_threshold: float = 1.0,
         clip_c_threshold: float = 1.0,
@@ -1309,6 +1310,7 @@ class ImpalaEngine:
         microbatch_size: int = 128,
         accum_chunks: bool = True,
         max_grad_norm: float = 1.0,
+        weight_decay: float = 1e-4,
         resume_opt_state: Optional[Dict[str, Any]] = None,
         shared_infer_lock: Optional[threading.Lock] = None,
         role_name: str = "main",
@@ -1337,6 +1339,7 @@ class ImpalaEngine:
         self.microbatch_size = int(microbatch_size)
         self.accum_chunks = bool(accum_chunks)
         self.max_grad_norm = float(max_grad_norm)
+        self.weight_decay = float(weight_decay)
         self.role_name = str(role_name)
         self.rng = random.Random(seed)
         self.input_proj_lr_mult = float(input_proj_lr_mult)
@@ -1349,6 +1352,7 @@ class ImpalaEngine:
             tag=role_name,
             input_proj_lr_mult=self.input_proj_lr_mult,
             critic_lr_mult=self.critic_lr_mult,
+            weight_decay=self.weight_decay,
         )
         self.policy_version: int = 0
         self.dropped_stale_chunks: int = 0
@@ -1404,6 +1408,7 @@ class ImpalaEngine:
             resume_opt_state=None,
             tag=self.role_name,
             critic_lr_mult=self.critic_lr_mult,
+            weight_decay=self.weight_decay,
         )
         self.policy_version += 1
         self.replica.sync_from_learner(self.learner_agent, self.policy_version)

@@ -45,8 +45,15 @@ pub enum BotProfile {
     /// Disciplined harder Princess profile mirroring MegaMek's `DEFAULT_HARD` / `HARD_UTILITY`
     /// (higher TMM, strict anti-crowding, cover discipline, concentrated focus fire, flanking).
     HardTactical,
+    /// Relentless short-range high-TMM rush & wolfpack focus-fire profile mirroring MegaMek's
+    /// `AGGRESSIVE_SWARM` (actively punishes stationary low-TMM woods-camping).
+    AggressiveSwarm,
+    /// High-TMM rear-arc flanking & anti-crowding specialist mirroring MegaMek's `RUTHLESS`.
+    RuthlessFlanker,
+    /// Long-range cover/elevation standoff specialist mirroring MegaMek's `CAUTIOUS_SNIPER`.
+    CautiousSniper,
     /// Per-episode varied Princess personalities mirroring MegaMek's BehaviorSettings presets
-    /// (`3/8 DEFAULT`, `2/8 HARD_TACTICAL`, `3/8` rotated specialists + continuous jitter).
+    /// across all archetypes + mild continuous jitter.
     PrincessVaried,
     /// Original Phase-3 per-unit 2-pass heuristic (kept fixed for historical benchmarking).
     Legacy,
@@ -55,12 +62,16 @@ pub enum BotProfile {
 impl BotProfile {
     pub fn parse_str(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
-            "princess" | "v2" | "default" => Ok(Self::Princess),
+            "princess" | "v2" | "default" | "princess_default" => Ok(Self::Princess),
             "hard_tactical" | "hard" | "default_hard" | "hard_utility" => Ok(Self::HardTactical),
+            "aggressive_swarm" | "swarm" | "berserk" | "aggressive" => Ok(Self::AggressiveSwarm),
+            "ruthless_flanker" | "ruthless" | "flanker" => Ok(Self::RuthlessFlanker),
+            "cautious_sniper" | "sniper" | "cautious" => Ok(Self::CautiousSniper),
             "princess_varied" | "varied" | "princess-varied" => Ok(Self::PrincessVaried),
             "legacy" | "v1" | "phase3" => Ok(Self::Legacy),
             other => Err(format!(
-                "Unknown bot profile '{other}'; expected 'princess', 'hard_tactical', 'princess_varied', or 'legacy'"
+                "Unknown bot profile '{other}'; expected 'princess', 'hard_tactical', \
+                 'aggressive_swarm', 'ruthless_flanker', 'cautious_sniper', 'princess_varied', or 'legacy'"
             )),
         }
     }
@@ -69,8 +80,28 @@ impl BotProfile {
         match self {
             Self::Princess => "princess",
             Self::HardTactical => "hard_tactical",
+            Self::AggressiveSwarm => "aggressive_swarm",
+            Self::RuthlessFlanker => "ruthless_flanker",
+            Self::CautiousSniper => "cautious_sniper",
             Self::PrincessVaried => "princess_varied",
             Self::Legacy => "legacy",
+        }
+    }
+
+    #[inline]
+    pub const fn uses_princess_logic(self) -> bool {
+        !matches!(self, Self::Legacy)
+    }
+
+    #[inline]
+    pub fn personality(self, rng: &mut impl RngSource) -> PrincessPersonality {
+        match self {
+            Self::HardTactical => PrincessPersonality::hard_tactical(),
+            Self::AggressiveSwarm => PrincessPersonality::aggressive_swarm(),
+            Self::RuthlessFlanker => PrincessPersonality::ruthless(),
+            Self::CautiousSniper => PrincessPersonality::cautious_sniper(),
+            Self::PrincessVaried => PrincessPersonality::sample_varied(rng),
+            Self::Princess | Self::Legacy => PrincessPersonality::default_balanced(),
         }
     }
 }
@@ -200,6 +231,24 @@ impl PrincessPersonality {
         }
     }
 
+    /// MegaMek `AGGRESSIVE_SWARM`: relentless high-TMM rush, wolfpack focus fire, and close-range
+    /// flanking/kick pressure specifically engineered to punish stationary low-TMM woods-camping.
+    pub const fn aggressive_swarm() -> Self {
+        Self {
+            tmm_weight: 1.55,
+            cover_weight: 0.45,
+            fall_shame: 5.5,
+            herd_weight: 1.45,
+            anti_crowd_weight: 1.10,
+            bravery_scale: 2.35,
+            self_pres_scale: 0.35,
+            aggression_scale: 3.10,
+            range_bias: -4.0,
+            focus_fire_mult: 1.55,
+            heat_tolerance: 0.68,
+        }
+    }
+
     /// Disciplined harder Princess profile mirroring MegaMek `DEFAULT_HARD` / `HARD_UTILITY`
     /// (`agg=6, pres=6, fall=6, herd=6, brav=7, anti=2, tmm=4`, strong focus fire & flanking).
     pub const fn hard_tactical() -> Self {
@@ -218,19 +267,18 @@ impl PrincessPersonality {
         }
     }
 
-    /// Sample one of the authentic Princess archetypes with `3/8 DEFAULT + 2/8 HARD_TACTICAL + 3/8`
-    /// rotated specialists + mild ±15% continuous jitter.
+    /// Sample across authentic Princess archetypes with strong rush/flank representation
+    /// (`4/16 DEFAULT`, `4/16 HARD_TACTICAL`, `3/16 AGGRESSIVE_SWARM`, `2/16 RUTHLESS`,
+    /// `1/16 PIRATE`, `1/16 COHESIVE_LANCE`, `1/16 CAUTIOUS_SNIPER`) + mild ±15% continuous jitter.
     pub fn sample_varied(rng: &mut impl RngSource) -> Self {
-        let base = match rng.random_int(8) {
-            0 | 1 | 2 => Self::default_balanced(),
-            3 | 4 => Self::hard_tactical(),
-            _ => match rng.random_int(5) {
-                0 => Self::ruthless(),
-                1 => Self::berserk(),
-                2 => Self::cautious_sniper(),
-                3 => Self::cohesive_lance(),
-                _ => Self::pirate(),
-            },
+        let base = match rng.random_int(16) {
+            0..=3 => Self::default_balanced(),
+            4..=7 => Self::hard_tactical(),
+            8..=10 => Self::aggressive_swarm(),
+            11..=12 => Self::ruthless(),
+            13 => Self::pirate(),
+            14 => Self::cohesive_lance(),
+            _ => Self::cautious_sniper(),
         };
         let mut jitter = || 0.85 + 0.30 * (rng.random_int(10_000) as f32 / 10_000.0);
         let j_focus = 0.92 + 0.16 * ((jitter() - 0.85) / 0.30);
@@ -484,11 +532,7 @@ pub fn choose_bot_action_path_with_profile(
     temperature: f32,
     profile: BotProfile,
 ) -> Vec<usize> {
-    let personality = match profile {
-        BotProfile::HardTactical => PrincessPersonality::hard_tactical(),
-        BotProfile::PrincessVaried => PrincessPersonality::sample_varied(rng),
-        _ => PrincessPersonality::default_balanced(),
-    };
+    let personality = profile.personality(rng);
     choose_bot_action_path_with_personality(state, tree, rng, temperature, profile, personality)
 }
 
@@ -505,26 +549,26 @@ pub fn choose_bot_action_path_with_personality(
     if tree.num_nodes == 0 {
         return Vec::new();
     }
-    let path = match (profile, state.phase) {
+    let path = match (profile.uses_princess_logic(), state.phase) {
         (_, Phase::Deployment) => {
             choose_deployment_path_princess(state, tree, rng, temperature, personality)
         }
-        (BotProfile::Princess | BotProfile::HardTactical | BotProfile::PrincessVaried, Phase::Movement) => {
+        (true, Phase::Movement) => {
             choose_movement_path_princess(state, tree, rng, temperature, personality)
         }
-        (BotProfile::Princess | BotProfile::HardTactical | BotProfile::PrincessVaried, Phase::Firing) => {
+        (true, Phase::Firing) => {
             choose_firing_path_princess(state, tree, rng, temperature, personality)
         }
-        (BotProfile::Princess | BotProfile::HardTactical | BotProfile::PrincessVaried, Phase::Physical) => {
+        (true, Phase::Physical) => {
             choose_physical_path(state, tree, rng, temperature, true)
         }
-        (BotProfile::Legacy, Phase::Movement) => {
+        (false, Phase::Movement) => {
             choose_movement_path_legacy(state, tree, rng, temperature)
         }
-        (BotProfile::Legacy, Phase::Firing) => {
+        (false, Phase::Firing) => {
             choose_firing_path_legacy(state, tree, rng, temperature)
         }
-        (BotProfile::Legacy, Phase::Physical) => {
+        (false, Phase::Physical) => {
             choose_physical_path(state, tree, rng, temperature, false)
         }
         _ => Vec::new(),
@@ -2488,6 +2532,74 @@ mod tests {
         assert!(
             schrek_fired_weapons > 0,
             "Expected Schrek PPC Carrier to evaluate & fire its PPCs with zero-heat vehicle budget"
+        );
+    }
+
+    #[test]
+    fn test_bot_archetype_profiles_parse_and_behave_distinctly() {
+        let all_names = [
+            "princess",
+            "hard_tactical",
+            "aggressive_swarm",
+            "ruthless_flanker",
+            "cautious_sniper",
+            "princess_varied",
+            "legacy",
+        ];
+        for name in all_names {
+            let p = BotProfile::parse_str(name).unwrap();
+            assert_eq!(p.as_str(), name);
+        }
+        // Verify AggressiveSwarm closes range more aggressively than CautiousSniper
+        let base = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mm-data/data/mekfiles/meks/3039u/"
+        );
+        let wvr_p = format!("{base}Wolverine WVR-6R.mtf");
+        if !std::path::Path::new(&wvr_p).exists() {
+            return;
+        }
+        let wvr = MechTemplate::from_file(&wvr_p).unwrap();
+        let board = Board::new_clear(32, 17);
+        let cached = CachedBoardGraph::from_board(&board);
+
+        let mean_dist_after_2_rounds = |prof: BotProfile| -> f32 {
+            let mut rng = FastRng::from_seed(4242);
+            let team = vec![(wvr.clone(), wvr_p.clone()), (wvr.clone(), wvr_p.clone())];
+            let mut state = GameState::new_skirmish(
+                board.clone(),
+                "clear32".to_string(),
+                &team,
+                &team,
+                10,
+                false,
+                &mut rng,
+            );
+            for _ in 0..32 {
+                if state.done || state.round > 2 {
+                    break;
+                }
+                let (_, tree) = build_graph_and_action_tree(&state, &cached, state.active_player);
+                let path = choose_bot_action_path_with_profile(&state, &tree, &mut rng, 0.0, prof);
+                let act = tree.decode_path(&path).unwrap();
+                state.apply_macro_action(act, &mut rng).unwrap();
+            }
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for u0 in state.units.iter().filter(|u| u.player == 0 && !u.destroyed) {
+                for u1 in state.units.iter().filter(|u| u.player == 1 && !u.destroyed) {
+                    sum += coords_distance(u0.pos, u1.pos) as f32;
+                    cnt += 1;
+                }
+            }
+            sum / cnt.max(1) as f32
+        };
+
+        let d_swarm = mean_dist_after_2_rounds(BotProfile::AggressiveSwarm);
+        let d_sniper = mean_dist_after_2_rounds(BotProfile::CautiousSniper);
+        assert!(
+            d_swarm < d_sniper,
+            "Expected AggressiveSwarm ({d_swarm:.2}) to close distance more aggressively than CautiousSniper ({d_sniper:.2})"
         );
     }
 }

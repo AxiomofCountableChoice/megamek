@@ -380,6 +380,7 @@ class RustSimBackend:
         force_mix: str = "uniform",
         skill_diversity: bool = False,
         paired_mirror: bool = False,
+        stitch_prob: float = 0.0,
     ) -> None:
         import rust_sim  # type: ignore
 
@@ -403,6 +404,7 @@ class RustSimBackend:
             force_mix=str(force_mix),
             skill_diversity=bool(skill_diversity),
             paired_mirror=bool(paired_mirror),
+            stitch_prob=float(stitch_prob),
         )
         self.gamma = float(gamma)
         self.vec.set_bot_profile(bot_profile)

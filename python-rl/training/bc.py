@@ -58,9 +58,10 @@ def generate_rust_bot_bc_dataset(
     use_deployment: bool = False,
     force_mix: str = "uniform",
     skill_diversity: bool = False,
+    stitch_prob: float = 0.0,
 ) -> List[BCSample]:
     """
-    Generate schema-exact `(obs, canonical_action_path, discounted_mc_return)` demonstrations
+    Generate schema-exact `(obs, canonical_action_path, mc_return)` demonstrations
     directly from the native Rust tactical heuristic bot at thousands of steps/sec.
     """
     import rust_sim  # type: ignore
@@ -76,9 +77,10 @@ def generate_rust_bot_bc_dataset(
         use_deployment=bool(use_deployment),
         force_mix=str(force_mix),
         skill_diversity=bool(skill_diversity),
+        stitch_prob=float(stitch_prob),
     )
     vec.set_bot_profile(bot_profile)
-    vec.set_shaping_weights(bv_weight, kill_weight)
+    vec.set_shaping_weights(bv_weight, kill_weight, float(gamma))
     obs_list = vec.reset_all()
 
     ep_bufs: List[Dict[int, List[tuple[Dict[str, Any], List[int], float]]]] = [

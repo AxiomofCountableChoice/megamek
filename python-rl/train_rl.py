@@ -12,6 +12,7 @@ Entropy over pinned host-RAM `RolloutChunk` queues (`--max-lag 0` strict sync on
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -32,6 +33,7 @@ from training.common import (
     parse_team_sizes,
     warm_start_expand_checkpoint,
 )
+from training.config import apply_config_to_parser, resolve_device
 from training.rl_loops import train_stage1_vs_bot, train_stage2_league
 
 
@@ -47,22 +49,34 @@ def _parse_role_weights(spec: Optional[str]) -> Optional[Dict[str, int]]:
 
 
 def main() -> None:
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", type=Path, default=None)
+    pre_args, _ = pre_parser.parse_known_args()
+
     parser = argparse.ArgumentParser(
         description="Unified Sync/Async Pure-IMPALA & 3-Role Nash League RL Trainer"
     )
+    parser.add_argument("--config", type=Path, default=None, help="Path to centralized TOML training config")
+    parser.add_argument("--dump-config", action="store_true", help="Print resolved hyperparameters as JSON and exit")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--stage", choices=["stage1", "league", "full"], default="stage1")
     parser.add_argument("--backend", choices=["rust", "megamek"], default="rust")
     parser.add_argument("--max-lag", type=int, default=1, help="0=strict sync on-policy, 1=1-step prefetch async")
     parser.add_argument("--num-actors", type=int, default=1, help="Number of concurrent Stage 1 actor threads")
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
-    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed"], default="1sheet", help="Board pool: 1sheet (16x17), 2sheet (32x17), or mixed (scale-aware 16x17 + 32x17)")
-    parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
+    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout"], default="1sheet", help="Board pool: 1sheet, 2sheet, mixed, or heldout")
+    parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="core10", help="Official/procedural map corpus pool")
+    parser.add_argument("--stitch-prob", type=float, default=0.0, help="Probability of on-the-fly horizontal 2-sheet stitching in Rust")
+    parser.add_argument("--use-deployment", action="store_true", default=False, help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
+    parser.add_argument("--no-use-deployment", dest="use_deployment", action="store_false")
     parser.add_argument("--force-mix", choices=["uniform", "combined_arms"], default="uniform")
     parser.add_argument(
         "--skill-diversity",
         action="store_true",
+        default=False,
         help="Enable per-unit mixed + TechManual p.315 BV2-balanced pilot skills ({2/3, 3/4, 4/5, 5/6}) in rust-sim",
     )
+    parser.add_argument("--no-skill-diversity", dest="skill_diversity", action="store_false")
     parser.add_argument(
         "--max-gpu-temp",
         type=int,
@@ -81,6 +95,8 @@ def main() -> None:
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--num-val-queries", type=int, default=4)
     parser.add_argument("--hgt-stages", type=str, default="4,2")
+    parser.add_argument("--use-move-unit-cross-attn", action="store_true", default=True)
+    parser.add_argument("--no-move-unit-cross-attn", dest="use_move_unit_cross_attn", action="store_false")
     parser.add_argument("--num-envs", type=int, default=48)
     parser.add_argument("--unroll-len", type=int, default=32)
     parser.add_argument("--stage1-updates", type=int, default=200)
@@ -103,9 +119,12 @@ def main() -> None:
         help="Discriminative LR multiplier on unit_proj & expanded LOSThreat edge projections during warm-start calibration",
     )
     parser.add_argument("--exploiter-lr", type=float, default=None)
-    parser.add_argument("--const-lr", action="store_true")
-    parser.add_argument("--resume-optimizer", action="store_true")
-    parser.add_argument("--gamma", type=float, default=0.996)
+    parser.add_argument("--max-grad-norm", type=float, default=1.0)
+    parser.add_argument("--weight-decay", type=float, default=1.0e-4)
+    parser.add_argument("--const-lr", action="store_true", default=False)
+    parser.add_argument("--no-const-lr", dest="const_lr", action="store_false")
+    parser.add_argument("--resume-optimizer", action="store_true", default=False)
+    parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--entropy-coef", type=float, default=0.0003)
     parser.add_argument("--entropy-coef-final", type=float, default=None)
     parser.add_argument(
@@ -141,17 +160,29 @@ def main() -> None:
     parser.add_argument(
         "--paired-mirror-train",
         action="store_true",
+        default=False,
         help="Enable antithetic paired_mirror=True side-swapped rollout pairs in training for variance reduction",
     )
+    parser.add_argument("--no-paired-mirror-train", dest="paired_mirror_train", action="store_false")
     parser.add_argument("--critic-coef", type=float, default=1.0)
     parser.add_argument("--critic-warmup-updates", type=int, default=0)
     parser.add_argument("--trace-lambda", type=float, default=0.95)
+    parser.add_argument("--clip-rho", dest="clip_rho_threshold", type=float, default=1.0)
+    parser.add_argument("--clip-c", dest="clip_c_threshold", type=float, default=1.0)
     parser.add_argument("--rollout-temp", type=float, default=1.0)
     parser.add_argument("--normalize-adv", action="store_true", default=True)
     parser.add_argument("--no-normalize-adv", dest="normalize_adv", action="store_false")
     parser.add_argument(
         "--bot-profile",
-        choices=["princess", "hard_tactical", "princess_varied", "legacy"],
+        choices=[
+            "princess",
+            "hard_tactical",
+            "princess_varied",
+            "aggressive_swarm",
+            "ruthless_flanker",
+            "cautious_sniper",
+            "legacy",
+        ],
         default="princess_varied",
     )
     parser.add_argument("--bv-weight", type=float, default=0.15)
@@ -190,13 +221,21 @@ def main() -> None:
     parser.add_argument("--exploiter-prior", type=Path, default=None, help="Clean Stage-1 prior ckpt for Exploiter resets")
     parser.add_argument("--league-dir", type=Path, default=None, help="Directory for persistent snapshots, league_state.json, and league_history.jsonl")
     parser.add_argument("--anchor-prob", type=float, default=0.25)
-    parser.add_argument("--mirror-prob", type=float, default=0.35)
-    parser.add_argument("--include-legacy-anchor", action="store_true")
+    parser.add_argument("--mirror-prob", type=float, default=0.15)
+    parser.add_argument("--exploiter-focus-prob", type=float, default=0.15)
+    parser.add_argument("--exploiter-mirror-prob", type=float, default=0.15)
+    parser.add_argument("--exploiter-pbrs-warmup-updates", type=int, default=15)
+    parser.add_argument("--exploiter-pbrs-bv", type=float, default=0.08)
+    parser.add_argument("--exploiter-pbrs-kill", type=float, default=0.25)
+    parser.add_argument("--use-archetype-anchors", action="store_true", default=True)
+    parser.add_argument("--no-archetype-anchors", dest="use_archetype_anchors", action="store_false")
+    parser.add_argument("--include-legacy-anchor", action="store_true", default=False)
     parser.add_argument("--snapshot-every", type=int, default=12)
-    parser.add_argument("--min-exploiter-updates", type=int, default=20)
+    parser.add_argument("--min-exploiter-updates", type=int, default=24)
     parser.add_argument("--max-exploiter-updates", type=int, default=60)
-    parser.add_argument("--main-exploiter-threshold", type=float, default=0.55)
-    parser.add_argument("--league-exploiter-threshold", type=float, default=0.60)
+    parser.add_argument("--rolling-window", type=int, default=64)
+    parser.add_argument("--main-exploiter-threshold", type=float, default=0.60)
+    parser.add_argument("--league-exploiter-threshold", type=float, default=0.65)
     parser.add_argument(
         "--online-payoff-decay",
         type=float,
@@ -206,19 +245,19 @@ def main() -> None:
     parser.add_argument(
         "--tournament-matches",
         type=int,
-        default=16,
+        default=32,
         help="Deterministic (temp=0) mirrored H2H matches per opponent in periodic League tournaments (0=skip)",
     )
     parser.add_argument(
         "--tournament-top-k",
         type=int,
-        default=4,
+        default=5,
         help="Max historical main_snap opponents included in each periodic deterministic tournament",
     )
     parser.add_argument(
         "--crossplay-matches",
         type=int,
-        default=24,
+        default=32,
         help="Cached stationary snapshot-vs-snapshot mirrored CRN cross-play matches in eval_payoff (0=skip)",
     )
     parser.add_argument(
@@ -234,9 +273,11 @@ def main() -> None:
     )
 
     parser.add_argument("--eval-every", type=int, default=40)
-    parser.add_argument("--eval-matches", type=int, default=64)
-    parser.add_argument("--eval-zero-shot-4v4", action="store_true")
-    parser.add_argument("--eval-5v5", action="store_true")
+    parser.add_argument("--eval-matches", type=int, default=96)
+    parser.add_argument("--eval-zero-shot-4v4", action="store_true", default=False)
+    parser.add_argument("--no-eval-zero-shot-4v4", dest="eval_zero_shot_4v4", action="store_false")
+    parser.add_argument("--eval-5v5", action="store_true", default=False)
+    parser.add_argument("--no-eval-5v5", dest="eval_5v5", action="store_false")
     parser.add_argument("--checkpoint", type=Path, default=SCRIPT_DIR / "model_objects" / "rl_agent.pt")
     parser.add_argument("--load", type=Path, default=None)
     parser.add_argument("--warm-start-from", type=Path, default=None, help="Zero-init expand narrower node/edge projections from prior checkpoint")
@@ -244,11 +285,20 @@ def main() -> None:
     parser.add_argument("--export-replay", type=Path, default=None)
     parser.add_argument("--max-rounds", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
+
+    loaded_cfg = apply_config_to_parser(parser, pre_args.config)
     args = parser.parse_args()
 
+    if args.dump_config:
+        serializable = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
+        print(json.dumps(serializable, indent=2, sort_keys=True), flush=True)
+        return
+
     torch.set_float32_matmul_precision("high")
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    board_paths, mech_paths = default_training_assets(args.preset, map_size=args.map_size)
+    device = resolve_device(args.device)
+    board_paths, mech_paths = default_training_assets(
+        args.preset, map_size=args.map_size, map_pool=args.map_pool
+    )
     stages = parse_stages(args.hgt_stages)
     team_sizes = parse_team_sizes(args.team_sizes)
     ts_desc = f"multi{team_sizes}" if team_sizes else f"{args.team_size}v{args.team_size}"
@@ -269,6 +319,7 @@ def main() -> None:
             hgt_stages=stages,
             num_heads=args.num_heads,
             num_val_queries=args.num_val_queries,
+            use_move_unit_cross_attn=bool(args.use_move_unit_cross_attn),
         ).to(device)
 
     exploiter_prior_sd = None
@@ -279,11 +330,15 @@ def main() -> None:
 
     n_params = sum(p.numel() for p in agent.parameters())
     m_eff = int(args.num_envs) * int(args.unroll_len) * max(1, int(args.chunks_per_update))
+    if loaded_cfg is not None:
+        print(loaded_cfg.summary_str(), flush=True)
     print(
         f"train_rl | device={device} | backend={args.backend} | max_lag={args.max_lag} | "
-        f"stage={args.stage} | {ts_desc} | preset={args.preset} | map={args.map_size} ({len(board_paths)} boards) | "
+        f"stage={args.stage} | {ts_desc} | preset={args.preset} | map={args.map_pool}/{args.map_size} "
+        f"({len(board_paths)} boards, stitch={args.stitch_prob:.2f}) | "
         f"skill_div={args.skill_diversity} | max_gpu={args.max_gpu_temp}C | bot={args.bot_profile} | "
         f"params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
+        f"gamma={args.gamma} lam={args.trace_lambda} clips=({args.clip_rho_threshold},{args.clip_c_threshold}) | "
         f"pure-1pass-IMPALA+PrefixRN unroll={args.unroll_len} M_eff={m_eff} ({args.num_envs}x{args.unroll_len}x{args.chunks_per_update})",
         flush=True,
     )
@@ -337,6 +392,10 @@ def main() -> None:
             eval_5v5=args.eval_5v5,
             critic_warmup_updates=args.critic_warmup_updates,
             trace_lambda=args.trace_lambda,
+            clip_rho_threshold=args.clip_rho_threshold,
+            clip_c_threshold=args.clip_c_threshold,
+            max_grad_norm=args.max_grad_norm,
+            weight_decay=args.weight_decay,
             rollout_temperature=args.rollout_temp,
             normalize_adv=args.normalize_adv,
             envs_per_step=args.envs_per_step,
@@ -361,6 +420,7 @@ def main() -> None:
             kl_coef=args.kl_coef,
             ref_ema_alpha=args.ref_ema_alpha,
             paired_mirror_train=args.paired_mirror_train,
+            stitch_prob=args.stitch_prob,
         )
 
     if args.stage in ("league", "full"):
@@ -402,11 +462,21 @@ def main() -> None:
             psi_prob=0.0 if args.psi_prob is None else float(args.psi_prob),
             bot_profile=args.bot_profile,
             include_legacy_anchor=args.include_legacy_anchor,
+            use_archetype_anchors=args.use_archetype_anchors,
             anchor_prob=args.anchor_prob,
             mirror_prob=args.mirror_prob,
+            exploiter_focus_prob=args.exploiter_focus_prob,
+            exploiter_mirror_prob=args.exploiter_mirror_prob,
+            exploiter_pbrs_warmup_updates=args.exploiter_pbrs_warmup_updates,
+            exploiter_pbrs_bv=args.exploiter_pbrs_bv,
+            exploiter_pbrs_kill=args.exploiter_pbrs_kill,
             snapshot_every=args.snapshot_every,
             critic_warmup_updates=args.critic_warmup_updates,
             trace_lambda=args.trace_lambda,
+            clip_rho_threshold=args.clip_rho_threshold,
+            clip_c_threshold=args.clip_c_threshold,
+            max_grad_norm=args.max_grad_norm,
+            weight_decay=args.weight_decay,
             normalize_adv=args.normalize_adv,
             league_mode=args.league_mode,
             roles=roles_list,
@@ -414,6 +484,7 @@ def main() -> None:
             exploiter_prior_state_dict=exploiter_prior_sd,
             min_exploiter_updates=args.min_exploiter_updates,
             max_exploiter_updates=args.max_exploiter_updates,
+            rolling_window=args.rolling_window,
             main_exploiter_win_threshold=args.main_exploiter_threshold,
             league_exploiter_win_threshold=args.league_exploiter_threshold,
             online_payoff_decay=args.online_payoff_decay,
@@ -443,6 +514,7 @@ def main() -> None:
             ref_ema_alpha=args.ref_ema_alpha,
             exploiter_ref_ema_alpha=args.exploiter_ref_ema_alpha,
             paired_mirror_train=args.paired_mirror_train,
+            stitch_prob=args.stitch_prob,
         )
         print(
             f"Stage 2 League complete: DetElo={res_l['det_main_elo']:.1f}±{1.96 * res_l['det_main_elo_se']:.1f} "

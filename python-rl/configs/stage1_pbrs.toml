@@ -1,0 +1,76 @@
+name = "stage1_pbrs_b21"
+description = "Stage 1 Multi-Map High-SNR Pure-IMPALA PBRS Warmup (M_eff=6,144, gamma=1.0 exact telescoping Phi(s')-Phi(s), full+stitched+procedural corpus, 5 archetype mix)."
+
+[model]
+hidden_dim = 256
+num_latent_queries = 48
+hgt_stages = "4,2"
+num_heads = 4
+num_val_queries = 4
+use_move_unit_cross_attn = true
+
+[env]
+backend = "rust"
+preset = "combined_arms"
+map_size = "mixed"
+map_pool = "full_plus_random"
+stitch_prob = 0.5
+team_size = 4
+team_sizes = "2,3,4,5"
+max_rounds = 30
+use_deployment = true
+force_mix = "combined_arms"
+skill_diversity = true
+paired_mirror_train = true
+bot_profile = "princess_varied"
+psi_prob = 0.15
+
+[vtrace]
+gamma = 1.0
+trace_lambda = 0.95
+clip_rho_threshold = 1.0
+clip_c_threshold = 1.0
+critic_coef = 1.0
+entropy_coef = 0.0002
+entropy_coef_final = 0.0001
+kl_coef = 0.012
+ref_ema_alpha = 0.08
+normalize_adv = true
+bv_weight = 0.15
+bv_weight_final = 0.0
+kill_weight = 0.50
+kill_weight_final = 0.0
+
+[batch]
+unroll_len = 32
+num_envs = 96
+chunks_per_update = 2
+envs_per_step = 4
+batch_size = 128
+accum_chunks = true
+max_lag = 1
+num_actors = 1
+
+[optim]
+lr = 1.0e-4
+critic_lr_mult = 2.5
+max_grad_norm = 1.0
+weight_decay = 1.0e-4
+const_lr = false
+critic_warmup_updates = 4
+
+[league]
+stage = "stage1"
+stage1_updates = 100
+eval_every = 20
+eval_matches = 96
+eval_5v5 = true
+
+[paths]
+load = "python-rl/model_objects/bc_d256_ca_b21.pt"
+checkpoint = "python-rl/model_objects/rl_d256_ca_b21_stage1.pt"
+
+[thermal]
+max_gpu_temp = 54
+device = "auto"
+seed = 101

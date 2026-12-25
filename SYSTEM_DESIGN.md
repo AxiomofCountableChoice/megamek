@@ -135,24 +135,27 @@ flowchart TD
 | :--- | :--- |
 | `src/types.rs` | Newtypes (`HexIdx`, `Coords`, `Facing`, `Location`, `UnitClass`, `GroundMoveMode`, `WeaponKind[17]`, `InfantryWeaponKind`, `TankCrit`, `CritSlot`) & exact Biped/Quad/Vehicle/Infantry lookup tables |
 | `src/mtf.rs`, `src/blk.rs` & `src/bv.rs` | MegaMek `.mtf` (Biped + Quad) & `.blk` (Tracked/Wheeled/Hover Vehicles + Conventional Infantry) parsers and exact 3025 BV calculator |
-| `src/board.rs` & `src/los.rs` | MegaMek `.board` parser, clean ground-map filter, hex math, exact LOS, woods, and partial cover |
+| `src/board.rs` & `src/los.rs` | MegaMek `.board` parser, clean ground-map filter (`is_clean_v1`), on-the-fly `Board::stitch_horizontal` 2-sheet combiner ($>1.16\text{M}$ unique `32×17` boards), hex math, exact LOS, woods, and partial cover |
 | `src/movement.rs` | Exact Walk/Cruise (Forward + Backwards) / Run / Flank / Jump / Quad Lateral Shift Dijkstra pathfinder, combined-arms stacking, Hover water-gliding, `START_W`/`START_E` Deployment options, TMM, and PSR triggers |
 | `src/combat.rs` | Biped twist & persistent $C_6$ Tank turret arcs, GATOR to-hit, Quad/Vehicle/Infantry hit & damage tables, Vehicle motive & crit tables, anti-infantry burst damage, ammo explosions |
 | `src/physical.rs` & `src/heat.rs` | Punch/Kick/Push resolution, target/self PSRs, heat dissipation, heat scale, shutdown/ammo checks, End Phase |
 | `src/state.rs` & `src/action_tree.rs` | Full phase state machine (`Clone` in $\mu\text{s}$), zero-sum BV + Lanchester kill rewards, canonical `StateGraph` + `DECLARE_FIRE` `ActionTree` builder |
 | `src/invariants.rs` & `src/kani_proofs.rs` | `verify_invariants()`, `proptest` fuzzers, and 9 `#[kani::proof]` SMT harnesses |
-| `src/bot.rs` | Fast Princess-inspired tactical heuristic bot (`PrincessVaried`: `3/8 DEFAULT` + `5 x 1/8` specialist archetypes) |
-| `src/py_bindings.rs` | PyO3 + Rayon `BattleTechEnv` / `VecBattleTechEnv` (`1v1..4v4+`) returning zero-copy NumPy arrays + `extract_obs_from_parity_json` |
+| `src/bot.rs` | Fast Princess-inspired tactical heuristic bot with 5 explicit League archetype anchors (`princess_varied`, `hard_tactical`, `aggressive_swarm`, `ruthless_flanker`, `cautious_sniper`) + `princess` (`DEFAULT`) |
+| `src/py_bindings.rs` | PyO3 + Rayon `BattleTechEnv` / `VecBattleTechEnv` (`1v1..5v5`, `stitch_prob` horizontal sheet stitching) returning zero-copy NumPy arrays + `extract_obs_from_parity_json` + `inspect_clean_board` |
 
 ### 4.2 `python-rl/` Package & CLI Layout
 | File | Responsibility |
 | :--- | :--- |
 | `models/encoder.py`, `actor.py`, `agent.py` | Multi-stage Relation-Degree-Balanced Geometric HGT + Interstitial Perceiver Encoder (`M_t`), `AttentionPooledCritic` (`4` value queries), and `ActionConditionedPointer` with `MoveCandidateUnitCrossAttention` (`0.554M`, `out_norm`, `fp32` scoring) (`MegaMekAgent`, `15.41M` @ `d=256`) |
 | `state_parser.py`, `rust_env_adapter.py`, `rewards.py`, `env.py` | Bit-exact `1.0` PyG `HeteroData` builders for MegaMek TCP and `rust_sim`, plus zero-sum `RewardCalculator` (`beta_bv`, `beta_kill`, `beta_vp`) |
-| `training/common.py` | Asset presets, cosine/linear annealing, `compute_weight_norm`, active `< 60°C` `enforce_gpu_thermal_guard`, atomic `1.0` checkpoint save/load (auto-inferring `use_move_unit_cross_attn`), Rust-bot evaluator, HTML replay export |
+| `training/config.py` + `configs/*.toml` | Stdlib-`tomllib` strictly validated typed hyperparameter configs (`stage0_bc.toml`, `stage1_pbrs.toml`, `stage1b_sparse.toml`, `stage2_league_v2.toml`) + CLI override / `--dump-config` + `resolve_device` |
+| `training/common.py` | Asset presets, `discover_clean_board_corpus` (`540` `16×17` + `172` `32×17` official+procedural train maps; `20`+`5` strictly held-out), cosine/linear annealing, `compute_weight_norm`, active `< 60°C` `enforce_gpu_thermal_guard`, atomic `1.0` checkpoint save/load, Rust-bot evaluator, HTML replay export |
 | `training/backends.py` | Unified `BatchedEnvBackend` protocol (`RustSimBackend` + concurrent `MegaMekSocketBackend` JVM pool + shared match scheduling & process-group hygiene) |
 | `training/impala_engine.py` | Unified Sync (`max_lag=0`) / Async (`max_lag>=1`) In-Memory IMPALA Engine (`RolloutChunk` pinned host-RAM queues, chunk-boundary replica sync, `learn_from_chunks` `M_eff = 6,144` exact gradient accumulation, Borkar MTSA `critic_lr_mult` + Polyak-EMA Prefix-RN Reverse KL, Prefix-RN `mu_step_log_probs`, per-env episode-bound opponent mixtures + microbatched `SnapshotGPUCache(max_cached=28)`, intra-update `< 60°C` thermal guard, zero-overhead `TacticalTelemetry`) |
-| `training/league.py` | AlphaStar-style 3-Role Nash Self-Play League (`Main`, `MainExploiter`, `LeagueExploiter`), Dual-Layer `PayoffMatrix` (online EWMA $\lambda=0.98$ + stationary deterministic `eval_payoff`), Anchored Bradley–Terry GLM + Fisher-Information 95% CIs, `pfsp_lag_mae`/`pfsp_weight_tv` bias–variance compass, Regret Matching+ Empirical Nash & `DetNashExploitability` |
+| `training/league.py` | AlphaStar League v2 (`Main`, BC-reset `MainExploiter` w/ $f_{\text{var}}$ + PBRS warmup, BC-reset `LeagueExploiter`, 5 archetype anchors, 64-game window, clone-free 96m/32m tournaments), Dual-Layer `PayoffMatrix`, Anchored Bradley–Terry GLM + Fisher 95% CIs, Regret Matching+ Empirical Nash |
+| `eval_critic_calibration.py` & `eval_tactical_probes.py` | Stratified Early/Mid/Late/All scalar Critic $V(s)$ calibration (Bias, Brier, SignAcc, `E[V|W]`, `E[V|L]`) across all 5 tactical archetypes & 7 controlled tactical counterfactual probes |
+| `megamek/.../rl/MapBankGenerator.java` | Headless live MegaMek procedural `.board` generator (`BoardUtilities.generateRandom` across 6 terrain themes -> `python-rl/generated_maps/`) |
 | `render_league_dashboard.py` | Auto-generated standalone interactive HTML Proof-of-Work dashboard reading `league_state.json` + `league_history.jsonl` (Bradley–Terry Elo $\pm$ 95% Fisher CI bands, EWMA $\lambda$ diagnostics, dual PayoffMatrix heatmap toggle, tactical telemetry, optional live MegaMek A/B summary) |
 | `training/vtrace.py` | Canonical Pure 1-Pass Macro-Level IMPALA V-Trace (exact Espeholt contraction, zero PPO surrogates, Schulman $k_3$ KL diagnostic) |
 | `training/ensemble.py` | Shared `EnsembleMegaMekAgent`, batched `act_batch_poe`, and `segmented_log_softmax` |

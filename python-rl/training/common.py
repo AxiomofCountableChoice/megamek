@@ -27,33 +27,193 @@ from models.agent import MegaMekAgent
 from rust_env_adapter import collate_rust_obs_batch
 
 
+GENERATED_MAPS_DIR = PYTHON_RL_DIR / "generated_maps"
+
+_CORE_1SHEET_REL = [
+    "AGoAC Maps/16x17 Grassland 3.board",
+    "AGoAC Maps/16x17 Desert 2.board",
+    "Deserts/16x17 Mines 1.board",
+    "Deserts/16x17 Mines 2.board",
+    "GrassLands/16x17 Grasslands Lakes.board",
+]
+_CORE_2SHEET_REL = [
+    "Grasslands BattleMats/32x17 Grasslands A BattleMat.board",
+    "Grasslands BattleMats/32x17 Desert BattleMat.board",
+    "Grasslands BattleMats/32x17 Grasslands D BattleMat.board",
+    "Grasslands BattleMats/32x17 Alpine BattleMat.board",
+    "Grasslands BattleMats/32x17 Savannah BattleMat.board",
+]
+_CANONICAL_2SHEET_HELDOUT_REL = [
+    "Grasslands BattleMats/32x17 Grasslands C BattleMat.board",
+    "Savannah BattleMats/32x17 Box Canyon.board",
+]
+
+
+def discover_clean_board_corpus(
+    include_generated: bool = False,
+    generated_dir: Optional[Path] = None,
+) -> Dict[str, List[str]]:
+    """
+    Scan official `../mm-data/data/boards` using Rust's exact `Board::from_file().is_clean_v1`
+    validator (cached to `generated_maps/clean_corpus_cache.json` for <5ms startup) and return
+    strictly disjoint train & held-out splits:
+      - `train_16`:   ~379 clean official 16x17 boards (+ optional procedural 16x17 maps)
+      - `heldout_16`: 20 strictly reserved unseen official 16x17 boards
+      - `train_32`:   ~20 clean official 32x17 boards (+ optional procedural 32x17 maps)
+      - `heldout_32`: 5 strictly reserved unseen official 32x17 boards (always starting with
+                      `32x17 Grasslands C BattleMat.board` and `32x17 Box Canyon.board`)
+    """
+    import rust_sim  # type: ignore
+
+    boards_root = MM_DATA_DIR / "boards"
+    gen_root = GENERATED_MAPS_DIR if generated_dir is None else Path(generated_dir)
+    cache_path = GENERATED_MAPS_DIR / "clean_corpus_cache.json"
+
+    official_16: List[str] = []
+    official_32: List[str] = []
+    loaded_cache = False
+    if cache_path.is_file():
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                payload.get("boards_root") == str(boards_root.resolve())
+                and isinstance(payload.get("official_16"), list)
+                and isinstance(payload.get("official_32"), list)
+                and len(payload["official_16"]) > 0
+            ):
+                official_16 = [str(p) for p in payload["official_16"] if Path(p).is_file()]
+                official_32 = [str(p) for p in payload["official_32"] if Path(p).is_file()]
+                loaded_cache = len(official_16) > 0
+        except Exception:
+            loaded_cache = False
+
+    if not loaded_cache and boards_root.is_dir():
+        for p in sorted(boards_root.rglob("*.board")):
+            try:
+                w, h, clean = rust_sim.inspect_clean_board(str(p))
+            except Exception:
+                continue
+            if not clean:
+                continue
+            if (w, h) == (16, 17):
+                official_16.append(str(p))
+            elif (w, h) == (32, 17):
+                official_32.append(str(p))
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "boards_root": str(boards_root.resolve()),
+                        "official_16": official_16,
+                        "official_32": official_32,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    core16_set = {str((boards_root / rel).resolve()) for rel in _CORE_1SHEET_REL}
+    core32_set = {str((boards_root / rel).resolve()) for rel in _CORE_2SHEET_REL}
+    canon_ho32_paths = [
+        str((boards_root / rel).resolve())
+        for rel in _CANONICAL_2SHEET_HELDOUT_REL
+        if (boards_root / rel).is_file()
+    ]
+    canon_ho32_set = set(canon_ho32_paths)
+
+    # Deterministic 20-map unseen 16x17 held-out set (strictly disjoint from core10 & train_16)
+    non_core_16 = [p for p in official_16 if str(Path(p).resolve()) not in core16_set]
+    stride_16 = max(1, len(non_core_16) // 20)
+    heldout_16: List[str] = []
+    heldout_16_set: set[str] = set()
+    for idx in range(0, len(non_core_16), stride_16):
+        if len(heldout_16) >= 20:
+            break
+        rp = str(Path(non_core_16[idx]).resolve())
+        heldout_16.append(non_core_16[idx])
+        heldout_16_set.add(rp)
+    train_16 = [p for p in official_16 if str(Path(p).resolve()) not in heldout_16_set]
+
+    # Deterministic 5-map unseen 32x17 held-out set (always starts with Grasslands C & Box Canyon)
+    heldout_32: List[str] = list(canon_ho32_paths)
+    heldout_32_set: set[str] = set(canon_ho32_set)
+    non_core_32 = [
+        p
+        for p in official_32
+        if str(Path(p).resolve()) not in core32_set and str(Path(p).resolve()) not in heldout_32_set
+    ]
+    stride_32 = max(1, len(non_core_32) // 3)
+    for idx in range(0, len(non_core_32), stride_32):
+        if len(heldout_32) >= 5:
+            break
+        rp = str(Path(non_core_32[idx]).resolve())
+        heldout_32.append(non_core_32[idx])
+        heldout_32_set.add(rp)
+    train_32 = [p for p in official_32 if str(Path(p).resolve()) not in heldout_32_set]
+
+    if include_generated and gen_root.is_dir():
+        for p in sorted(gen_root.rglob("*.board")):
+            try:
+                w, h, clean = rust_sim.inspect_clean_board(str(p))
+            except Exception:
+                continue
+            if not clean:
+                continue
+            if (w, h) == (16, 17):
+                train_16.append(str(p))
+            elif (w, h) == (32, 17):
+                train_32.append(str(p))
+
+    return {
+        "train_16": train_16,
+        "heldout_16": heldout_16,
+        "train_32": train_32,
+        "heldout_32": heldout_32,
+    }
+
+
 def default_training_assets(
     preset: str = "standard",
     map_size: str = "1sheet",
+    map_pool: str = "core10",
 ) -> Tuple[List[str], List[str]]:
-    """Return official IntroTech boards (`1sheet` 16x17, `2sheet` 32x17, `2sheet_heldout`, or `mixed`) & TRO 3025 units."""
-    boards_1sheet = [
-        MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Grassland 3.board",
-        MM_DATA_DIR / "boards" / "AGoAC Maps" / "16x17 Desert 2.board",
-        MM_DATA_DIR / "boards" / "Deserts" / "16x17 Mines 1.board",
-        MM_DATA_DIR / "boards" / "Deserts" / "16x17 Mines 2.board",
-        MM_DATA_DIR / "boards" / "GrassLands" / "16x17 Grasslands Lakes.board",
-    ]
-    boards_2sheet = [
-        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Grasslands A BattleMat.board",
-        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Desert BattleMat.board",
-        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Grasslands D BattleMat.board",
-        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Alpine BattleMat.board",
-        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Savannah BattleMat.board",
-    ]
-    # Strictly reserved out-of-training 32x17 maps for unseen-map generalization validation
-    boards_2sheet_heldout = [
-        MM_DATA_DIR / "boards" / "Grasslands BattleMats" / "32x17 Grasslands C BattleMat.board",
-        MM_DATA_DIR / "boards" / "Savannah BattleMats" / "32x17 Box Canyon.board",
-    ]
+    """
+    Return official IntroTech boards & TRO 3025 units.
+      - `map_size`: `1sheet`, `2sheet`, `1sheet_heldout`, `2sheet_heldout`, or `mixed`.
+      - `map_pool`:
+          * `core10` (default): canonical 5 (16x17) + 5 (32x17) training set for A/B continuity.
+          * `full_corpus`: all ~379 clean official 16x17 + ~20 clean official 32x17 train boards
+            (strictly disjoint from `1sheet_heldout` and `2sheet_heldout`).
+          * `full_plus_random`: `full_corpus` + MegaMek `MapBankGenerator` procedural `.board` bank
+            in `python-rl/generated_maps/` (strictly train-only).
+    """
+    boards_root = MM_DATA_DIR / "boards"
+    pool = str(map_pool or "core10").lower()
     ms = str(map_size or "1sheet").lower()
+
+    if pool in ("full_corpus", "full_plus_random") or ms == "1sheet_heldout":
+        corpus = discover_clean_board_corpus(include_generated=(pool == "full_plus_random"))
+        boards_1sheet = [Path(p) for p in corpus["train_16"]]
+        boards_1sheet_heldout = [Path(p) for p in corpus["heldout_16"]]
+        boards_2sheet = [Path(p) for p in corpus["train_32"]]
+        boards_2sheet_heldout = [Path(p) for p in corpus["heldout_32"]]
+    elif pool == "core10":
+        boards_1sheet = [boards_root / rel for rel in _CORE_1SHEET_REL]
+        boards_1sheet_heldout = []
+        boards_2sheet = [boards_root / rel for rel in _CORE_2SHEET_REL]
+        boards_2sheet_heldout = [boards_root / rel for rel in _CANONICAL_2SHEET_HELDOUT_REL]
+    else:
+        raise ValueError(
+            f"Unknown map_pool='{map_pool}'; expected 'core10', 'full_corpus', or 'full_plus_random'"
+        )
+
     if ms == "1sheet":
         boards = list(boards_1sheet)
+    elif ms == "1sheet_heldout":
+        boards = list(boards_1sheet_heldout)
     elif ms == "2sheet":
         boards = list(boards_2sheet)
     elif ms == "2sheet_heldout":
@@ -62,7 +222,7 @@ def default_training_assets(
         boards = list(boards_1sheet) + list(boards_2sheet)
     else:
         raise ValueError(
-            f"Unknown map_size='{map_size}'; expected '1sheet', '2sheet', '2sheet_heldout', or 'mixed'"
+            f"Unknown map_size='{map_size}'; expected '1sheet', '1sheet_heldout', '2sheet', '2sheet_heldout', or 'mixed'"
         )
     base = MM_DATA_DIR / "mekfiles" / "meks" / "3039u"
     veh = MM_DATA_DIR / "mekfiles" / "vehicles" / "3039u"
@@ -475,6 +635,7 @@ def evaluate_vs_rust_bot(
     force_mix: str = "uniform",
     skill_diversity: bool = False,
     paired_mirror: bool = True,
+    stitch_prob: float = 0.0,
 ) -> Dict[str, float]:
     """
     Evaluate `agent` against the native Rust tactical heuristic bot over `num_matches`
@@ -498,6 +659,7 @@ def evaluate_vs_rust_bot(
         force_mix=str(force_mix),
         skill_diversity=bool(skill_diversity),
         paired_mirror=bool(paired_mirror),
+        stitch_prob=float(stitch_prob),
     )
     vec.set_bot_profile(bot_profile)
     vec.set_shaping_weights(0.0, 0.0)

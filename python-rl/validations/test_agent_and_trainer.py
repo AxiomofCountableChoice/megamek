@@ -2110,4 +2110,274 @@ def test_b19_large_batch_microbatch_infer_and_multi_chunk_accum(fast_assets):
         be.close()
 
 
+def test_b21_toml_config_loader_strict_validation_and_cli_override(tmp_path):
+    """
+    Verify Component 0 centralized TOML config system:
+      1. All 4 canonical `python-rl/configs/*.toml` files parse cleanly with exact
+         `gamma=1.0`, `trace_lambda=0.95`, `clip_rho=clip_c=1.0`, and `M_eff=6144` for RL stages.
+      2. Unknown sections or unknown keys inside any section raise `ValueError` loudly.
+      3. `apply_config_to_parser` applies TOML defaults while allowing explicit CLI overrides.
+    """
+    import argparse
+    from pathlib import Path
+    from training.config import apply_config_to_parser, load_training_config
+
+    cfg_dir = Path(__file__).resolve().parent.parent / "configs"
+    bc_cfg = load_training_config(cfg_dir / "stage0_bc.toml")
+    s1_cfg = load_training_config(cfg_dir / "stage1_pbrs.toml")
+    s1b_cfg = load_training_config(cfg_dir / "stage1b_sparse.toml")
+    s2_cfg = load_training_config(cfg_dir / "stage2_league_v2.toml")
+
+    for cfg in (bc_cfg, s1_cfg, s1b_cfg, s2_cfg):
+        assert cfg.vtrace.gamma == 1.0
+        assert cfg.env.map_pool == "full_plus_random"
+        assert cfg.thermal.max_gpu_temp == 54
+
+    for rl_cfg in (s1_cfg, s1b_cfg, s2_cfg):
+        assert rl_cfg.batch.unroll_len == 32
+        assert rl_cfg.batch.num_envs == 96
+        assert rl_cfg.batch.chunks_per_update == 2
+        assert rl_cfg.batch.envs_per_step == 4
+        assert rl_cfg.batch.m_eff == 6144
+        assert rl_cfg.vtrace.trace_lambda == 0.95
+        assert rl_cfg.vtrace.clip_rho_threshold == 1.0
+        assert rl_cfg.vtrace.clip_c_threshold == 1.0
+
+    assert s2_cfg.league.use_archetype_anchors is True
+    assert s2_cfg.league.rolling_window == 64
+    assert s2_cfg.league.eval_matches == 96
+    assert s2_cfg.league.tournament_matches == 32
+    assert s2_cfg.league.crossplay_matches == 32
+    assert s2_cfg.paths.exploiter_prior is not None and "bc_d256_ca_b21.pt" in s2_cfg.paths.exploiter_prior
+
+    # Strict validation: reject unknown section & unknown field
+    bad_sec = tmp_path / "bad_sec.toml"
+    bad_sec.write_text("[nonexistent]\nfoo = 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown top-level section"):
+        load_training_config(bad_sec)
+
+    bad_key = tmp_path / "bad_key.toml"
+    bad_key.write_text("[vtrace]\ngamma = 1.0\ntypo_key = 42\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown config key"):
+        load_training_config(bad_key)
+
+    # CLI override precedence over TOML defaults
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--league-updates", type=int, default=120)
+    parser.add_argument("--eval-5v5", action="store_true", default=False)
+    parser.add_argument("--no-eval-5v5", dest="eval_5v5", action="store_false")
+    parser.add_argument("--gamma", type=float, default=0.996)
+    apply_config_to_parser(parser, cfg_dir / "stage2_league_v2.toml")
+    parsed_default = parser.parse_args([])
+    assert parsed_default.gamma == 1.0
+    assert parsed_default.eval_5v5 is True
+    assert parsed_default.league_updates == 120
+
+    parsed_override = parser.parse_args(["--device", "cpu", "--league-updates", "3", "--no-eval-5v5"])
+    assert parsed_override.device == "cpu"
+    assert parsed_override.league_updates == 3
+    assert parsed_override.eval_5v5 is False
+    assert parsed_override.gamma == 1.0
+
+
+def test_b21_vtrace_gamma_1_absorbing_exact_fixed_point():
+    """
+    Verify finite-horizon Stochastic Shortest Path (SSP) undiscounted V-Trace (`gamma=1.0`,
+    `trace_lambda=0.95`) has exact fixed-point zero bias, clean terminal cut, zero NaNs,
+    and zero PBRS turn-rent telescoping (`Phi(s_{t+1}) - Phi(s_t)`).
+    """
+    from training.vtrace import compute_macro_vtrace
+
+    T, N = 8, 4
+    # Exact terminal rewards: env0 wins at t=4 (+1), env1 loses at t=6 (-1), env2 draws at t=7 (0),
+    # env3 is non-terminal truncated with bootstrap V_boot = +0.4
+    rewards = torch.zeros(T, N)
+    dones = torch.zeros(T, N)
+    rewards[4, 0], dones[4, 0] = 1.0, 1.0
+    rewards[6, 1], dones[6, 1] = -1.0, 1.0
+    rewards[7, 2], dones[7, 2] = 0.0, 1.0
+
+    # True undiscounted expected return V*(s_t) = E[R_T | s_t]
+    v_true = torch.zeros(T, N)
+    v_true[:5, 0] = 1.0
+    v_true[:7, 1] = -1.0
+    v_true[:, 2] = 0.0
+    v_true[:, 3] = 0.4
+    boot = torch.tensor([0.0, 0.0, 0.0, 0.4])
+
+    # Off-policy log-probs with varied ratios around 1
+    mu_lp = torch.full((T, N), -1.0)
+    pi_lp = torch.full((T, N), -1.1)
+
+    vt = compute_macro_vtrace(
+        pi_log_probs=pi_lp,
+        mu_log_probs=mu_lp,
+        rewards=rewards,
+        dones=dones,
+        v_preds=v_true,
+        v_boot_preds=boot,
+        gamma=1.0,
+        trace_lambda=0.95,
+        clip_rho_threshold=1.0,
+        clip_c_threshold=1.0,
+        normalize_adv=False,
+    )
+    v_targets = vt["v_targets"]
+    advantages = vt["advantages"]
+    assert torch.isfinite(v_targets).all() and torch.isfinite(advantages).all()
+    # At the true value function V*, V-Trace target v_s == V* and PG advantage == 0 identically!
+    assert torch.allclose(v_targets[:5, 0], torch.ones(5), atol=1e-6)
+    assert torch.allclose(v_targets[:7, 1], -torch.ones(7), atol=1e-6)
+    assert torch.allclose(v_targets[:, 2], torch.zeros(T), atol=1e-6)
+    assert torch.allclose(v_targets[:, 3], torch.full((T,), 0.4), atol=1e-6)
+    assert float(advantages[:5, 0].abs().max().item()) < 1e-6
+    assert float(advantages[:7, 1].abs().max().item()) < 1e-6
+    assert float(advantages[:, 3].abs().max().item()) < 1e-6
+
+    # Undiscounted PBRS telescoping check: sum_{t=0}^{L-1} (1.0 * Phi(s_{t+1}) - Phi(s_t)) == Phi(s_L) - Phi(s_0)
+    phi = torch.tensor([0.1, 0.35, -0.2, 0.4, 0.0])  # Phi(s_terminal) = 0
+    pbrs_step = 1.0 * phi[1:] - phi[:-1]
+    assert abs(float(pbrs_step.sum().item()) - float(phi[-1] - phi[0])) < 1e-6
+
+
+def test_b21_alphastar_league_v2_fvar_bc_reset_no_self_clone_and_5_anchors(fast_assets, tmp_path):
+    """
+    Verify Track B2.1 AlphaStar League v2 + Map Corpus + Rust Sheet Stitching:
+      1. `pfsp_weights(mode="var")` peaks at p=0.5 while `mode="hard"` peaks at p=0.0.
+      2. `EloLeague(use_archetype_anchors=True)` registers all 5 distinct archetype anchors.
+      3. `NashLeagueCoordinator` initializes Exploiters with early PBRS warmup while Main stays sparse,
+         excludes self-mirror matches from Exploiter `rolling_scores`, and excludes same-update
+         `main_snap` clones (`created_update == cum_main_upd`) from `main` H2H tournaments.
+      4. `discover_clean_board_corpus` enforces strict train/heldout disjointness and Rust
+         `stitch_prob=1.0` produces valid `32x17` (544-hex) stitched boards.
+    """
+    import numpy as np
+    from training.backends import EpisodeOutcome
+    from training.common import discover_clean_board_corpus
+    from training.league import EloLeague, NashLeagueCoordinator, PayoffMatrix
+
+    # 1. PFSP f_var vs f_hard weighting curves
+    pm = PayoffMatrix(online_decay=1.0, non_stationary_entities=())
+    pm.set_pair_counts("p", "opp_hard", 1, 19, 0)   # p ~ 0.07
+    pm.set_pair_counts("p", "opp_peer", 10, 10, 0)  # p = 0.50
+    pm.set_pair_counts("p", "opp_easy", 19, 1, 0)   # p ~ 0.93
+    cands = ["opp_hard", "opp_peer", "opp_easy"]
+
+    w_var = pm.pfsp_weights("p", cands, p_exp=2.0, mode="var")
+    assert w_var[1] > w_var[0] and w_var[1] > w_var[2], f"f_var must peak at p=0.5: {w_var}"
+    assert abs(w_var[0] - w_var[2]) < 1e-6, f"f_var must be symmetric around 0.5: {w_var}"
+
+    w_hard = pm.pfsp_weights("p", cands, p_exp=2.0, mode="hard")
+    assert w_hard[0] > w_hard[1] > w_hard[2], f"f_hard must decrease monotonically in p: {w_hard}"
+
+    # 2. All 5 explicit tactical archetype anchors registered
+    league = EloLeague(bot_profile="princess_varied", use_archetype_anchors=True)
+    anc_names = {m.name for m in league.anchors()}
+    expected_anchors = {
+        "rust_princess_varied_bot",
+        "rust_hard_tactical_bot",
+        "rust_aggressive_swarm_bot",
+        "rust_ruthless_flanker_bot",
+        "rust_cautious_sniper_bot",
+    }
+    assert expected_anchors.issubset(anc_names), f"Missing archetype anchors: {expected_anchors - anc_names}"
+
+    # 3. Coordinator PBRS warmup, self-mirror exclusion, and clone-free tournament check (CPU-only!)
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2121)
+    agent = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    coord = NashLeagueCoordinator(
+        main_agent=agent,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        role_weights={"main": 2, "main_exploiter": 1, "league_exploiter": 1},
+        team_size=1,
+        num_envs=4,
+        unroll_length=4,
+        envs_per_step=4,
+        microbatch_size=16,
+        max_lag=0,
+        gamma=1.0,
+        bv_weight_init=0.0,
+        kill_weight_init=0.0,
+        exploiter_pbrs_warmup_updates=15,
+        exploiter_pbrs_bv=0.08,
+        exploiter_pbrs_kill=0.25,
+        use_archetype_anchors=True,
+        rolling_window=64,
+        tournament_matches=2,
+        crossplay_matches=0,
+        league_dir=tmp_path / "league_v2_unit",
+        seed=2121,
+        max_rounds=5,
+        max_gpu_temp=0,
+    )
+    try:
+        assert coord._role_shaping["main"] == (0.0, 0.0)
+        assert coord._role_shaping["main_exploiter"] == (0.08, 0.25)
+        assert coord._role_shaping["league_exploiter"] == (0.08, 0.25)
+        assert coord.trackers["main_exploiter"].rolling_scores.maxlen == 64
+
+        # Self-mirror outcomes must NEVER enter Exploiter graduation rolling_scores
+        coord._record_chunk_outcomes(
+            "main_exploiter",
+            [
+                EpisodeOutcome(env_idx=0, won=True, policy_side=0, opponent_name="main_exploiter_live", from_psi=False, policy_steps=12),
+                EpisodeOutcome(env_idx=1, won=False, policy_side=1, opponent_name="main_live", from_psi=False, policy_steps=15),
+            ],
+        )
+        assert list(coord.trackers["main_exploiter"].rolling_scores) == [0.0]
+
+        coord._record_chunk_outcomes(
+            "league_exploiter",
+            [
+                EpisodeOutcome(env_idx=0, won=True, policy_side=0, opponent_name="league_exploiter_live", from_psi=False, policy_steps=12),
+                EpisodeOutcome(env_idx=1, won=True, policy_side=1, opponent_name="rust_aggressive_swarm_bot", from_psi=False, policy_steps=15),
+            ],
+        )
+        assert list(coord.trackers["league_exploiter"].rolling_scores) == [1.0]
+
+        # Same-update main_snap clone (`created_update == cum_main_upd`) must be excluded from Main H2H!
+        coord.league.add_snapshot("main_snap_001", agent, kind="main_snap", created_update=12)
+        tourn = coord.evaluate_league_tournament(cum_main_upd=12, seed=19999)
+        assert "main_snap_001" not in tourn["det_wr_by_opp"], (
+            f"Same-update self-clone main_snap_001 leaked into Main H2H: {tourn['det_wr_by_opp']}"
+        )
+        assert "main_snap_000" in tourn["det_wr_by_opp"]
+    finally:
+        for tr in coord.trackers.values():
+            tr.backend.close()
+
+    # 4. Full corpus train/heldout disjointness + Rust stitch_prob=1.0 32x17 board generation
+    corpus = discover_clean_board_corpus(include_generated=True)
+    assert len(corpus["train_16"]) >= 200
+    assert len(corpus["heldout_16"]) == 20
+    assert len(corpus["heldout_32"]) == 5
+    assert set(corpus["train_16"]).isdisjoint(set(corpus["heldout_16"]))
+    assert set(corpus["train_32"]).isdisjoint(set(corpus["heldout_32"]))
+
+    # Scale-aware board sizing: 2v2 stays 16x17, while 4v4 stitches 16x17+16x17 -> 32x17 (544 hexes)
+    vec_st = rust_sim.VecBattleTechEnv(
+        16,
+        corpus["train_16"][:8],
+        mechs,
+        team_size=4,
+        seed=2122,
+        max_rounds=5,
+        stitch_prob=1.0,
+    )
+    obs_st = vec_st.reset_all()
+    n_stitched_32 = sum(1 for o in obs_st if o["hex_x"].shape[0] == 32 * 17)
+    n_single_16 = sum(1 for o in obs_st if o["hex_x"].shape[0] == 16 * 17)
+    assert n_stitched_32 >= 4, f"Expected stitched 32x17 boards for 4v4 with stitch_prob=1.0, got {n_stitched_32}/16"
+    assert n_stitched_32 + n_single_16 == 16
+    for o in obs_st:
+        assert np.isfinite(o["hex_x"]).all()
+
+
+
 

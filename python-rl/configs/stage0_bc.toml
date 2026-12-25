@@ -1,0 +1,53 @@
+name = "stage0_bc_b21"
+description = "Stage 0 Multi-Map Coherent BC (full official + procedural + stitched 32x17 corpus, gamma=1.0 MC Critic) serving as AlphaStar BC Reset Prior for League v2 Exploiters."
+
+[model]
+hidden_dim = 256
+num_latent_queries = 48
+hgt_stages = "4,2"
+num_heads = 4
+num_val_queries = 4
+use_move_unit_cross_attn = true
+
+[env]
+preset = "combined_arms"
+map_size = "mixed"
+map_pool = "full_plus_random"
+stitch_prob = 0.5
+team_size = 4
+team_sizes = "2,3,4,5"
+max_rounds = 30
+use_deployment = true
+force_mix = "combined_arms"
+skill_diversity = true
+bot_profile = "princess"
+
+[vtrace]
+gamma = 1.0
+
+[batch]
+num_envs = 64
+batch_size = 128
+
+[optim]
+lr = 5.0e-4
+weight_decay = 1.0e-4
+
+[bc]
+source = "rust"
+samples = 60000
+epochs = 5
+bot_temp = 0.05
+critic_weight = 0.25
+winners_only = false
+
+[league]
+eval_matches = 96
+
+[paths]
+checkpoint = "python-rl/model_objects/bc_d256_ca_b21.pt"
+
+[thermal]
+max_gpu_temp = 54
+device = "auto"
+seed = 42

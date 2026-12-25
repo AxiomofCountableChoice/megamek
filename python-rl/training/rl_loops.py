@@ -53,7 +53,7 @@ def train_stage1_vs_bot(
     total_updates: int = 300,
     microbatch_size: int = 64,
     lr: float = 2.0e-4,
-    gamma: float = 0.99,
+    gamma: float = 1.0,
     entropy_coef: float = 0.0005,
     entropy_coef_final: Optional[float] = None,
     critic_coef: float = 0.5,
@@ -74,6 +74,10 @@ def train_stage1_vs_bot(
     eval_5v5: bool = False,
     critic_warmup_updates: int = 0,
     trace_lambda: float = 0.95,
+    clip_rho_threshold: float = 1.0,
+    clip_c_threshold: float = 1.0,
+    max_grad_norm: float = 1.0,
+    weight_decay: float = 1e-4,
     rollout_temperature: float = 1.0,
     normalize_adv: bool = True,
     envs_per_step: int = 0,
@@ -99,6 +103,7 @@ def train_stage1_vs_bot(
     kl_coef: float = 0.0,
     ref_ema_alpha: float = 0.04,
     paired_mirror_train: bool = False,
+    stitch_prob: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Purely model-free Pure 1-Pass Macro-Level IMPALA V-Trace vs. stationary opponent
@@ -117,12 +122,16 @@ def train_stage1_vs_bot(
         max_lag=max_lag,
         gamma=gamma,
         trace_lambda=trace_lambda,
+        clip_rho_threshold=clip_rho_threshold,
+        clip_c_threshold=clip_c_threshold,
         entropy_coef=entropy_coef,
         critic_coef=critic_coef,
         normalize_adv=normalize_adv,
         envs_per_step=envs_per_step,
         microbatch_size=microbatch_size,
         accum_chunks=accum_chunks,
+        max_grad_norm=max_grad_norm,
+        weight_decay=weight_decay,
         resume_opt_state=resume_opt_state,
         role_name="stage1",
         seed=seed,
@@ -190,6 +199,7 @@ def train_stage1_vs_bot(
                 force_mix=force_mix,
                 skill_diversity=skill_diversity,
                 paired_mirror=paired_mirror_train,
+                stitch_prob=stitch_prob,
             )
         backends.append(be)
         workers.append(
@@ -328,6 +338,7 @@ def train_stage1_vs_bot(
                     force_mix=force_mix,
                     skill_diversity=skill_diversity,
                     paired_mirror=True,
+                    stitch_prob=stitch_prob,
                 )
                 metrics["eval_win_rate"] = ev["win_rate"]
                 metrics["eval_score_rate"] = ev["score_rate"]
@@ -349,6 +360,7 @@ def train_stage1_vs_bot(
                         force_mix=force_mix,
                         skill_diversity=skill_diversity,
                         paired_mirror=True,
+                        stitch_prob=stitch_prob,
                     )
                     metrics["eval_4v4_def"] = ev4["win_rate"]
                     zs_str += f" | [4v4-DEF={ev4['win_rate']:.1%}]"
@@ -369,6 +381,7 @@ def train_stage1_vs_bot(
                         force_mix=force_mix,
                         skill_diversity=skill_diversity,
                         paired_mirror=True,
+                        stitch_prob=stitch_prob,
                     )
                     metrics["eval_5v5_hard"] = ev5["win_rate"]
                     zs_str += f" | [5v5-HARD={ev5['win_rate']:.1%}]"
@@ -425,7 +438,7 @@ def train_stage2_league(
     max_lag: int = 1,
     lr: float = 1.0e-4,
     exploiter_lr: Optional[float] = None,
-    gamma: float = 0.99,
+    gamma: float = 1.0,
     entropy_coef: float = 0.0003,
     entropy_coef_final: Optional[float] = None,
     critic_coef: float = 1.0,
@@ -436,24 +449,35 @@ def train_stage2_league(
     psi_prob: float = 0.0,
     bot_profile: str = "princess_varied",
     include_legacy_anchor: bool = False,
+    use_archetype_anchors: bool = True,
     anchor_prob: float = 0.25,
-    mirror_prob: float = 0.35,
+    mirror_prob: float = 0.15,
+    exploiter_focus_prob: float = 0.15,
+    exploiter_mirror_prob: float = 0.15,
+    exploiter_pbrs_warmup_updates: int = 15,
+    exploiter_pbrs_bv: float = 0.08,
+    exploiter_pbrs_kill: float = 0.25,
     snapshot_every: int = 12,
     critic_warmup_updates: int = 0,
     trace_lambda: float = 0.95,
+    clip_rho_threshold: float = 1.0,
+    clip_c_threshold: float = 1.0,
+    max_grad_norm: float = 1.0,
+    weight_decay: float = 1e-4,
     normalize_adv: bool = True,
     league_mode: str = "nash",
     roles: Optional[Sequence[str]] = None,
     role_weights: Optional[Dict[str, int]] = None,
     exploiter_prior_state_dict: Optional[Dict[str, torch.Tensor]] = None,
-    min_exploiter_updates: int = 20,
+    min_exploiter_updates: int = 24,
     max_exploiter_updates: int = 60,
-    main_exploiter_win_threshold: float = 0.55,
-    league_exploiter_win_threshold: float = 0.60,
+    rolling_window: int = 64,
+    main_exploiter_win_threshold: float = 0.60,
+    league_exploiter_win_threshold: float = 0.65,
     online_payoff_decay: float = 0.98,
-    tournament_matches: int = 16,
-    tournament_top_k: int = 4,
-    crossplay_matches: int = 24,
+    tournament_matches: int = 32,
+    tournament_top_k: int = 5,
+    crossplay_matches: int = 32,
     tournament_only: bool = False,
     dashboard_path: Optional[Path] = None,
     league_dir: Optional[Path] = None,
@@ -478,6 +502,7 @@ def train_stage2_league(
     ref_ema_alpha: float = 0.015,
     exploiter_ref_ema_alpha: float = 0.05,
     paired_mirror_train: bool = False,
+    stitch_prob: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Stage 2 Self-Play League entrypoint delegating directly to `NashLeagueCoordinator`.
@@ -510,6 +535,9 @@ def train_stage2_league(
         exploiter_lr=exploiter_lr,
         gamma=gamma,
         trace_lambda=trace_lambda,
+        clip_rho_threshold=clip_rho_threshold,
+        clip_c_threshold=clip_c_threshold,
+        max_grad_norm=max_grad_norm,
         entropy_coef=entropy_coef,
         entropy_coef_final=entropy_coef_final,
         critic_coef=critic_coef,
@@ -521,11 +549,18 @@ def train_stage2_league(
         psi_prob=psi_prob,
         bot_profile=bot_profile,
         include_legacy_anchor=include_legacy_anchor,
+        use_archetype_anchors=use_archetype_anchors,
         anchor_prob=anchor_prob,
         mirror_prob=mirror_prob,
+        exploiter_focus_prob=exploiter_focus_prob,
+        exploiter_mirror_prob=exploiter_mirror_prob,
+        exploiter_pbrs_warmup_updates=exploiter_pbrs_warmup_updates,
+        exploiter_pbrs_bv=exploiter_pbrs_bv,
+        exploiter_pbrs_kill=exploiter_pbrs_kill,
         snapshot_every=snapshot_every,
         min_exploiter_updates=min_exploiter_updates,
         max_exploiter_updates=max_exploiter_updates,
+        rolling_window=rolling_window,
         main_exploiter_win_threshold=main_exploiter_win_threshold,
         league_exploiter_win_threshold=league_exploiter_win_threshold,
         online_payoff_decay=online_payoff_decay,
@@ -550,6 +585,8 @@ def train_stage2_league(
         ref_ema_alpha=ref_ema_alpha,
         exploiter_ref_ema_alpha=exploiter_ref_ema_alpha,
         paired_mirror_train=paired_mirror_train,
+        stitch_prob=stitch_prob,
+        weight_decay=weight_decay,
     )
     if tournament_only:
         return coord.run_tournament_checkpoint(
