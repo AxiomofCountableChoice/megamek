@@ -2352,13 +2352,18 @@ def test_b21_alphastar_league_v2_fvar_bc_reset_no_self_clone_and_5_anchors(fast_
         for tr in coord.trackers.values():
             tr.backend.close()
 
-    # 4. Full corpus train/heldout disjointness + Rust stitch_prob=1.0 32x17 board generation
+    # 4. Full corpus train/heldout disjointness (60 16x17 + 12 32x17 = 72 unseen official maps) + Rust stitch_prob=1.0
+    from training.common import default_training_assets
+
     corpus = discover_clean_board_corpus(include_generated=True)
-    assert len(corpus["train_16"]) >= 200
-    assert len(corpus["heldout_16"]) == 20
-    assert len(corpus["heldout_32"]) == 5
+    assert len(corpus["train_16"]) >= 340
+    assert len(corpus["heldout_16"]) == 60
+    assert len(corpus["heldout_32"]) == 12
     assert set(corpus["train_16"]).isdisjoint(set(corpus["heldout_16"]))
     assert set(corpus["train_32"]).isdisjoint(set(corpus["heldout_32"]))
+    mixed_ho, _ = default_training_assets("combined_arms", map_size="mixed_heldout", map_pool="full_corpus")
+    assert len(mixed_ho) == 72
+    assert set(mixed_ho).isdisjoint(set(corpus["train_16"]) | set(corpus["train_32"]))
 
     # Scale-aware board sizing: 2v2 stays 16x17, while 4v4 stitches 16x17+16x17 -> 32x17 (544 hexes)
     vec_st = rust_sim.VecBattleTechEnv(

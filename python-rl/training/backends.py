@@ -172,10 +172,11 @@ def build_match_schedule(
     start_match: int = 0,
     use_deployment: bool = False,
     map_size: str = "1sheet",
+    map_pool: str = "core10",
     mirror_rosters: bool = False,
 ) -> List[MatchSpec]:
     """Build mirrored, BV-balanced official (`16x17` / `32x17`) board match schedules for `1v1..6v6` (pure-Mech or Combined Arms)."""
-    boards, mechs = default_training_assets(preset, map_size=map_size)
+    boards, mechs = default_training_assets(preset, map_size=map_size, map_pool=map_pool)
     assert len(mechs) >= 2 * team_size, f"Preset '{preset}' needs >= {2 * team_size} units, has {len(mechs)}"
 
     pairs: List[Tuple[List[str], List[str]]] = []

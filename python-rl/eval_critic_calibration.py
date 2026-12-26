@@ -235,7 +235,7 @@ def main() -> None:
     parser.add_argument("--ckpt", type=Path, required=True, help="Path to MegaMekAgent .pt checkpoint")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="combined_arms")
-    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout"], default="mixed")
+    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout", "mixed_heldout"], default="mixed_heldout")
     parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="full_plus_random")
     parser.add_argument("--stitch-prob", type=float, default=0.0)
     parser.add_argument("--matches", type=int, default=32, help="Matches per archetype profile")

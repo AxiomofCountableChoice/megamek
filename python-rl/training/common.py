@@ -57,10 +57,10 @@ def discover_clean_board_corpus(
     Scan official `../mm-data/data/boards` using Rust's exact `Board::from_file().is_clean_v1`
     validator (cached to `generated_maps/clean_corpus_cache.json` for <5ms startup) and return
     strictly disjoint train & held-out splits:
-      - `train_16`:   ~379 clean official 16x17 boards (+ optional procedural 16x17 maps)
-      - `heldout_16`: 20 strictly reserved unseen official 16x17 boards
-      - `train_32`:   ~20 clean official 32x17 boards (+ optional procedural 32x17 maps)
-      - `heldout_32`: 5 strictly reserved unseen official 32x17 boards (always starting with
+      - `train_16`:   351 clean official 16x17 boards (+ optional procedural 16x17 maps -> ~500)
+      - `heldout_16`: 60 strictly reserved unseen official 16x17 boards (~15%, full-span stratified)
+      - `train_32`:   17 clean official 32x17 boards (+ optional procedural 32x17 maps -> ~165)
+      - `heldout_32`: 12 strictly reserved unseen official 32x17 boards (~41%, always starting with
                       `32x17 Grasslands C BattleMat.board` and `32x17 Box Canyon.board`)
     """
     import rust_sim  # type: ignore
@@ -124,20 +124,27 @@ def discover_clean_board_corpus(
     ]
     canon_ho32_set = set(canon_ho32_paths)
 
-    # Deterministic 20-map unseen 16x17 held-out set (strictly disjoint from core10 & train_16)
+    def _stratified_indices(n_total: int, k_pick: int) -> List[int]:
+        if k_pick <= 0 or n_total <= 0:
+            return []
+        if k_pick >= n_total:
+            return list(range(n_total))
+        if k_pick == 1:
+            return [0]
+        return [int(round(i * (n_total - 1) / (k_pick - 1))) for i in range(k_pick)]
+
+    # Deterministic 60-map unseen 16x17 held-out set (~15%, full-span stratified, disjoint from core10 & train_16)
     non_core_16 = [p for p in official_16 if str(Path(p).resolve()) not in core16_set]
-    stride_16 = max(1, len(non_core_16) // 20)
     heldout_16: List[str] = []
     heldout_16_set: set[str] = set()
-    for idx in range(0, len(non_core_16), stride_16):
-        if len(heldout_16) >= 20:
-            break
+    for idx in _stratified_indices(len(non_core_16), 60):
         rp = str(Path(non_core_16[idx]).resolve())
-        heldout_16.append(non_core_16[idx])
-        heldout_16_set.add(rp)
+        if rp not in heldout_16_set:
+            heldout_16.append(non_core_16[idx])
+            heldout_16_set.add(rp)
     train_16 = [p for p in official_16 if str(Path(p).resolve()) not in heldout_16_set]
 
-    # Deterministic 5-map unseen 32x17 held-out set (always starts with Grasslands C & Box Canyon)
+    # Deterministic 12-map unseen 32x17 held-out set (~41%, always starts with Grasslands C & Box Canyon)
     heldout_32: List[str] = list(canon_ho32_paths)
     heldout_32_set: set[str] = set(canon_ho32_set)
     non_core_32 = [
@@ -145,13 +152,12 @@ def discover_clean_board_corpus(
         for p in official_32
         if str(Path(p).resolve()) not in core32_set and str(Path(p).resolve()) not in heldout_32_set
     ]
-    stride_32 = max(1, len(non_core_32) // 3)
-    for idx in range(0, len(non_core_32), stride_32):
-        if len(heldout_32) >= 5:
-            break
+    need_32 = max(0, 12 - len(heldout_32))
+    for idx in _stratified_indices(len(non_core_32), need_32):
         rp = str(Path(non_core_32[idx]).resolve())
-        heldout_32.append(non_core_32[idx])
-        heldout_32_set.add(rp)
+        if rp not in heldout_32_set:
+            heldout_32.append(non_core_32[idx])
+            heldout_32_set.add(rp)
     train_32 = [p for p in official_32 if str(Path(p).resolve()) not in heldout_32_set]
 
     if include_generated and gen_root.is_dir():
@@ -182,11 +188,11 @@ def default_training_assets(
 ) -> Tuple[List[str], List[str]]:
     """
     Return official IntroTech boards & TRO 3025 units.
-      - `map_size`: `1sheet`, `2sheet`, `1sheet_heldout`, `2sheet_heldout`, or `mixed`.
+      - `map_size`: `1sheet`, `2sheet`, `1sheet_heldout`, `2sheet_heldout`, `mixed`, or `mixed_heldout`.
       - `map_pool`:
           * `core10` (default): canonical 5 (16x17) + 5 (32x17) training set for A/B continuity.
-          * `full_corpus`: all ~379 clean official 16x17 + ~20 clean official 32x17 train boards
-            (strictly disjoint from `1sheet_heldout` and `2sheet_heldout`).
+          * `full_corpus`: all 351 clean official 16x17 + 17 clean official 32x17 train boards
+            (strictly disjoint from the 60 `1sheet_heldout` + 12 `2sheet_heldout` = 72 unseen maps).
           * `full_plus_random`: `full_corpus` + MegaMek `MapBankGenerator` procedural `.board` bank
             in `python-rl/generated_maps/` (strictly train-only).
     """
@@ -194,7 +200,7 @@ def default_training_assets(
     pool = str(map_pool or "core10").lower()
     ms = str(map_size or "1sheet").lower()
 
-    if pool in ("full_corpus", "full_plus_random") or ms == "1sheet_heldout":
+    if pool in ("full_corpus", "full_plus_random") or ms in ("1sheet_heldout", "mixed_heldout"):
         corpus = discover_clean_board_corpus(include_generated=(pool == "full_plus_random"))
         boards_1sheet = [Path(p) for p in corpus["train_16"]]
         boards_1sheet_heldout = [Path(p) for p in corpus["heldout_16"]]
@@ -220,9 +226,11 @@ def default_training_assets(
         boards = list(boards_2sheet_heldout)
     elif ms == "mixed":
         boards = list(boards_1sheet) + list(boards_2sheet)
+    elif ms == "mixed_heldout":
+        boards = list(boards_1sheet_heldout) + list(boards_2sheet_heldout)
     else:
         raise ValueError(
-            f"Unknown map_size='{map_size}'; expected '1sheet', '1sheet_heldout', '2sheet', '2sheet_heldout', or 'mixed'"
+            f"Unknown map_size='{map_size}'; expected '1sheet', '1sheet_heldout', '2sheet', '2sheet_heldout', 'mixed', or 'mixed_heldout'"
         )
     base = MM_DATA_DIR / "mekfiles" / "meks" / "3039u"
     veh = MM_DATA_DIR / "mekfiles" / "vehicles" / "3039u"

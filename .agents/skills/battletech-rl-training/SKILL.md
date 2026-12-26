@@ -40,9 +40,9 @@ This workspace skill encodes the empirically verified engineering practices and 
   python-rl/venv/bin/python3 python-rl/train_rl.py --config python-rl/configs/stage2_league_v2.toml \
     --render-dashboard python-rl/model_objects/league_d256_ca_b21/dashboard.html
 
-  # Post-Training Diagnostics: Stratified 5-Archetype Critic Calibration & Held-Out Maps
+  # Post-Training Diagnostics: Stratified 5-Archetype Critic Calibration on 72 Unseen Held-Out Maps
   python-rl/venv/bin/python3 python-rl/eval_critic_calibration.py \
-    --ckpt python-rl/model_objects/rl_d256_ca_b21_nash.pt --map-size 2sheet_heldout --matches 32 --team-size 5
+    --ckpt python-rl/model_objects/rl_d256_ca_b21_nash.pt --map-size mixed_heldout --matches 32 --team-size 5
   ```
 
 ### Stage 0 — Behavioral Cloning (`python-rl/train_bc.py`)

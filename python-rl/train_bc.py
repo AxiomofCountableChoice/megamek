@@ -56,7 +56,7 @@ def main() -> None:
     parser.add_argument("--source", choices=["rust", "megamek"], default="rust")
     parser.add_argument("--ablate", action="store_true", help="Run HGT stage ablation instead of BC training")
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
-    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout"], default="1sheet", help="Board pool: 1sheet, 2sheet, mixed, or heldout")
+    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout", "mixed_heldout"], default="1sheet", help="Board pool: 1sheet, 2sheet, mixed, or heldout")
     parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="core10", help="Official/procedural map corpus pool")
     parser.add_argument("--stitch-prob", type=float, default=0.0, help="Probability of on-the-fly horizontal 2-sheet stitching in Rust (mixed/2sheet)")
     parser.add_argument("--use-deployment", action="store_true", default=False, help="Enable alternating edge-zone GamePhase.DEPLOYMENT")

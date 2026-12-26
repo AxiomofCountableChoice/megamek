@@ -64,7 +64,7 @@ def main() -> None:
     parser.add_argument("--max-lag", type=int, default=1, help="0=strict sync on-policy, 1=1-step prefetch async")
     parser.add_argument("--num-actors", type=int, default=1, help="Number of concurrent Stage 1 actor threads")
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
-    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout"], default="1sheet", help="Board pool: 1sheet, 2sheet, mixed, or heldout")
+    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout", "mixed_heldout"], default="1sheet", help="Board pool: 1sheet, 2sheet, mixed, or heldout")
     parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="core10", help="Official/procedural map corpus pool")
     parser.add_argument("--stitch-prob", type=float, default=0.0, help="Probability of on-the-fly horizontal 2-sheet stitching in Rust")
     parser.add_argument("--use-deployment", action="store_true", default=False, help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
