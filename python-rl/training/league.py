@@ -717,7 +717,7 @@ def evaluate_head_to_head_rust(
                             wave_done[i] = True
                             completed += 1
                             w = res.winners[i]
-                            if w is None:
+                            if w is None or int(w) not in (0, 1):
                                 draws += 1
                             elif int(w) == sides[i]:
                                 wins += 1

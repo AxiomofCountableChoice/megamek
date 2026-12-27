@@ -697,7 +697,7 @@ def evaluate_vs_rust_bot(
                     wave_done[i] = True
                     completed += 1
                     w = winners[i]
-                    if w is None:
+                    if w is None or int(w) not in (0, 1):
                         draws += 1
                     elif int(w) == policy_sides[i]:
                         wins += 1

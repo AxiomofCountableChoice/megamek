@@ -186,7 +186,7 @@ def evaluate_critic_calibration(
             for env_i in range(wave_target):
                 if not wave_done[env_i] and bool(dones[env_i]):
                     w = winners[env_i]
-                    if w is None:
+                    if w is None or int(w) not in (0, 1):
                         z = 0.0
                         draws += 1
                     elif int(w) == policy_sides[env_i]:

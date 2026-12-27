@@ -891,7 +891,7 @@ class ImpalaActorWorker:
 
                 if is_done:
                     w = winners[i]
-                    won = None if w is None else (int(w) == ms)
+                    won = None if (w is None or int(w) not in (0, 1)) else (int(w) == ms)
                     ep_opp = self._env_opponents[i]
                     assert ep_opp is not None
                     outcomes.append(
@@ -1091,7 +1091,7 @@ class ImpalaActorWorker:
                         self._env_ep_steps[i] += 1
                     if bool(dones_np[i]):
                         w = winners[i]
-                        won = None if w is None else (int(w) == main_sides[i])
+                        won = None if (w is None or int(w) not in (0, 1)) else (int(w) == main_sides[i])
                         ep_opp = self._env_opponents[i]
                         assert ep_opp is not None
                         outcomes.append(

@@ -471,7 +471,8 @@ class RustSimBackend:
         for i in range(self.num_envs):
             if bool(dones_arr[i]):
                 w = winners[i]
-                won = None if w is None else (int(w) == self.policy_sides[i])
+                w_norm = None if (w is None or int(w) not in (0, 1)) else int(w)
+                won = None if w_norm is None else (w_norm == self.policy_sides[i])
                 outcomes.append(
                     EpisodeOutcome(
                         env_idx=i,
@@ -485,7 +486,7 @@ class RustSimBackend:
             obs_list=list(next_obs),
             rewards=np.asarray(rews_np, dtype=np.float32),
             dones=dones_arr,
-            winners=[None if w is None else int(w) for w in winners],
+            winners=[None if (w is None or int(w) not in (0, 1)) else int(w) for w in winners],
             outcomes=outcomes,
             from_psi_flags=from_psi_flags,
         )
@@ -502,7 +503,7 @@ class RustSimBackend:
             obs_list=list(next_obs),
             rewards=np.asarray(rews_np, dtype=np.float32),
             dones=dones_arr,
-            winners=[None if w is None else int(w) for w in winners],
+            winners=[None if (w is None or int(w) not in (0, 1)) else int(w) for w in winners],
             from_psi_flags=from_psi_flags,
         )
 

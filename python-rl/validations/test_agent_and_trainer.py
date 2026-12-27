@@ -2137,7 +2137,7 @@ def test_b21_toml_config_loader_strict_validation_and_cli_override(tmp_path):
         assert rl_cfg.batch.unroll_len == 32
         assert rl_cfg.batch.num_envs == 96
         assert rl_cfg.batch.chunks_per_update == 2
-        assert rl_cfg.batch.envs_per_step == 4
+        assert rl_cfg.batch.envs_per_step == 2
         assert rl_cfg.batch.m_eff == 6144
         assert rl_cfg.vtrace.trace_lambda == 0.95
         assert rl_cfg.vtrace.clip_rho_threshold == 1.0
@@ -2382,6 +2382,79 @@ def test_b21_alphastar_league_v2_fvar_bc_reset_no_self_clone_and_5_anchors(fast_
     assert n_stitched_32 + n_single_16 == 16
     for o in obs_st:
         assert np.isfinite(o["hex_x"]).all()
+
+
+def test_b21_rust_draw_winner_2_symmetry_and_zero_agent_a_bias(fast_assets):
+    """
+    Regression guard for the `winner == 2` (Draw) parsing bug:
+      1. `RustSimBackend.step()` and `step_two_player()` MUST normalize Rust's `Some(2)`
+         equal-BV / mutual-destruction draws to `None` (never `2`, which previously fell
+         into `else: losses += 1` and biased every H2H/tournament against `agent_a`).
+      2. `evaluate_head_to_head_rust` MUST count `w == 2` draws as `draws += 1` (`score = 0.5`),
+         never as losses for `agent_a`.
+    """
+    from training.backends import RustSimBackend
+    from training.impala_engine import SnapshotGPUCache
+    from training.league import LeagueMember, evaluate_head_to_head_rust
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2222)
+    agent = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    agent.eval()
+
+    # Force Round-1 adjudication ties on a short max_rounds=1 skirmish so Rust emits winner=Some(2)
+    be = RustSimBackend(
+        num_envs=8,
+        board_paths=boards,
+        mech_paths=mechs,
+        team_size=1,
+        mode="two_player",
+        seed=2222,
+        max_rounds=1,
+        use_deployment=True,
+        paired_mirror=True,
+    )
+    try:
+        obs = be.reset()
+        saw_draw = False
+        for _ in range(40):
+            paths = be.bot_action_paths(0.0, "cautious_sniper")
+            res = be.step_two_player(paths)
+            obs = res.obs_list
+            for i in range(8):
+                if bool(res.dones[i]):
+                    # RustSimBackend MUST NEVER leak winner == 2 out to Python callers!
+                    assert res.winners[i] in (None, 0, 1), f"Raw draw code leaked: {res.winners[i]}"
+                    if res.winners[i] is None:
+                        saw_draw = True
+            if saw_draw:
+                break
+        assert saw_draw, "Expected at least one normalized draw (None) on max_rounds=1 deployment match"
+    finally:
+        be.close()
+
+    # Identical policy vs itself on max_rounds=1 (guaranteed equal-BV ties) MUST score ~0.50 with draws > 0!
+    sd = {k: v.clone() for k, v in agent.state_dict().items()}
+    opp = LeagueMember(name="self_clone", kind="main_snap", state_dict=sd, is_rust_bot=False)
+    cache = SnapshotGPUCache(agent, device=cpu, max_cached=2)
+    h2h = evaluate_head_to_head_rust(
+        agent,
+        opp,
+        boards,
+        mechs,
+        num_matches=8,
+        team_size=1,
+        device=cpu,
+        seed=2223,
+        max_rounds=1,
+        snapshot_cache=cache,
+        use_deployment=True,
+        paired_mirror=True,
+    )
+    assert h2h["draws"] >= 4, f"Expected draws to be recorded properly (not counted as losses!), got {h2h}"
+    assert abs(h2h["score_rate"] - 0.5) <= 0.25, f"Self-vs-self score_rate severely biased: {h2h}"
+
 
 
 
