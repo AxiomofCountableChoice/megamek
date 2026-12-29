@@ -9,6 +9,7 @@ pub mod combat;
 pub mod heat;
 pub mod invariants;
 pub mod los;
+pub mod matchup;
 pub mod movement;
 pub mod mtf;
 pub mod physical;
@@ -203,5 +204,199 @@ mod tests {
                 assert!((a - b).abs() < 1e-5, "SE(2) LOSTarget invariance violated: {} vs {}", a, b);
             }
         }
+    }
+
+    #[test]
+    fn test_b22_asymmetric_archetype_pools_and_bv2_balance() {
+        use std::sync::Arc;
+        use crate::blk::{load_unit_template, UnitTemplate};
+        use crate::matchup::{
+            sample_asymmetric_lances_with_skills, AsymmetricArchetype, UnitArchetypePools,
+        };
+        use crate::types::bv_skill_multiplier;
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../mm-data/data/mekfiles");
+        let unit_files = [
+            "meks/3039u/Atlas AS7-D.mtf",
+            "meks/3039u/Awesome AWS-8Q.mtf",
+            "meks/3039u/Catapult CPLT-C1.mtf",
+            "meks/3039u/Centurion CN9-A.mtf",
+            "meks/3039u/Griffin GRF-1N.mtf",
+            "meks/3039u/Hunchback HBK-4G.mtf",
+            "meks/3039u/Jenner JR7-D.mtf",
+            "meks/3039u/Panther PNT-9R.mtf",
+            "meks/3039u/Shadow Hawk SHD-2H.mtf",
+            "meks/3039u/Thunderbolt TDR-5S.mtf",
+            "meks/3039u/Warhammer WHM-6R.mtf",
+            "meks/3039u/Wolverine WVR-6R.mtf",
+            "meks/3039u/Goliath GOL-1H.mtf",
+            "meks/3039u/Scorpion SCP-1N.mtf",
+            "vehicles/3039u/Demolisher Heavy Tank (Mk. II).blk",
+            "vehicles/3039u/Schrek PPC Carrier.blk",
+            "vehicles/3039u/Manticore Heavy Tank.blk",
+            "vehicles/3039u/Bulldog Medium Tank.blk",
+            "vehicles/3039u/Scorpion Light Tank.blk",
+            "vehicles/3039u/Vedette Medium Tank.blk",
+            "vehicles/3039u/LRM Carrier.blk",
+            "vehicles/3039u/SRM Carrier.blk",
+            "vehicles/3039u/Hetzer Wheeled Assault Gun.blk",
+            "vehicles/3039u/Striker Light Tank.blk",
+            "vehicles/3039u/Pegasus Scout Hover Tank.blk",
+            "vehicles/3039u/Saladin Assault Hover Tank.blk",
+            "infantry/TW/IS Platoons/Foot Platoon (Rifle).blk",
+            "infantry/TW/IS Platoons/Foot Platoon (Laser).blk",
+            "infantry/TW/IS Platoons/Motorized Platoon (SRM).blk",
+            "infantry/TW/IS Platoons/Motorized Platoon (MG).blk",
+            "infantry/TW/IS Platoons/Jump Platoon (Laser).blk",
+            "infantry/TW/IS Platoons/Jump Platoon (SRM).blk",
+        ];
+        let mut mechs: Vec<Arc<(UnitTemplate, String, f32)>> = Vec::new();
+        for rel in unit_files {
+            let p = root.join(rel);
+            assert!(p.is_file(), "Missing unit file {:?}", p);
+            let tpl = load_unit_template(&p).unwrap();
+            let bv = (tpl.initial_bv().max(1)) as f32;
+            mechs.push(Arc::new((tpl, rel.to_string(), bv)));
+        }
+        assert_eq!(mechs.len(), 32);
+
+        let pools = UnitArchetypePools::from_templates(&mechs);
+        assert!(!pools.sniper.is_empty() && !pools.brawler.is_empty());
+        assert!(!pools.cavalry.is_empty() && !pools.anvil.is_empty());
+        assert!(!pools.glass_cannon.is_empty() && !pools.zombie.is_empty());
+        assert!(!pools.pure_mek.is_empty() && !pools.armor_infantry.is_empty());
+        assert!(!pools.heavy_elite.is_empty() && !pools.light_swarm.is_empty());
+
+        let mut rng = FastRng::from_seed(202604);
+        let mut max_rel_bv = 0.0f32;
+        let mut uneven_seen = 0usize;
+        for arch in AsymmetricArchetype::ALL {
+            for trial in 0..40 {
+                let ts = 2 + (trial % 4);
+                let (t0, t1, sk0, sk1, got) = sample_asymmetric_lances_with_skills(
+                    &mechs,
+                    &pools,
+                    ts,
+                    true,
+                    Some(arch),
+                    &mut rng,
+                );
+                assert_eq!(got, arch);
+                assert_eq!(t0.len(), sk0.len());
+                assert_eq!(t1.len(), sk1.len());
+                if t0.len() != t1.len() {
+                    uneven_seen += 1;
+                }
+                let bv_fn = |ids: &[usize], sks: &[(u8, u8)]| -> f32 {
+                    ids.iter()
+                        .zip(sks.iter())
+                        .map(|(&i, &(g, p))| {
+                            let is_inf = matches!(mechs[i].0, UnitTemplate::Infantry(_));
+                            mechs[i].2 * bv_skill_multiplier(g, p, is_inf)
+                        })
+                        .sum()
+                };
+                let b0 = bv_fn(&t0, &sk0);
+                let b1 = bv_fn(&t1, &sk1);
+                let rel = (b0 - b1).abs() / b0.max(b1).max(1.0);
+                max_rel_bv = max_rel_bv.max(rel);
+                assert!(
+                    rel <= 0.12,
+                    "Archetype {:?} produced excessive BV2 gap {:.3} ({:.0} vs {:.0})",
+                    arch,
+                    rel,
+                    b0,
+                    b1
+                );
+            }
+        }
+        assert!(uneven_seen >= 80, "Expected abundant uneven unit-count matchups, saw {}", uneven_seen);
+        assert!(max_rel_bv <= 0.12);
+    }
+
+    #[test]
+    fn test_b22_cumulative_center_control_tiebreaker_r180_and_zero_sum() {
+        use crate::board::Board;
+        use crate::mtf::MechTemplate;
+        use crate::state::{GameState, MacroAction};
+        use crate::unit::Unit;
+
+        let mtf = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mm-data/data/mekfiles/meks/3039u/Hunchback HBK-4G.mtf");
+        assert!(mtf.is_file(), "Missing Hunchback MTF at {:?}", mtf);
+        let tpl = MechTemplate::from_file(&mtf).unwrap();
+        let board = Board::new_clear(32, 17);
+        let rot = board.rotated_180();
+
+        // 1. Exact R_180 invariance of IdealHex center distance across all hexes of 32x17 board
+        let mk_state = |b: &Board, p0_pos: Coords, p1_pos: Coords, max_r: u16, alpha: f32| {
+            let u0 = Unit::from_template(1, 0, 1, &tpl, String::new(), p0_pos, Facing::new(1), Some(b));
+            let u1 = Unit::from_template(2, 1, 2, &tpl, String::new(), p1_pos, Facing::new(4), Some(b));
+            let mut rng = FastRng::from_seed(11);
+            let mut gs = GameState::new(b.clone(), String::new(), vec![u0, u1], max_r, false, &mut rng);
+            gs.bv_weight = 0.0;
+            gs.kill_weight = 0.0;
+            gs.shaping_gamma = 1.0;
+            gs.prev_potential = 0.0;
+            gs.center_control_weight = alpha;
+            gs
+        };
+
+        // P0 near center (14, 8), P1 edge-camping at (30, 8)
+        let mut s_orig = mk_state(&board, Coords::new(14, 8), Coords::new(30, 8), 2, 0.5);
+        let d_orig = s_orig.team_center_distances();
+        assert!(d_orig[0] + 10.0 < d_orig[1], "Expected P0 much closer to center: {:?}", d_orig);
+
+        // Under R_180 rotation, P0 at R_180(30,8)=(1,8) edge-camps while P1 at R_180(14,8)=(17,8) holds center
+        let mut s_rot = mk_state(&rot, Coords::new(31 - 30, 16 - 8), Coords::new(31 - 14, 16 - 8), 2, 0.5);
+        let d_rot = s_rot.team_center_distances();
+        assert!(
+            (d_orig[0] - d_rot[1]).abs() < 1e-10 && (d_orig[1] - d_rot[0]).abs() < 1e-10,
+            "Center distance R_180 invariance violated: orig={:?} vs rot={:?}",
+            d_orig,
+            d_rot
+        );
+
+        // Run both states passively to max_rounds=2 -> exact zero intermediate reward, exact ±0.5 terminal payoff,
+        // and exact R_180 winner flip (P0 wins orig, P1 wins rot)
+        let run_passive = |gs: &mut GameState| -> (Vec<[f32; 2]>, Option<u8>) {
+            let mut rng = FastRng::from_seed(99);
+            let mut rews = Vec::new();
+            while !gs.done {
+                let uid = gs.units[gs.eligible_unit_indices(gs.active_player)[0]].id;
+                let out = gs
+                    .apply_macro_action(MacroAction::Pass { unit_id: uid }, &mut rng)
+                    .unwrap();
+                assert!((out.rewards[0] + out.rewards[1]).abs() < 1e-7, "Strict zero-sum violated");
+                rews.push(out.rewards);
+            }
+            (rews, gs.winner)
+        };
+        let (r_orig, w_orig) = run_passive(&mut s_orig);
+        let (r_rot, w_rot) = run_passive(&mut s_rot);
+        assert_eq!(w_orig, Some(0));
+        assert_eq!(w_rot, Some(1));
+        assert_eq!(s_orig.center_dist_rounds, 2);
+        // Zero intermediate rewards on every non-terminal step!
+        for r in &r_orig[..r_orig.len() - 1] {
+            assert_eq!(r[0], 0.0);
+        }
+        assert!((r_orig.last().unwrap()[0] - 0.5).abs() < 1e-6);
+        assert!((r_rot.last().unwrap()[0] + 0.5).abs() < 1e-6);
+
+        // 2. Combat BV difference >= 2% MUST strictly override center control with full ±1.0 payoff!
+        let mut s_combat = mk_state(&board, Coords::new(15, 8), Coords::new(30, 8), 1, 0.5);
+        // Damage P0 armor by > 10% so P1 leads on combat BV despite P0 holding center
+        s_combat.units[0].armor_front[1] = 0;
+        s_combat.units[0].armor_front[2] = 0;
+        let (r_comb, w_comb) = run_passive(&mut s_combat);
+        assert_eq!(w_comb, Some(1), "Real combat BV lead must override center tiebreak");
+        assert!((r_comb.last().unwrap()[0] + 1.0).abs() < 1e-6, "Real combat win must pay full -1.0");
+
+        // 3. When alpha_cc == 0.0, exact MegaMek BV-only tie remains Draw (winner=Some(2), reward=0.0)
+        let mut s_legacy = mk_state(&board, Coords::new(14, 8), Coords::new(30, 8), 1, 0.0);
+        let (r_leg, w_leg) = run_passive(&mut s_legacy);
+        assert_eq!(w_leg, Some(2));
+        assert_eq!(r_leg.last().unwrap()[0], 0.0);
     }
 }

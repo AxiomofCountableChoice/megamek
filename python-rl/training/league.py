@@ -957,6 +957,7 @@ class NashLeagueCoordinator:
         max_grad_norm: float = 1.0,
         entropy_coef: float = 0.0003,
         entropy_coef_final: Optional[float] = None,
+        exploiter_entropy_coef: Optional[float] = None,
         critic_coef: float = 1.0,
         normalize_adv: bool = True,
         bv_weight_init: float = 0.0,
@@ -1004,6 +1005,8 @@ class NashLeagueCoordinator:
         exploiter_ref_ema_alpha: float = 0.05,
         paired_mirror_train: bool = False,
         stitch_prob: float = 0.0,
+        asymmetric_prob: float = 0.0,
+        center_control_weight: float = 0.0,
         weight_decay: float = 1e-4,
     ) -> None:
         self.board_paths = list(board_paths)
@@ -1032,6 +1035,9 @@ class NashLeagueCoordinator:
         self.entropy_coef = float(entropy_coef)
         self.entropy_coef_final = (
             float(entropy_coef) if entropy_coef_final is None else float(entropy_coef_final)
+        )
+        self.exploiter_entropy_coef = (
+            float(exploiter_entropy_coef) if exploiter_entropy_coef is not None else None
         )
         self.bv_weight_init = float(bv_weight_init)
         self.bv_weight_final = float(bv_weight_final)
@@ -1072,6 +1078,8 @@ class NashLeagueCoordinator:
         self.exploiter_ref_ema_alpha = float(exploiter_ref_ema_alpha)
         self.paired_mirror_train = bool(paired_mirror_train)
         self.stitch_prob = float(stitch_prob)
+        self.asymmetric_prob = float(asymmetric_prob)
+        self.center_control_weight = float(center_control_weight)
         self.seed = int(seed)
         self.max_rounds = int(max_rounds)
 
@@ -1192,7 +1200,11 @@ class NashLeagueCoordinator:
                 trace_lambda=trace_lambda,
                 clip_rho_threshold=self.clip_rho_threshold,
                 clip_c_threshold=self.clip_c_threshold,
-                entropy_coef=self.entropy_coef,
+                entropy_coef=(
+                    self.entropy_coef
+                    if (role == "main" or self.exploiter_entropy_coef is None)
+                    else self.exploiter_entropy_coef
+                ),
                 critic_coef=critic_coef,
                 normalize_adv=normalize_adv,
                 envs_per_step=envs_per_step,
@@ -1231,6 +1243,8 @@ class NashLeagueCoordinator:
                 skill_diversity=self.skill_diversity,
                 paired_mirror=self.paired_mirror_train,
                 stitch_prob=self.stitch_prob,
+                asymmetric_prob=self.asymmetric_prob,
+                center_control_weight=self.center_control_weight,
             )
             worker = ImpalaActorWorker(
                 worker_id=r_idx,
@@ -2229,9 +2243,14 @@ class NashLeagueCoordinator:
                         continue
                     fresh_chunks.append(chunk)
                 in_warmup = (role == "main") and (main_upd < critic_warmup_updates)
+                role_ent = (
+                    cur_ent
+                    if (role == "main" or self.exploiter_entropy_coef is None)
+                    else self.exploiter_entropy_coef
+                )
                 res = tr.engine.learn_from_chunks(
                     fresh_chunks,
-                    entropy_coef=cur_ent,
+                    entropy_coef=role_ent,
                     in_critic_warmup=in_warmup,
                 )
                 self._record_chunk_outcomes(role, res["outcomes"])

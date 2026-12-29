@@ -59,6 +59,8 @@ def generate_rust_bot_bc_dataset(
     force_mix: str = "uniform",
     skill_diversity: bool = False,
     stitch_prob: float = 0.0,
+    asymmetric_prob: float = 0.0,
+    center_control_weight: float = 0.0,
 ) -> List[BCSample]:
     """
     Generate schema-exact `(obs, canonical_action_path, mc_return)` demonstrations
@@ -78,6 +80,8 @@ def generate_rust_bot_bc_dataset(
         force_mix=str(force_mix),
         skill_diversity=bool(skill_diversity),
         stitch_prob=float(stitch_prob),
+        asymmetric_prob=float(asymmetric_prob),
+        center_control_weight=float(center_control_weight),
     )
     vec.set_bot_profile(bot_profile)
     vec.set_shaping_weights(bv_weight, kill_weight, float(gamma))

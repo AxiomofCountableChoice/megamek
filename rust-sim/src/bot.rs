@@ -120,6 +120,19 @@ pub struct PrincessPersonality {
     pub range_bias: f32,
     pub focus_fire_mult: f32,
     pub heat_tolerance: f32,
+    /// MegaMek `BasicPathRanker.calculateMovementMod`: Pass-2 TMM mobility reward
+    /// (`TMM * favor_tmm_bonus`, mirroring `DEFAULT_HARD` `tmm=4` & `RUTHLESS` `tmm=8`).
+    /// `0.0` on `DEFAULT` (`Princess`) for exact legacy parity.
+    pub favor_tmm_bonus: f32,
+    /// MegaMek `BasicPathRanker.calculateCrowdingTolerance` level in `[0, 10]`:
+    /// penalizes friendly clumping (`<= ceil(level * 1.3)`) AND enemy closing inside
+    /// `ceil(max(3, 0.6 * max_weapon_range))` so long-range units kite brawlers.
+    pub anti_crowding_level: f32,
+    /// Authentic standoff sniper / kiter mode (`CautiousSniper`): unclamped `<= 21` hex
+    /// standoff envelope, mid-board ridge-holding (no suicide-charge into edge-campers),
+    /// active kiting when enemies close inside preferred range, and `UtilityPathRanker`
+    /// open-exposure / LOS-breaking fallback penalty.
+    pub sniper_standoff: bool,
 }
 
 impl Default for PrincessPersonality {
@@ -143,23 +156,30 @@ impl PrincessPersonality {
             range_bias: 0.0,
             focus_fire_mult: 1.25,
             heat_tolerance: 1.00,
+            favor_tmm_bonus: 0.0,
+            anti_crowding_level: 0.0,
+            sniper_standoff: false,
         }
     }
 
-    /// MegaMek `RUTHLESS`: high TMM, strong anti-crowding, flanking, high self-preservation & aggression.
+    /// MegaMek `RUTHLESS`: high TMM (`tmm=8`), strong anti-crowding, flanking,
+    /// high self-preservation & aggression.
     pub const fn ruthless() -> Self {
         Self {
-            tmm_weight: 1.85,
-            cover_weight: 1.15,
+            tmm_weight: 2.35,
+            cover_weight: 1.05,
             fall_shame: 11.5,
-            herd_weight: 0.25,
-            anti_crowd_weight: 2.40,
+            herd_weight: 0.70,
+            anti_crowd_weight: 2.10,
             bravery_scale: 1.65,
-            self_pres_scale: 1.38,
+            self_pres_scale: 1.30,
             aggression_scale: 1.25,
             range_bias: -1.0,
-            focus_fire_mult: 1.20,
+            focus_fire_mult: 1.30,
             heat_tolerance: 0.95,
+            favor_tmm_bonus: 4.0,
+            anti_crowding_level: 4.5,
+            sniper_standoff: false,
         }
     }
 
@@ -177,23 +197,31 @@ impl PrincessPersonality {
             range_bias: -5.5,
             focus_fire_mult: 1.25,
             heat_tolerance: 0.55,
+            favor_tmm_bonus: 0.0,
+            anti_crowding_level: 0.0,
+            sniper_standoff: false,
         }
     }
 
-    /// MegaMek `CAUTIOUS_SNIPER` (non-fleeing): long-range terrain defense, high self-preservation.
+    /// Authentic MegaMek `CAUTIOUS_SNIPER` (non-fleeing): long-range `<= 21` hex standoff,
+    /// mid-board elevated/woods ridge holding (refuses to charge edge-campers), `0.6 * maxRange`
+    /// enemy-closing kiting/back-pedaling, and `UtilityPathRanker` open-exposure fallback.
     pub const fn cautious_sniper() -> Self {
         Self {
             tmm_weight: 1.55,
-            cover_weight: 1.95,
+            cover_weight: 2.10,
             fall_shame: 18.0,
-            herd_weight: 1.55,
-            anti_crowd_weight: 1.15,
-            bravery_scale: 0.90,
+            herd_weight: 1.45,
+            anti_crowd_weight: 1.35,
+            bravery_scale: 0.95,
             self_pres_scale: 2.15,
             aggression_scale: 0.10,
             range_bias: 4.5,
             focus_fire_mult: 1.35,
             heat_tolerance: 1.40,
+            favor_tmm_bonus: 2.6,
+            anti_crowding_level: 6.0,
+            sniper_standoff: true,
         }
     }
 
@@ -211,13 +239,16 @@ impl PrincessPersonality {
             range_bias: 0.0,
             focus_fire_mult: 1.55,
             heat_tolerance: 1.05,
+            favor_tmm_bonus: 1.5,
+            anti_crowding_level: 2.0,
+            sniper_standoff: false,
         }
     }
 
     /// MegaMek `PIRATE`: aggressive wolfpack focus-fire rush with moderate flanking/TMM.
     pub const fn pirate() -> Self {
         Self {
-            tmm_weight: 1.35,
+            tmm_weight: 1.45,
             cover_weight: 0.70,
             fall_shame: 6.5,
             herd_weight: 1.75,
@@ -228,6 +259,9 @@ impl PrincessPersonality {
             range_bias: -1.5,
             focus_fire_mult: 1.50,
             heat_tolerance: 0.78,
+            favor_tmm_bonus: 3.5,
+            anti_crowding_level: 3.0,
+            sniper_standoff: false,
         }
     }
 
@@ -235,7 +269,7 @@ impl PrincessPersonality {
     /// flanking/kick pressure specifically engineered to punish stationary low-TMM woods-camping.
     pub const fn aggressive_swarm() -> Self {
         Self {
-            tmm_weight: 1.55,
+            tmm_weight: 1.85,
             cover_weight: 0.45,
             fall_shame: 5.5,
             herd_weight: 1.45,
@@ -246,45 +280,53 @@ impl PrincessPersonality {
             range_bias: -4.0,
             focus_fire_mult: 1.55,
             heat_tolerance: 0.68,
+            favor_tmm_bonus: 2.8,
+            anti_crowding_level: 1.5,
+            sniper_standoff: false,
         }
     }
 
-    /// Disciplined harder Princess profile mirroring MegaMek `DEFAULT_HARD` / `HARD_UTILITY`
-    /// (`agg=6, pres=6, fall=6, herd=6, brav=7, anti=2, tmm=4`, strong focus fire & flanking).
+    /// Disciplined harder Princess profile mirroring live MegaMek `DEFAULT_HARD`
+    /// (`agg=6, pres=6, fall=6, herd=6, brav=7, anti=2, tmm=4`): mobile high-TMM gunnery,
+    /// long-range anti-crowding spacing, cover discipline, and concentrated focus fire.
     pub const fn hard_tactical() -> Self {
         Self {
-            tmm_weight: 1.40,
-            cover_weight: 1.35,
+            tmm_weight: 1.85,
+            cover_weight: 1.30,
             fall_shame: 11.5,
             herd_weight: 1.35,
-            anti_crowd_weight: 1.65,
-            bravery_scale: 1.65,
-            self_pres_scale: 1.25,
+            anti_crowd_weight: 1.55,
+            bravery_scale: 1.70,
+            self_pres_scale: 1.22,
             aggression_scale: 0.90,
             range_bias: -0.5,
             focus_fire_mult: 1.55,
             heat_tolerance: 0.95,
+            favor_tmm_bonus: 3.1,
+            anti_crowding_level: 2.0,
+            sniper_standoff: false,
         }
     }
 
-    /// Sample across authentic Princess archetypes with strong rush/flank representation
-    /// (`4/16 DEFAULT`, `4/16 HARD_TACTICAL`, `3/16 AGGRESSIVE_SWARM`, `2/16 RUTHLESS`,
-    /// `1/16 PIRATE`, `1/16 COHESIVE_LANCE`, `1/16 CAUTIOUS_SNIPER`) + mild ±15% continuous jitter.
+    /// Sample across authentic Princess archetypes spanning the full tactical triangle
+    /// (Rushers <-> Mobile Balanced <-> Ridge-Holding Kiting Snipers):
+    /// `2/16 DEFAULT`, `4/16 HARD_TACTICAL`, `3/16 AGGRESSIVE_SWARM`, `2/16 RUTHLESS`,
+    /// `3/16 CAUTIOUS_SNIPER`, `1/16 PIRATE`, `1/16 COHESIVE_LANCE` + mild ±15% continuous jitter.
     pub fn sample_varied(rng: &mut impl RngSource) -> Self {
         let base = match rng.random_int(16) {
-            0..=3 => Self::default_balanced(),
-            4..=7 => Self::hard_tactical(),
-            8..=10 => Self::aggressive_swarm(),
-            11..=12 => Self::ruthless(),
-            13 => Self::pirate(),
-            14 => Self::cohesive_lance(),
-            _ => Self::cautious_sniper(),
+            0..=1 => Self::default_balanced(),
+            2..=5 => Self::hard_tactical(),
+            6..=8 => Self::aggressive_swarm(),
+            9..=10 => Self::ruthless(),
+            11..=13 => Self::cautious_sniper(),
+            14 => Self::pirate(),
+            _ => Self::cohesive_lance(),
         };
         let mut jitter = || 0.85 + 0.30 * (rng.random_int(10_000) as f32 / 10_000.0);
         let j_focus = 0.92 + 0.16 * ((jitter() - 0.85) / 0.30);
         Self {
-            tmm_weight: (base.tmm_weight * jitter()).clamp(0.15, 2.5),
-            cover_weight: (base.cover_weight * jitter()).clamp(0.25, 2.0),
+            tmm_weight: (base.tmm_weight * jitter()).clamp(0.15, 2.8),
+            cover_weight: (base.cover_weight * jitter()).clamp(0.25, 2.3),
             fall_shame: (base.fall_shame * jitter()).clamp(2.0, 20.0),
             herd_weight: (base.herd_weight * jitter()).clamp(0.1, 2.4),
             anti_crowd_weight: (base.anti_crowd_weight * jitter()).clamp(0.1, 3.0),
@@ -294,6 +336,17 @@ impl PrincessPersonality {
             range_bias: (base.range_bias + (jitter() - 1.0) * 3.0).clamp(-7.0, 5.5),
             focus_fire_mult: (base.focus_fire_mult * j_focus).clamp(1.05, 1.8),
             heat_tolerance: (base.heat_tolerance * jitter()).clamp(0.5, 1.6),
+            favor_tmm_bonus: if base.favor_tmm_bonus > 0.0 {
+                (base.favor_tmm_bonus * jitter()).clamp(0.5, 8.0)
+            } else {
+                0.0
+            },
+            anti_crowding_level: if base.anti_crowding_level > 0.0 {
+                (base.anti_crowding_level * jitter()).clamp(1.0, 9.0)
+            } else {
+                0.0
+            },
+            sniper_standoff: base.sniper_standoff,
         }
     }
 }
@@ -464,6 +517,48 @@ fn optimal_engagement_range(u: &Unit) -> f32 {
         if u.unit_class.is_mek() { 1.0 } else { 6.0 }
     } else {
         (num / den).clamp(1.0, 14.0)
+    }
+}
+
+/// Maximum operable weapon range (in hexes) across all ready weapons on `u`
+/// (matches MegaMek `Princess.getMaxWeaponRange` for `BasicPathRanker.calculateCrowdingTolerance`).
+fn max_ready_weapon_range(u: &Unit) -> f32 {
+    if u.unit_class == UnitClass::Infantry {
+        return ((u.infantry_range as f32) * 3.0).max(3.0);
+    }
+    let mut max_r = 0u8;
+    for (wi, wm) in u.weapons.iter().enumerate() {
+        if u.weapon_ready(wi) {
+            max_r = max_r.max(wm.kind.spec().long_range);
+        }
+    }
+    max_r as f32
+}
+
+/// Long-range standoff engagement envelope for `CautiousSniper` (up to `21.0` hexes,
+/// weighting operable weapons toward medium/long standoff brackets instead of capping at 16).
+fn sniper_standoff_range(u: &Unit) -> f32 {
+    if u.unit_class == UnitClass::Infantry {
+        return ((u.infantry_range as f32) * 2.5).clamp(2.0, 6.0);
+    }
+    let mut num = 0.0f32;
+    let mut den = 0.0f32;
+    for (wi, wm) in u.weapons.iter().enumerate() {
+        if !u.weapon_ready(wi) {
+            continue;
+        }
+        let spec = wm.kind.spec();
+        let dmg = expected_unit_weapon_damage(u, wi, 2);
+        // Aim near upper medium / long bracket (`med_range` to `0.85 * long_range`), outside min_range
+        let stand = ((spec.med_range as f32) * 0.5 + (spec.long_range as f32) * 0.45)
+            .max(spec.min_range as f32 + 3.0);
+        num += dmg * stand;
+        den += dmg;
+    }
+    if den <= 0.0 {
+        6.0
+    } else {
+        (num / den).clamp(6.0, 21.0)
     }
 }
 
@@ -881,6 +976,8 @@ fn choose_movement_path_princess(
 
     let w_i16 = state.board.width as i16;
     let h_i16 = state.board.height as i16;
+    let board_center = Coords::new(w_i16 / 2, h_i16 / 2);
+    let mid_ridge_radius = ((w_i16.max(h_i16) as f32) * 0.28).max(4.0);
     let mut shortlisted: Vec<MoveLeaf> = Vec::new();
 
     for &su_idx in &active_unit_nodes {
@@ -890,7 +987,17 @@ fn choose_movement_path_princess(
             continue;
         }
         let u = &state.units[ui as usize];
-        let opt_range = (optimal_engagement_range(u) + p.range_bias).clamp(1.0, 16.0);
+        let max_wpn_r = max_ready_weapon_range(u);
+        let opt_range = if p.sniper_standoff {
+            sniper_standoff_range(u)
+        } else {
+            (optimal_engagement_range(u) + p.range_bias).clamp(1.0, 16.0)
+        };
+        let closing_dist = if p.sniper_standoff {
+            (max_wpn_r * 0.60).max(3.0).ceil()
+        } else {
+            (opt_range * 0.65).max(3.0).ceil()
+        };
         let heat_cap = u.heat_capacity_with_water(&state.board);
         let arm_ratio = u.total_armor() as f32 / u.max_total_armor().max(1) as f32;
         let wounded = (1.0 - arm_ratio).clamp(0.0, 1.0);
@@ -1001,21 +1108,37 @@ fn choose_movement_path_princess(
                     let mut any_fwd = false;
                     let mut flank_bonus = 0.0f32;
                     let mut elev_bonus = 0.0f32;
+                    let mut min_enemy_d = f32::INFINITY;
 
                     for e in &enemies {
                         let d = coords_distance(dest, e.pos) as f32;
+                        min_enemy_d = min_enemy_d.min(d);
                         let is_focus = focus_id == Some(e.id);
                         if is_focus {
                             d_focus = d;
                         }
                         let prio = princess_target_priority(e) * if is_focus { p.focus_fire_mult } else { 1.0 };
-                        // Slightly stronger penalty for being TOO FAR than slightly inside opt_range
-                        let diff = if d > opt_range {
-                            (d - opt_range) * 1.25
+                        let dist_pen = if p.sniper_standoff {
+                            // Authentic CautiousSniper standoff: NEVER suicide-march across 28 hexes
+                            // into an edge-camper's ambush; instead hold elevated mid-board cover
+                            // and actively kite/back-pedal when brawlers close inside `opt_range`.
+                            if d < opt_range {
+                                -1.65 * (opt_range - d) * prio
+                            } else {
+                                // Gentle pull toward center ridge only until inside mid-board zone
+                                let d_ctr = coords_distance(dest, board_center) as f32;
+                                let ctr_excess = (d_ctr - mid_ridge_radius).max(0.0);
+                                -0.55 * ctr_excess
+                            }
                         } else {
-                            (opt_range - d) * 0.95
+                            // Slightly stronger penalty for being TOO FAR than slightly inside opt_range
+                            let diff = if d > opt_range {
+                                (d - opt_range) * 1.25
+                            } else {
+                                (opt_range - d) * 0.95
+                            };
+                            -1.25 * diff * prio
                         };
-                        let dist_pen = -1.25 * diff * prio;
                         if dist_pen > best_range_term {
                             best_range_term = dist_pen;
                         }
@@ -1038,11 +1161,21 @@ fn choose_movement_path_princess(
                             flank_bonus = flank_bonus.max(1.8 * prio * moved_mult);
                         }
                         let e_elev = state.board.get(e.pos).map(|h| h.elev as f32).unwrap_or(0.0);
-                        elev_bonus += (elev - e_elev).clamp(-2.0, 3.0) * 0.65;
+                        let elev_mult = if p.sniper_standoff { 1.65 } else { 0.65 };
+                        elev_bonus += (elev - e_elev).clamp(-2.0, 3.0) * elev_mult;
                     }
                     score += best_range_term;
                     score += elev_bonus / (enemies.len() as f32);
                     score += flank_bonus;
+                    // Pass-1 preview of MegaMek enemy-closing repulsion so kiting hexes survive pruning
+                    if p.anti_crowding_level > 0.0
+                        && u.unit_class != UnitClass::Infantry
+                        && (opt_range >= 10.0 || p.sniper_standoff)
+                        && min_enemy_d < closing_dist
+                    {
+                        let anti_f = (10.0 / (11.0 - p.anti_crowding_level.clamp(0.0, 9.5))).min(5.0);
+                        score -= anti_f * (closing_dist - min_enemy_d) / closing_dist.max(1.0);
+                    }
                     if u.unit_class != UnitClass::Infantry {
                         let turretless_mult =
                             if u.unit_class == UnitClass::Vehicle && !u.has_turret {
@@ -1076,34 +1209,71 @@ fn choose_movement_path_princess(
             }
         }
 
-        // Always keep the best standing-still option in Pass 2 so stationary cover perches aren't pruned
-        let best_stay = unit_leaves
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.hexes_moved == 0 && !l.ends_prone)
-            .max_by(|(_, a), (_, b)| a.coarse_score.total_cmp(&b.coarse_score))
-            .map(|(i, _)| i);
+        let clone_leaf = |l: &MoveLeaf| MoveLeaf {
+            path: l.path,
+            unit_idx: l.unit_idx,
+            dest: l.dest,
+            final_facing: l.final_facing,
+            hexes_moved: l.hexes_moved,
+            mode: l.mode,
+            ends_prone: l.ends_prone,
+            psr_risk: l.psr_risk,
+            woods: l.woods,
+            water: l.water,
+            d_focus: l.d_focus,
+            coarse_score: l.coarse_score,
+        };
 
-        let stay_leaf = best_stay.map(|i| MoveLeaf {
-            path: unit_leaves[i].path,
-            unit_idx: unit_leaves[i].unit_idx,
-            dest: unit_leaves[i].dest,
-            final_facing: unit_leaves[i].final_facing,
-            hexes_moved: unit_leaves[i].hexes_moved,
-            mode: unit_leaves[i].mode,
-            ends_prone: unit_leaves[i].ends_prone,
-            psr_risk: unit_leaves[i].psr_risk,
-            woods: unit_leaves[i].woods,
-            water: unit_leaves[i].water,
-            d_focus: unit_leaves[i].d_focus,
-            coarse_score: unit_leaves[i].coarse_score,
-        });
+        // Always keep best standing-still option, plus best high-TMM evasion leaf & best kiting retreat leaf
+        // so Pass-1 pruning never discards mobile gunnery or standoff back-pedals before exact Pass-2 GATOR!
+        let stay_leaf = unit_leaves
+            .iter()
+            .filter(|l| l.hexes_moved == 0 && !l.ends_prone)
+            .max_by(|a, b| a.coarse_score.total_cmp(&b.coarse_score))
+            .map(&clone_leaf);
+
+        let high_tmm_leaf = if p.favor_tmm_bonus > 0.0 {
+            unit_leaves
+                .iter()
+                .filter(|l| !l.ends_prone && !l.psr_risk)
+                .max_by(|a, b| {
+                    let ta = crate::types::target_movement_modifier(a.hexes_moved, a.mode == MoveMode::Jump);
+                    let tb = crate::types::target_movement_modifier(b.hexes_moved, b.mode == MoveMode::Jump);
+                    ta.cmp(&tb).then_with(|| a.coarse_score.total_cmp(&b.coarse_score))
+                })
+                .map(&clone_leaf)
+        } else {
+            None
+        };
+
+        let kite_leaf = if p.sniper_standoff && !enemies.is_empty() {
+            unit_leaves
+                .iter()
+                .filter(|l| !l.ends_prone && !l.psr_risk)
+                .max_by(|a, b| {
+                    let da = enemies
+                        .iter()
+                        .map(|e| coords_distance(a.dest, e.pos) as f32)
+                        .fold(f32::INFINITY, f32::min);
+                    let db = enemies
+                        .iter()
+                        .map(|e| coords_distance(b.dest, e.pos) as f32)
+                        .fold(f32::INFINITY, f32::min);
+                    // Prefer farther distance capped at opt_range, tie-breaking by coarse_score
+                    da.min(opt_range)
+                        .total_cmp(&db.min(opt_range))
+                        .then_with(|| a.coarse_score.total_cmp(&b.coarse_score))
+                })
+                .map(&clone_leaf)
+        } else {
+            None
+        };
 
         unit_leaves.sort_by(|a, b| b.coarse_score.total_cmp(&a.coarse_score));
         unit_leaves.truncate(22);
-        if let Some(sl) = stay_leaf {
-            if !unit_leaves.iter().any(|l| l.path == sl.path) {
-                unit_leaves.push(sl);
+        for extra in [stay_leaf, high_tmm_leaf, kite_leaf].into_iter().flatten() {
+            if !unit_leaves.iter().any(|l| l.path == extra.path) {
+                unit_leaves.push(extra);
             }
         }
         shortlisted.extend(unit_leaves);
@@ -1147,7 +1317,12 @@ fn choose_movement_path_princess(
                 0
             };
 
-        let opt_range = (optimal_engagement_range(orig_u) + p.range_bias).clamp(1.0, 16.0);
+        let max_wpn_r = max_ready_weapon_range(orig_u);
+        let opt_range = if p.sniper_standoff {
+            sniper_standoff_range(orig_u)
+        } else {
+            (optimal_engagement_range(orig_u) + p.range_bias).clamp(1.0, 16.0)
+        };
         let arm_ratio = orig_u.total_armor() as f32 / orig_u.max_total_armor().max(1) as f32;
         let wounded = (1.0 - arm_ratio).clamp(0.0, 1.0);
         let tmm = crate::types::target_movement_modifier(
@@ -1165,6 +1340,9 @@ fn choose_movement_path_princess(
         let mut best_offense = 0.0f32;
         let mut best_physical = 0.0f32;
         let mut incoming_threat = 0.0f32;
+        let mut threatening_enemies = 0u32;
+        let mut min_enemy_d_dest = f32::INFINITY;
+        let mut min_enemy_d_orig = f32::INFINITY;
 
         // 2a. Outgoing expected weapon damage across exact valid twists (Biped ±1, Turret C6, Fixed 0)
         let twists = sim_u.valid_twists();
@@ -1245,6 +1423,8 @@ fn choose_movement_path_princess(
         // 2c. Incoming threat: exact for moved enemies, blended static + closing/flank-kick for unmoved
         for e in &enemies {
             let d = coords_distance(e.pos, sim_u.pos);
+            min_enemy_d_dest = min_enemy_d_dest.min(d as f32);
+            min_enemy_d_orig = min_enemy_d_orig.min(coords_distance(e.pos, orig_u.pos) as f32);
             let enemy_moved = e.has_moved_phase || e.is_immobile();
             let rear_mult = if is_in_arc(sim_u.pos, sim_u.facing, e.pos, FiringArc::Rear) {
                 1.60
@@ -1279,6 +1459,9 @@ fn choose_movement_path_princess(
                     if th.is_valid() {
                         exact_inc += expected_unit_weapon_damage(e, wi, th.value);
                     }
+                }
+                if exact_inc >= 2.5 {
+                    threatening_enemies += 1;
                 }
             }
 
@@ -1318,18 +1501,106 @@ fn choose_movement_path_princess(
         let bravery_mod =
             success_prob * (best_offense + 0.85 * best_physical) * bravery_w - threat_w * incoming_threat;
 
+        // Mechanism 1 (BasicPathRanker.calculateMovementMod): authentic Pass-2 high-TMM mobility reward
+        // matching live MegaMek `DEFAULT_HARD` (`tmm=4`) & `RUTHLESS` (`tmm=8`).
+        // Give full mobility credit to TMM >= 2 (agile runners/jumpers/hovers) and low-penalty Walk TMM=1,
+        // while discounting Run TMM=1 (+2 attacker penalty) so slow 3/5 assaults don't abandon woods.
+        let movement_mod = if p.favor_tmm_bonus > 0.0 && orig_u.unit_class != UnitClass::Infantry {
+            let eff_tmm = if tmm >= 2.0 || (tmm >= 1.0 && leaf.mode == MoveMode::Walk) {
+                tmm
+            } else {
+                0.40 * tmm
+            };
+            eff_tmm * p.favor_tmm_bonus
+        } else {
+            0.0
+        };
+
+        // Mechanism 2 (BasicPathRanker.calculateCrowdingTolerance): friendly lane-spacing radius
+        // (1..=3 hexes so lances stay cohesive without clumping) + enemy-closing kiting repulsion
+        // for true standoff units (`opt_range >= 10` or `sniper_standoff`) so brawlers with a single
+        // secondary LRM don't flee their own AC/20 & Medium Laser brackets.
+        let mut crowding_pen = 0.0f32;
+        if p.anti_crowding_level > 0.0 && orig_u.unit_class != UnitClass::Infantry {
+            let anti_factor = (10.0 / (11.0 - p.anti_crowding_level.clamp(0.0, 9.5))).min(5.0);
+            let herding_dist = (p.anti_crowding_level * 0.4).ceil().clamp(1.0, 3.0);
+            let closing_dist = if p.sniper_standoff {
+                (max_wpn_r * 0.60).max(3.0).ceil()
+            } else {
+                (opt_range * 0.65).max(3.0).ceil()
+            };
+
+            let mut crowd_friends = 0.0f32;
+            for a in &allies_all {
+                if a.id != orig_u.id && a.unit_class != UnitClass::Infantry {
+                    if (coords_distance(sim_u.pos, a.pos) as f32) <= herding_dist {
+                        crowd_friends += 1.0;
+                    }
+                }
+            }
+            crowding_pen += 0.45 * anti_factor * crowd_friends;
+
+            if opt_range >= 10.0 || p.sniper_standoff {
+                for e in &enemies {
+                    if e.unit_class != UnitClass::Infantry {
+                        let de = coords_distance(sim_u.pos, e.pos) as f32;
+                        if de <= closing_dist {
+                            // Smooth ramp rewards every single hex backed away from closing brawlers
+                            let closeness = (closing_dist - de) / closing_dist.max(1.0);
+                            crowding_pen += anti_factor * (0.85 + 0.75 * closeness);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mechanism 4 (UtilityPathRanker.calculateExposurePenalty + shouldFallBack):
+        // Sniper open-exposure penalty & LOS-breaking / kiting retreat bonus when outgunned up close.
+        let mut exposure_adj = 0.0f32;
+        if p.sniper_standoff {
+            if threatening_enemies > 0 {
+                if cover_mod == 0 {
+                    exposure_adj -= 2.8 * (threatening_enemies as f32);
+                } else if threatening_enemies >= 2 && incoming_threat > best_offense {
+                    exposure_adj -= 1.1 * (threatening_enemies as f32);
+                }
+            }
+            // Active kiting / fallback bonus when threatened up close (`d_orig <= 7`) or outgunned
+            let close_pressure = min_enemy_d_orig <= 7.0 || (wounded > 0.15 && incoming_threat > best_offense * 1.15);
+            if close_pressure && min_enemy_d_dest.is_finite() && min_enemy_d_orig.is_finite() {
+                let gained_sep = (min_enemy_d_dest - min_enemy_d_orig).clamp(-4.0, 6.0);
+                if gained_sep > 0.0 {
+                    exposure_adj += 1.45 * gained_sep;
+                }
+                if threatening_enemies == 0 && incoming_threat < 2.0 {
+                    // Reward breaking LOS behind a ridge/woods when falling back
+                    exposure_adj += 3.5;
+                }
+            }
+        }
+
         // Multi-turn range closing pressure (`hyperAggression`): push brawlers forward when outside
         // preferred bracket & lacking a strong firing solution this turn, without forcing snipers
-        // out of woods perches.
+        // out of mid-board woods/ridge perches!
         let range_excess = (leaf.d_focus - opt_range).max(0.0);
-        let aggression_pen = if range_excess > 1.5 {
+        let aggression_pen = if p.sniper_standoff {
+            let d_ctr = coords_distance(sim_u.pos, board_center) as f32;
+            // Only nudge sniper gently toward mid-board if still parked far behind the ridge & zero LOS
+            if best_offense < 1.0 && d_ctr > mid_ridge_radius {
+                p.aggression_scale * (d_ctr - mid_ridge_radius)
+            } else {
+                0.0
+            }
+        } else if range_excess > 1.5 {
             let damp = if best_offense >= 8.0 { 0.35 } else { 1.0 };
             p.aggression_scale * damp * (range_excess - 1.0)
         } else {
             0.0
         };
 
-        let final_score = 0.42 * leaf.coarse_score + bravery_mod - aggression_pen;
+        let final_score =
+            0.42 * leaf.coarse_score + bravery_mod + movement_mod - crowding_pen + exposure_adj
+                - aggression_pen;
         refined.push((final_score, leaf.path.to_vec()));
     }
 
@@ -2600,6 +2871,188 @@ mod tests {
         assert!(
             d_swarm < d_sniper,
             "Expected AggressiveSwarm ({d_swarm:.2}) to close distance more aggressively than CautiousSniper ({d_sniper:.2})"
+        );
+    }
+
+    #[test]
+    fn test_b22_hard_tactical_uses_high_tmm_mobility() {
+        let base = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mm-data/data/mekfiles/meks/3039u/"
+        );
+        let whm_p = format!("{base}Warhammer WHM-6R.mtf");
+        let wvr_p = format!("{base}Wolverine WVR-6R.mtf");
+        if !std::path::Path::new(&whm_p).exists() || !std::path::Path::new(&wvr_p).exists() {
+            return;
+        }
+        let whm = MechTemplate::from_file(&whm_p).unwrap();
+        let wvr = MechTemplate::from_file(&wvr_p).unwrap();
+        let team = vec![(whm, whm_p), (wvr, wvr_p)];
+        // Realistic wooded battlefield (~25% light/heavy woods) where Default Princess tends to
+        // park non-jumping heavies in woods at low TMM, while HardTactical (`favor_tmm_bonus`) &
+        // RuthlessFlanker maintain mobile high-TMM gunnery!
+        let mut board = Board::new_clear(16, 17);
+        for x in 3..=12i16 {
+            for y in 3..=13i16 {
+                if (x * 3 + y * 5) % 4 == 0 {
+                    let hx = board.get_mut(Coords::new(x, y)).unwrap();
+                    hx.woods = if (x + y) % 2 == 0 { 2 } else { 1 };
+                    hx.foliage_elev = 2;
+                }
+            }
+        }
+        let cached = CachedBoardGraph::from_board(&board);
+
+        let measure_mean_tmm = |prof: BotProfile| -> f32 {
+            let mut tmm_sum = 0.0f32;
+            let mut move_cnt = 0usize;
+            for seed in 0..4u64 {
+                let mut rng = FastRng::from_seed(7700 + seed);
+                let mut state = GameState::new_skirmish(
+                    board.clone(),
+                    "wooded16".to_string(),
+                    &team,
+                    &team,
+                    8,
+                    false,
+                    &mut rng,
+                );
+                let mut steps = 0usize;
+                while !state.done && state.round <= 6 && steps < 240 {
+                    let (_, tree) = build_graph_and_action_tree(&state, &cached, state.active_player);
+                    let path = choose_bot_action_path_with_profile(&state, &tree, &mut rng, 0.0, prof);
+                    let act = tree.decode_path(&path).unwrap();
+                    if let crate::state::MacroAction::Move { hexes_moved, mode, .. } = act {
+                        if state.round >= 2 {
+                            tmm_sum += crate::types::target_movement_modifier(
+                                hexes_moved,
+                                mode == MoveMode::Jump,
+                            ) as f32;
+                            move_cnt += 1;
+                        }
+                    }
+                    state.apply_macro_action(act, &mut rng).unwrap();
+                    steps += 1;
+                }
+            }
+            tmm_sum / move_cnt.max(1) as f32
+        };
+
+        let tmm_default = measure_mean_tmm(BotProfile::Princess);
+        let tmm_hard = measure_mean_tmm(BotProfile::HardTactical);
+        let tmm_ruthless = measure_mean_tmm(BotProfile::RuthlessFlanker);
+        assert!(
+            tmm_hard > tmm_default + 0.20,
+            "Expected HardTactical TMM ({tmm_hard:.2}) to significantly exceed Default Princess ({tmm_default:.2}) on wooded terrain"
+        );
+        assert!(
+            tmm_ruthless >= tmm_hard,
+            "Expected RuthlessFlanker TMM ({tmm_ruthless:.2}) >= HardTactical ({tmm_hard:.2})"
+        );
+    }
+
+    #[test]
+    fn test_b22_cautious_sniper_holds_midboard_ridge_and_kites_brawler() {
+        let base = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mm-data/data/mekfiles/meks/3039u/"
+        );
+        let aws_p = format!("{base}Awesome AWS-8Q.mtf");
+        let cplt_p = format!("{base}Catapult CPLT-C1.mtf");
+        let hbk_p = format!("{base}Hunchback HBK-4G.mtf");
+        if !std::path::Path::new(&aws_p).exists()
+            || !std::path::Path::new(&cplt_p).exists()
+            || !std::path::Path::new(&hbk_p).exists()
+        {
+            return;
+        }
+        let aws = MechTemplate::from_file(&aws_p).unwrap();
+        let cplt = MechTemplate::from_file(&cplt_p).unwrap();
+        let hbk = MechTemplate::from_file(&hbk_p).unwrap();
+
+        // Part A: On a 32x17 map with a central wooded ridge (x=14..16), CautiousSniper must hold
+        // standoff range (>= 11 hexes) instead of suicide-charging an edge-camping enemy at x=30!
+        let mut board32 = Board::new_clear(32, 17);
+        for x in 14..=16i16 {
+            for y in 6..=10i16 {
+                let hx = board32.get_mut(Coords::new(x, y)).unwrap();
+                hx.elev = 2;
+                hx.woods = 2;
+                hx.foliage_elev = 2;
+            }
+        }
+        let cached32 = CachedBoardGraph::from_board(&board32);
+        let u_sniper = Unit::from_template(
+            1, 0, 1, &cplt, cplt_p.clone(), Coords::new(15, 8), Facing::new(1), Some(&board32),
+        );
+        let u_camper = Unit::from_template(
+            2, 1, 2, &aws, aws_p.clone(), Coords::new(30, 8), Facing::new(4), Some(&board32),
+        );
+        let mut rng_a = FastRng::from_seed(8801);
+        let mut st_a = GameState::new(
+            board32.clone(), "ridge32".to_string(), vec![u_sniper, u_camper], 15, false, &mut rng_a,
+        );
+        // Simulate 4 full rounds where P1 edge-camps (Pass) and P0 plays CautiousSniper
+        let mut guard = 0usize;
+        while !st_a.done && st_a.round <= 4 && guard < 120 {
+            let (_, tree) = build_graph_and_action_tree(&st_a, &cached32, st_a.active_player);
+            let act = if st_a.active_player == 0 {
+                let path = choose_bot_action_path_with_profile(
+                    &st_a, &tree, &mut rng_a, 0.0, BotProfile::CautiousSniper,
+                );
+                tree.decode_path(&path).unwrap()
+            } else {
+                let uid = st_a.units[st_a.eligible_unit_indices(1)[0]].id;
+                crate::state::MacroAction::Pass { unit_id: uid }
+            };
+            st_a.apply_macro_action(act, &mut rng_a).unwrap();
+            guard += 1;
+        }
+        let sniper_end = st_a.unit_by_id(1).unwrap().pos;
+        let camper_end = st_a.unit_by_id(2).unwrap().pos;
+        let standoff_d = coords_distance(sniper_end, camper_end);
+        assert!(
+            standoff_d >= 11,
+            "Expected CautiousSniper to hold mid-board wooded ridge at standoff >= 11 hexes, ended at {:?} (d={})",
+            sniper_end,
+            standoff_d
+        );
+
+        // Part B: When an AC/20 Hunchback brawler closes to distance 4, CautiousSniper Catapult
+        // MUST actively kite/back away (increasing distance > 4) instead of standing still or closing!
+        let board16 = Board::new_clear(16, 17);
+        let cached16 = CachedBoardGraph::from_board(&board16);
+        let mut u_kite = Unit::from_template(
+            1, 0, 1, &cplt, cplt_p, Coords::new(8, 8), Facing::new(1), Some(&board16),
+        );
+        let mut u_brawl = Unit::from_template(
+            2, 1, 2, &hbk, hbk_p, Coords::new(12, 8), Facing::new(4), Some(&board16),
+        );
+        // Mark Hunchback as already moved so Catapult evaluates exact point-blank AC/20 threat
+        u_brawl.has_moved_phase = true;
+        u_kite.has_moved_phase = false;
+        let mut rng_b = FastRng::from_seed(8802);
+        let mut st_b = GameState::new(
+            board16.clone(), "kite16".to_string(), vec![u_kite, u_brawl], 10, false, &mut rng_b,
+        );
+        st_b.phase = Phase::Movement;
+        st_b.active_player = 0;
+        st_b.units[1].has_moved_phase = true;
+        let (_, tree_b) = build_graph_and_action_tree(&st_b, &cached16, 0);
+        let path_b = choose_bot_action_path_with_profile(
+            &st_b, &tree_b, &mut rng_b, 0.0, BotProfile::CautiousSniper,
+        );
+        let act_b = tree_b.decode_path(&path_b).unwrap();
+        let dest_b = match act_b {
+            crate::state::MacroAction::Move { dest, .. } => dest,
+            other => panic!("Expected Move action for kiting CautiousSniper, got {:?}", other),
+        };
+        let init_d = coords_distance(Coords::new(8, 8), Coords::new(12, 8));
+        let final_d = coords_distance(dest_b, Coords::new(12, 8));
+        assert!(
+            final_d > init_d,
+            "Expected CautiousSniper to kite/back away from Hunchback at d={init_d}, moved to {:?} (d={final_d})",
+            dest_b
         );
     }
 }

@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::blk::UnitTemplate;
-use crate::board::{coords_distance, Board};
+use crate::board::{coords_distance, Board, IdealHex};
 use crate::combat::{calc_weapon_to_hit, resolve_firing_batch, roll_psr, WeaponAttackRequest};
 use crate::heat::resolve_heat_phase;
 use crate::movement::{
@@ -155,6 +155,17 @@ pub struct GameState {
     pub shaping_gamma: f32,
     /// Previous step's zero-sum potential `Phi(s)` for exact PBRS telescoping (`gamma * Phi(s') - Phi(s)`)
     pub prev_potential: f32,
+    /// Track B2.2 strictly-terminal zero-sum Center-Control tiebreaker weight `alpha_cc in [0.0, 1.0]`.
+    /// When `0.0` (default), reproduces exact MegaMek BV-only timeout adjudication (`|r0 - r1| < 1e-4 -> Draw`).
+    /// When `> 0.0`, breaks max-round BV ties (`|r0 - r1| < 0.02`) by cumulative round-averaged
+    /// BV-weighted odd-q Euclidean distance to board center (zero intermediate rewards, exact R_180 invariant).
+    pub center_control_weight: f32,
+    /// Cumulative sum of per-round BV-weighted Euclidean center distances (in hex-pitch units) for `[P0, P1]`.
+    pub center_dist_accum: [f64; 2],
+    /// Number of completed combat rounds accumulated in `center_dist_accum`.
+    pub center_dist_rounds: u32,
+    /// Optional terminal payoff override for P0 (`±center_control_weight`) when a center-control tiebreak decides timeout.
+    pub terminal_payoff_override_p0: Option<f32>,
     pub winner: Option<u8>,
     pub done: bool,
     pub record_replay: bool,
@@ -214,6 +225,10 @@ impl GameState {
             kill_weight: 0.0,
             shaping_gamma: 0.996,
             prev_potential: 0.0,
+            center_control_weight: 0.0,
+            center_dist_accum: [0.0, 0.0],
+            center_dist_rounds: 0,
+            terminal_payoff_override_p0: None,
             winner: None,
             done: false,
             record_replay,
@@ -459,11 +474,65 @@ impl GameState {
         phi
     }
 
-    /// Pure sparse zero-sum terminal win/loss reward for Player 0 (`+1.0` / `-1.0` / `0.0`).
+    /// Exact continuous center of the board in `IdealHex` physical coordinates.
+    /// For any even-width board (`W % 2 == 0`), `(x, y)` and its `R_180` image `(W-1-x, H-1-y)`
+    /// are equidistant from this center to IEEE-754 precision (`< 1e-12`).
+    #[inline]
+    pub fn board_center_ideal(&self) -> (f64, f64) {
+        let c0 = IdealHex::new(Coords::new(0, 0));
+        let c1 = IdealHex::new(Coords::new(
+            self.board.width.saturating_sub(1) as i16,
+            self.board.height.saturating_sub(1) as i16,
+        ));
+        (0.5 * (c0.cx + c1.cx), 0.5 * (c0.cy + c1.cy))
+    }
+
+    /// Current BV-weighted Euclidean distance to board center (in exact hex-pitch units, where
+    /// adjacent hex centers have distance `1.0`) for `[Player 0, Player 1]`.
+    pub fn team_center_distances(&self) -> [f64; 2] {
+        let (ccx, ccy) = self.board_center_ideal();
+        let mut w_sum = [0.0f64; 2];
+        let mut d_sum = [0.0f64; 2];
+        for u in &self.units {
+            if u.player < 2 && u.is_alive() && u.deployed {
+                let p = u.player as usize;
+                let w = (u.adjusted_surviving_bv().max(1.0)) as f64;
+                let ih = IdealHex::new(u.pos);
+                // Vertical hex pitch in IdealHex is 2.0, so 0.5 * L2 gives exact hex-pitch distance
+                let dist_hex = 0.5 * ((ih.cx - ccx).powi(2) + (ih.cy - ccy).powi(2)).sqrt();
+                w_sum[p] += w;
+                d_sum[p] += w * dist_hex;
+            }
+        }
+        [
+            if w_sum[0] > 0.0 { d_sum[0] / w_sum[0] } else { 1e9 },
+            if w_sum[1] > 0.0 { d_sum[1] / w_sum[1] } else { 1e9 },
+        ]
+    }
+
+    /// Cumulative round-averaged BV-weighted center distance across completed combat rounds
+    /// (falling back to instantaneous distance if no full round has resolved yet).
+    pub fn cumulative_center_distances(&self) -> [f64; 2] {
+        if self.center_dist_rounds > 0 {
+            let denom = self.center_dist_rounds as f64;
+            [
+                self.center_dist_accum[0] / denom,
+                self.center_dist_accum[1] / denom,
+            ]
+        } else {
+            self.team_center_distances()
+        }
+    }
+
+    /// Pure sparse zero-sum terminal win/loss reward for Player 0 (`+1.0` / `-1.0` / `0.0`,
+    /// or `±center_control_weight` when a max-round BV tie is broken by center control).
     #[inline]
     pub fn terminal_reward_p0(&self) -> f32 {
         if !self.done {
             return 0.0;
+        }
+        if let Some(payoff) = self.terminal_payoff_override_p0 {
+            return payoff;
         }
         match self.winner {
             Some(0) => 1.0,
@@ -713,6 +782,12 @@ impl GameState {
                 if self.check_victory(reports) {
                     return;
                 }
+                if self.round >= 1 {
+                    let d = self.team_center_distances();
+                    self.center_dist_accum[0] += d[0];
+                    self.center_dist_accum[1] += d[1];
+                    self.center_dist_rounds = self.center_dist_rounds.saturating_add(1);
+                }
                 if self.round >= self.max_rounds {
                     self.adjudicate_max_rounds(reports);
                     return;
@@ -837,8 +912,26 @@ impl GameState {
         let bv = self.team_adj_surviving_bv();
         let r0 = bv[0] / self.initial_adj_team_bv[0].max(1.0);
         let r1 = bv[1] / self.initial_adj_team_bv[1].max(1.0);
-        self.winner = if (r0 - r1).abs() < 1e-4 {
-            Some(2)
+        let alpha_cc = self.center_control_weight.clamp(0.0, 1.0);
+        let bv_tol = if alpha_cc > 0.0 { 0.02 } else { 1e-4 };
+        self.terminal_payoff_override_p0 = None;
+        self.winner = if (r0 - r1).abs() < bv_tol {
+            if alpha_cc > 0.0 {
+                let [d0, d1] = self.cumulative_center_distances();
+                if (d0 - d1).abs() >= 0.5 {
+                    if d0 < d1 {
+                        self.terminal_payoff_override_p0 = Some(alpha_cc);
+                        Some(0)
+                    } else {
+                        self.terminal_payoff_override_p0 = Some(-alpha_cc);
+                        Some(1)
+                    }
+                } else {
+                    Some(2)
+                }
+            } else {
+                Some(2)
+            }
         } else if r0 > r1 {
             Some(0)
         } else {
@@ -847,8 +940,8 @@ impl GameState {
         self.done = true;
         self.phase = Phase::Victory;
         reports.push(format!(
-            "MAX ROUNDS ({}) REACHED: BV ratio P0={:.3} vs P1={:.3} -> winner={:?}.",
-            self.max_rounds, r0, r1, self.winner
+            "MAX ROUNDS ({}) REACHED: BV ratio P0={:.3} vs P1={:.3} (alpha_cc={:.2}) -> winner={:?}.",
+            self.max_rounds, r0, r1, alpha_cc, self.winner
         ));
     }
 

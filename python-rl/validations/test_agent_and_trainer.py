@@ -2456,6 +2456,197 @@ def test_b21_rust_draw_winner_2_symmetry_and_zero_agent_a_bias(fast_assets):
     assert abs(h2h["score_rate"] - 0.5) <= 0.25, f"Self-vs-self score_rate severely biased: {h2h}"
 
 
+def test_b22_asymmetric_uneven_counts_paired_mirror_and_backward_compat():
+    """
+    Verify Track B2.2 physics-derived 6-archetype asymmetric Combined-Arms sampler:
+      1. All 6 pinned archetypes (`sniper_brawler`, `heavy_swarm`, `cavalry_anvil`,
+         `mek_combined`, `glass_zombie`, `vet_green`) build legal observations, step cleanly,
+         and forward-pass through `MegaMekAgent` (including uneven counts 2v4/2v5/3v5/3v6).
+      2. Antithetic `paired_mirror=True` env pairs `(2k, 2k+1)` receive identical `(t0, t1)` rosters.
+      3. `asymmetric_prob=0.0, center_control_weight=0.0` reproduces legacy B2.1 deterministically.
+      4. Unknown `asymmetric_archetype` fails loudly with ValueError.
+    """
+    import numpy as np
+    import rust_sim
+    from training.common import collate_rust_obs_batch, default_training_assets
+
+    boards, mechs = default_training_assets("combined_arms", map_size="mixed", map_pool="core10")
+    cpu = torch.device("cpu")
+    torch.manual_seed(2224)
+    agent = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    agent.eval()
+
+    archetypes = (
+        "sniper_brawler",
+        "heavy_swarm",
+        "cavalry_anvil",
+        "mek_combined",
+        "glass_zombie",
+        "vet_green",
+    )
+    uneven_seen = False
+    for idx, arch in enumerate(archetypes):
+        vec = rust_sim.VecBattleTechEnv(
+            6,
+            boards,
+            mechs,
+            team_size=4,
+            seed=2230 + idx,
+            max_rounds=10,
+            team_sizes=[3, 4],
+            use_deployment=True,
+            force_mix="combined_arms",
+            skill_diversity=True,
+            paired_mirror=True,
+            asymmetric_prob=1.0,
+            asymmetric_archetype=arch,
+            center_control_weight=0.0,
+        )
+        obs = vec.reset_all()
+        counts = vec.worker_team_counts()
+        rosters = vec.worker_rosters()
+        # Paired-mirror antithetic guarantee: workers (0,1), (2,3), (4,5) share identical rosters
+        for k in range(0, 6, 2):
+            assert rosters[k] == rosters[k + 1], f"Paired mirror mismatch on {arch} pair {k}"
+        if any(c0 != c1 for c0, c1 in counts):
+            uneven_seen = True
+        # Collate uneven-count observations and run a full neural forward pass cleanly
+        batch = collate_rust_obs_batch(obs, device=cpu)
+        with torch.no_grad():
+            paths, lps, vals = agent.act_batch(batch, deterministic=True)
+        assert len(paths) == 6 and torch.isfinite(lps).all() and torch.isfinite(vals).all()
+        next_obs, rews, dones, _ = vec.step_batch(paths)
+        assert len(next_obs) == 6 and np.isfinite(rews).all()
+    assert uneven_seen, "Expected uneven team counts (e.g. 2v4/2v5/3v5/3v6) across asymmetric archetypes"
+
+    # Backward compatibility: asymmetric_prob=0.0 matches omitted kwarg bit-for-bit
+    v_a = rust_sim.VecBattleTechEnv(
+        4, boards, mechs, team_size=3, seed=2299, force_mix="combined_arms", skill_diversity=True, paired_mirror=True
+    )
+    v_b = rust_sim.VecBattleTechEnv(
+        4, boards, mechs, team_size=3, seed=2299, force_mix="combined_arms", skill_diversity=True, paired_mirror=True,
+        asymmetric_prob=0.0, center_control_weight=0.0,
+    )
+    assert v_a.worker_rosters() == v_b.worker_rosters()
+
+    with pytest.raises(ValueError, match="Unknown asymmetric_archetype"):
+        rust_sim.VecBattleTechEnv(2, boards, mechs, asymmetric_archetype="not_a_real_archetype")
+
+
+def test_b22_center_control_terminal_payoff_and_exploiter_entropy_config(fast_assets, tmp_path):
+    """
+    Verify Track B2.2 terminal center-control plumbing, TOML configs, and Exploiter exploration routing:
+      1. All 3 Track B2.2 TOML configs validate strictly via `load_training_config`.
+      2. `NashLeagueCoordinator` routes distinct `exploiter_entropy_coef`, `exploiter_kl_coef`,
+         `exploiter_ref_ema_alpha`, `asymmetric_prob`, and `center_control_weight` cleanly.
+      3. `RustSimBackend(center_control_weight=0.5)` produces zero intermediate rewards and
+         strict zero-sum terminal payoffs (`r0 + r1 == 0.0`).
+    """
+    import numpy as np
+    from training.backends import RustSimBackend
+    from training.config import load_training_config
+    from training.league import NashLeagueCoordinator
+
+    cfg_dir = Path(__file__).resolve().parent.parent / "configs"
+    c_only = load_training_config(cfg_dir / "stage1b_b22_ab_c_only.toml")
+    c_ac = load_training_config(cfg_dir / "stage1b_b22_ab_ac.toml")
+    c_l2 = load_training_config(cfg_dir / "stage2_league_v2_b22.toml")
+
+    assert c_only.env.asymmetric_prob == pytest.approx(0.50)
+    assert c_only.env.center_control_weight == pytest.approx(0.0)
+    assert c_ac.env.asymmetric_prob == pytest.approx(0.50)
+    assert c_ac.env.center_control_weight == pytest.approx(0.50)
+    assert c_only.thermal.seed == c_ac.thermal.seed
+    assert c_l2.vtrace.exploiter_entropy_coef == pytest.approx(0.0005)
+    assert c_l2.vtrace.exploiter_kl_coef == pytest.approx(0.0005)
+    assert c_l2.vtrace.exploiter_ref_ema_alpha == pytest.approx(0.20)
+    assert c_l2.optim.exploiter_lr == pytest.approx(1.8e-4)
+    assert c_l2.league.exploiter_pbrs_warmup_updates == 0
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2240)
+    agent = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+
+    # Verify strict zero-sum & zero intermediate rewards under center_control_weight=0.5
+    be = RustSimBackend(
+        num_envs=4,
+        board_paths=boards,
+        mech_paths=mechs,
+        team_size=2,
+        mode="two_player",
+        bv_weight=0.0,
+        kill_weight=0.0,
+        gamma=1.0,
+        seed=2241,
+        max_rounds=1,
+        use_deployment=True,
+        asymmetric_prob=1.0,
+        center_control_weight=0.5,
+    )
+    try:
+        be.reset()
+        done_seen = False
+        for _ in range(80):
+            paths = be.bot_action_paths(0.0, "cautious_sniper")
+            res = be.step_two_player(paths)
+            # Zero-sum invariant on every step
+            assert np.allclose(res.rewards[:, 0] + res.rewards[:, 1], 0.0, atol=1e-6)
+            for i in range(4):
+                if not bool(res.dones[i]):
+                    assert abs(float(res.rewards[i, 0])) < 1e-6, "Non-terminal step had nonzero reward!"
+                else:
+                    done_seen = True
+                    assert abs(float(res.rewards[i, 0])) in (pytest.approx(0.0), pytest.approx(0.5), pytest.approx(1.0))
+            if done_seen:
+                break
+        assert done_seen, "Expected at least one max_rounds=1 episode to terminate cleanly"
+    finally:
+        be.close()
+
+    # Verify NashLeagueCoordinator routes distinct Exploiter entropy/KL/EMA hyperparameters
+    coord = NashLeagueCoordinator(
+        main_agent=agent,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        team_size=2,
+        num_envs=4,
+        unroll_length=4,
+        envs_per_step=2,
+        microbatch_size=16,
+        max_lag=0,
+        lr=1.0e-4,
+        exploiter_lr=1.8e-4,
+        entropy_coef=0.0002,
+        entropy_coef_final=0.0001,
+        exploiter_entropy_coef=0.0005,
+        kl_coef=0.010,
+        exploiter_kl_coef=0.0005,
+        ref_ema_alpha=0.08,
+        exploiter_ref_ema_alpha=0.20,
+        exploiter_pbrs_warmup_updates=0,
+        asymmetric_prob=0.50,
+        center_control_weight=0.50,
+        league_dir=tmp_path / "league_b22_test",
+        max_gpu_temp=0,
+        seed=2242,
+    )
+    try:
+        assert coord.trackers["main"].engine.entropy_coef == pytest.approx(0.0002)
+        assert coord.trackers["main_exploiter"].engine.entropy_coef == pytest.approx(0.0005)
+        assert coord.trackers["league_exploiter"].engine.entropy_coef == pytest.approx(0.0005)
+        assert coord.trackers["main"].engine.kl_coef == pytest.approx(0.010)
+        assert coord.trackers["main_exploiter"].engine.kl_coef == pytest.approx(0.0005)
+        assert coord.trackers["main_exploiter"].engine.ref_ema_alpha == pytest.approx(0.20)
+        assert coord.trackers["main"].engine.ref_ema_alpha == pytest.approx(0.08)
+    finally:
+        for tr in coord.trackers.values():
+            tr.backend.close()
+
+
+
 
 
 

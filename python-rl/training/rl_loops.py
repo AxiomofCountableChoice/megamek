@@ -104,6 +104,8 @@ def train_stage1_vs_bot(
     ref_ema_alpha: float = 0.04,
     paired_mirror_train: bool = False,
     stitch_prob: float = 0.0,
+    asymmetric_prob: float = 0.0,
+    center_control_weight: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Purely model-free Pure 1-Pass Macro-Level IMPALA V-Trace vs. stationary opponent
@@ -200,6 +202,8 @@ def train_stage1_vs_bot(
                 skill_diversity=skill_diversity,
                 paired_mirror=paired_mirror_train,
                 stitch_prob=stitch_prob,
+                asymmetric_prob=asymmetric_prob,
+                center_control_weight=center_control_weight,
             )
         backends.append(be)
         workers.append(
@@ -441,6 +445,7 @@ def train_stage2_league(
     gamma: float = 1.0,
     entropy_coef: float = 0.0003,
     entropy_coef_final: Optional[float] = None,
+    exploiter_entropy_coef: Optional[float] = None,
     critic_coef: float = 1.0,
     bv_weight_init: float = 0.0,
     bv_weight_final: float = 0.0,
@@ -503,6 +508,8 @@ def train_stage2_league(
     exploiter_ref_ema_alpha: float = 0.05,
     paired_mirror_train: bool = False,
     stitch_prob: float = 0.0,
+    asymmetric_prob: float = 0.0,
+    center_control_weight: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Stage 2 Self-Play League entrypoint delegating directly to `NashLeagueCoordinator`.
@@ -540,6 +547,7 @@ def train_stage2_league(
         max_grad_norm=max_grad_norm,
         entropy_coef=entropy_coef,
         entropy_coef_final=entropy_coef_final,
+        exploiter_entropy_coef=exploiter_entropy_coef,
         critic_coef=critic_coef,
         normalize_adv=normalize_adv,
         bv_weight_init=bv_weight_init,
@@ -586,6 +594,8 @@ def train_stage2_league(
         exploiter_ref_ema_alpha=exploiter_ref_ema_alpha,
         paired_mirror_train=paired_mirror_train,
         stitch_prob=stitch_prob,
+        asymmetric_prob=asymmetric_prob,
+        center_control_weight=center_control_weight,
         weight_decay=weight_decay,
     )
     if tournament_only:

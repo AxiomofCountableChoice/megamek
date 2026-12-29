@@ -67,6 +67,8 @@ def main() -> None:
     parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout", "mixed_heldout"], default="1sheet", help="Board pool: 1sheet, 2sheet, mixed, or heldout")
     parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="core10", help="Official/procedural map corpus pool")
     parser.add_argument("--stitch-prob", type=float, default=0.0, help="Probability of on-the-fly horizontal 2-sheet stitching in Rust")
+    parser.add_argument("--asymmetric-prob", type=float, default=0.0, help="Probability of sampling physics-derived 6-archetype asymmetric Combined-Arms matchups (incl. 2v4..3v6)")
+    parser.add_argument("--center-control-weight", type=float, default=0.0, help="Strictly-terminal zero-sum R_180-invariant cumulative center-control tiebreak payoff weight in [0, 1]")
     parser.add_argument("--use-deployment", action="store_true", default=False, help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--no-use-deployment", dest="use_deployment", action="store_false")
     parser.add_argument("--force-mix", choices=["uniform", "combined_arms"], default="uniform")
@@ -127,6 +129,7 @@ def main() -> None:
     parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--entropy-coef", type=float, default=0.0003)
     parser.add_argument("--entropy-coef-final", type=float, default=None)
+    parser.add_argument("--exploiter-entropy-coef", type=float, default=None, help="Optional dedicated Prefix-RN entropy bonus for Stage 2 Exploiters")
     parser.add_argument(
         "--kl-coef",
         type=float,
@@ -335,7 +338,7 @@ def main() -> None:
     print(
         f"train_rl | device={device} | backend={args.backend} | max_lag={args.max_lag} | "
         f"stage={args.stage} | {ts_desc} | preset={args.preset} | map={args.map_pool}/{args.map_size} "
-        f"({len(board_paths)} boards, stitch={args.stitch_prob:.2f}) | "
+        f"({len(board_paths)} boards, stitch={args.stitch_prob:.2f}, asym={args.asymmetric_prob:.2f}, cc_w={args.center_control_weight:.2f}) | "
         f"skill_div={args.skill_diversity} | max_gpu={args.max_gpu_temp}C | bot={args.bot_profile} | "
         f"params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
         f"gamma={args.gamma} lam={args.trace_lambda} clips=({args.clip_rho_threshold},{args.clip_c_threshold}) | "
@@ -421,6 +424,8 @@ def main() -> None:
             ref_ema_alpha=args.ref_ema_alpha,
             paired_mirror_train=args.paired_mirror_train,
             stitch_prob=args.stitch_prob,
+            asymmetric_prob=args.asymmetric_prob,
+            center_control_weight=args.center_control_weight,
         )
 
     if args.stage in ("league", "full"):
@@ -454,6 +459,7 @@ def main() -> None:
             gamma=args.gamma,
             entropy_coef=args.entropy_coef,
             entropy_coef_final=args.entropy_coef_final,
+            exploiter_entropy_coef=args.exploiter_entropy_coef,
             critic_coef=args.critic_coef,
             bv_weight_init=args.bv_init,
             bv_weight_final=args.bv_final,
@@ -515,6 +521,8 @@ def main() -> None:
             exploiter_ref_ema_alpha=args.exploiter_ref_ema_alpha,
             paired_mirror_train=args.paired_mirror_train,
             stitch_prob=args.stitch_prob,
+            asymmetric_prob=args.asymmetric_prob,
+            center_control_weight=args.center_control_weight,
         )
         print(
             f"Stage 2 League complete: DetElo={res_l['det_main_elo']:.1f}±{1.96 * res_l['det_main_elo_se']:.1f} "

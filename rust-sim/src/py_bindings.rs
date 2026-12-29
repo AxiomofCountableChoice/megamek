@@ -28,6 +28,9 @@ use crate::combat::{
 };
 use crate::heat::resolve_heat_phase;
 use crate::los::calculate_los;
+use crate::matchup::{
+    sample_asymmetric_lances_with_skills, AsymmetricArchetype, UnitArchetypePools,
+};
 use crate::movement::{
     compute_deployment_options, compute_legal_moves, compute_legal_moves_for_mode,
 };
@@ -371,12 +374,14 @@ struct EnvWorker {
 pub struct VecBattleTechEnv {
     boards: Vec<Arc<(Board, String, CachedBoardGraph)>>,
     mechs: Vec<Arc<(UnitTemplate, String, f32)>>,
+    archetype_pools: UnitArchetypePools,
     team_size: usize,
     team_sizes: Vec<usize>,
     max_rounds: u16,
     bv_weight: f32,
     kill_weight: f32,
     shaping_gamma: f32,
+    center_control_weight: f32,
     psi_prob: f32,
     psi_max_pool: usize,
     bot_profile: BotProfile,
@@ -385,8 +390,32 @@ pub struct VecBattleTechEnv {
     skill_diversity: bool,
     paired_mirror: bool,
     stitch_prob: f32,
+    asymmetric_prob: f32,
+    asymmetric_archetype: Option<AsymmetricArchetype>,
     base_seed: u64,
     workers: Vec<EnvWorker>,
+}
+
+struct ResetCfg<'a> {
+    boards: &'a [Arc<(Board, String, CachedBoardGraph)>],
+    mechs: &'a [Arc<(UnitTemplate, String, f32)>],
+    archetype_pools: &'a UnitArchetypePools,
+    team_sizes: &'a [usize],
+    max_rounds: u16,
+    bv_weight: f32,
+    kill_weight: f32,
+    shaping_gamma: f32,
+    center_control_weight: f32,
+    psi_prob: f32,
+    bot_profile: BotProfile,
+    use_deployment: bool,
+    force_mix: &'a str,
+    skill_diversity: bool,
+    paired_mirror: bool,
+    stitch_prob: f32,
+    asymmetric_prob: f32,
+    asymmetric_archetype: Option<AsymmetricArchetype>,
+    base_seed: u64,
 }
 
 impl VecBattleTechEnv {
@@ -965,40 +994,23 @@ impl VecBattleTechEnv {
         FastRng::from_seed(s)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn reset_worker(
-        worker: &mut EnvWorker,
-        boards: &[Arc<(Board, String, CachedBoardGraph)>],
-        mechs: &[Arc<(UnitTemplate, String, f32)>],
-        team_sizes: &[usize],
-        max_rounds: u16,
-        bv_weight: f32,
-        kill_weight: f32,
-        shaping_gamma: f32,
-        psi_prob: f32,
-        bot_profile: BotProfile,
-        use_deployment: bool,
-        force_mix: &str,
-        skill_diversity: bool,
-        paired_mirror: bool,
-        stitch_prob: f32,
-        base_seed: u64,
-    ) {
-        let use_psi = !paired_mirror
-            && psi_prob > 0.0
+    fn reset_worker(worker: &mut EnvWorker, cfg: &ResetCfg<'_>) {
+        let use_psi = !cfg.paired_mirror
+            && cfg.psi_prob > 0.0
             && !worker.psi_pool.is_empty()
-            && (worker.rng.random_int(10_000) as f32 / 10_000.0) < psi_prob;
+            && (worker.rng.random_int(10_000) as f32 / 10_000.0) < cfg.psi_prob;
 
         if use_psi {
-            worker.bot_personality = bot_profile.personality(&mut worker.rng);
+            worker.bot_personality = cfg.bot_profile.personality(&mut worker.rng);
             let pick = worker.rng.random_int(worker.psi_pool.len() as u32) as usize;
             let (b_arc, snap) = &worker.psi_pool[pick];
             worker.cur_board = Arc::clone(b_arc);
             worker.state = snap.clone();
             worker.cur_from_psi = true;
-            worker.state.bv_weight = bv_weight;
-            worker.state.kill_weight = kill_weight;
-            worker.state.shaping_gamma = shaping_gamma;
+            worker.state.bv_weight = cfg.bv_weight;
+            worker.state.kill_weight = cfg.kill_weight;
+            worker.state.shaping_gamma = cfg.shaping_gamma;
+            worker.state.center_control_weight = cfg.center_control_weight;
             worker.state.prev_potential = worker.state.shaping_potential();
             let (g, t) = build_graph_and_action_tree(
                 &worker.state,
@@ -1010,44 +1022,70 @@ impl VecBattleTechEnv {
             return;
         }
 
-        let mut pair_rng_opt = if paired_mirror {
-            Some(Self::pair_setup_rng(base_seed, worker.worker_idx, worker.episodes_completed))
+        let mut pair_rng_opt = if cfg.paired_mirror {
+            Some(Self::pair_setup_rng(
+                cfg.base_seed,
+                worker.worker_idx,
+                worker.episodes_completed,
+            ))
         } else {
             None
         };
         let setup_rng: &mut FastRng = pair_rng_opt.as_mut().unwrap_or(&mut worker.rng);
 
-        worker.bot_personality = bot_profile.personality(setup_rng);
+        worker.bot_personality = cfg.bot_profile.personality(setup_rng);
 
         worker.cur_from_psi = false;
-        let ts = if paired_mirror {
-            team_sizes[(worker.worker_idx / 2 + worker.episodes_completed) % team_sizes.len()]
+        let ts = if cfg.paired_mirror {
+            cfg.team_sizes[(worker.worker_idx / 2 + worker.episodes_completed) % cfg.team_sizes.len()]
         } else {
-            team_sizes[setup_rng.random_int(team_sizes.len() as u32) as usize]
+            cfg.team_sizes[setup_rng.random_int(cfg.team_sizes.len() as u32) as usize]
         };
-        let b_arc = Self::pick_or_stitch_board(boards, ts, stitch_prob, setup_rng);
+
+        let use_asym = cfg.asymmetric_archetype.is_some()
+            || (cfg.asymmetric_prob > 0.0
+                && (setup_rng.random_int(10_000) as f32 / 10_000.0) < cfg.asymmetric_prob);
+
+        let (b_arc, t0_idx, t1_idx, sk0, sk1) = if use_asym {
+            let (t0_i, t1_i, s0, s1, _arch) = sample_asymmetric_lances_with_skills(
+                cfg.mechs,
+                cfg.archetype_pools,
+                ts,
+                cfg.skill_diversity,
+                cfg.asymmetric_archetype,
+                setup_rng,
+            );
+            let max_ts = t0_i.len().max(t1_i.len());
+            let b = Self::pick_or_stitch_board(cfg.boards, max_ts, cfg.stitch_prob, setup_rng);
+            (b, t0_i, t1_i, s0, s1)
+        } else {
+            // Exact legacy B2.1 draw order so asymmetric_prob == 0.0 is bit-for-bit unchanged
+            let b = Self::pick_or_stitch_board(cfg.boards, ts, cfg.stitch_prob, setup_rng);
+            let (t0_i, t1_i, s0, s1) = Self::sample_balanced_lances_with_skills(
+                cfg.mechs,
+                ts,
+                cfg.force_mix,
+                cfg.skill_diversity,
+                setup_rng,
+            );
+            (b, t0_i, t1_i, s0, s1)
+        };
+
         worker.cur_board = b_arc;
-        let (t0_idx, t1_idx, sk0, sk1) = Self::sample_balanced_lances_with_skills(
-            mechs,
-            ts,
-            force_mix,
-            skill_diversity,
-            setup_rng,
-        );
         worker.team0_indices = t0_idx.clone();
         worker.team1_indices = t1_idx.clone();
         let t0: Vec<(UnitTemplate, String)> = t0_idx
             .iter()
-            .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
+            .map(|&m| (cfg.mechs[m].0.clone(), cfg.mechs[m].1.clone()))
             .collect();
         let t1: Vec<(UnitTemplate, String)> = t1_idx
             .iter()
-            .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
+            .map(|&m| (cfg.mechs[m].0.clone(), cfg.mechs[m].1.clone()))
             .collect();
         let ep_max_rounds = if worker.cur_board.0.width > 20 || worker.cur_board.0.height > 20 {
-            max_rounds.max(45)
+            cfg.max_rounds.max(45)
         } else {
-            max_rounds
+            cfg.max_rounds
         };
         worker.state = GameState::new_combined_skirmish(
             worker.cur_board.0.clone(),
@@ -1056,15 +1094,19 @@ impl VecBattleTechEnv {
             &t1,
             ep_max_rounds,
             false,
-            use_deployment,
+            cfg.use_deployment,
             &mut worker.rng,
         );
-        if skill_diversity {
+        if cfg.skill_diversity
+            || sk0.iter().any(|&s| s != (4, 5))
+            || sk1.iter().any(|&s| s != (4, 5))
+        {
             Self::apply_team_skills(&mut worker.state, &sk0, &sk1);
         }
-        worker.state.bv_weight = bv_weight;
-        worker.state.kill_weight = kill_weight;
-        worker.state.shaping_gamma = shaping_gamma;
+        worker.state.bv_weight = cfg.bv_weight;
+        worker.state.kill_weight = cfg.kill_weight;
+        worker.state.shaping_gamma = cfg.shaping_gamma;
+        worker.state.center_control_weight = cfg.center_control_weight;
         worker.state.prev_potential = worker.state.shaping_potential();
         let (g, t) = build_graph_and_action_tree(
             &worker.state,
@@ -1138,7 +1180,7 @@ impl VecBattleTechEnv {
 #[pymethods]
 impl VecBattleTechEnv {
     #[new]
-    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false, paired_mirror=false, stitch_prob=0.0))]
+    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false, paired_mirror=false, stitch_prob=0.0, asymmetric_prob=0.0, asymmetric_archetype=None, center_control_weight=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         num_envs: usize,
@@ -1153,6 +1195,9 @@ impl VecBattleTechEnv {
         skill_diversity: bool,
         paired_mirror: bool,
         stitch_prob: f32,
+        asymmetric_prob: f32,
+        asymmetric_archetype: Option<&str>,
+        center_control_weight: f32,
     ) -> PyResult<Self> {
         if num_envs == 0 || mech_paths.is_empty() {
             return Err(PyValueError::new_err(
@@ -1168,6 +1213,14 @@ impl VecBattleTechEnv {
             }
             _ => vec![team_size.max(1)],
         };
+        let parsed_arch = match asymmetric_archetype {
+            Some(s) if !s.trim().is_empty() => {
+                Some(AsymmetricArchetype::parse_str(s).map_err(PyValueError::new_err)?)
+            }
+            _ => None,
+        };
+        let asym_p = asymmetric_prob.clamp(0.0, 1.0);
+        let cc_w = center_control_weight.clamp(0.0, 1.0);
 
         let mut boards = Vec::new();
         if board_paths.is_empty() {
@@ -1199,6 +1252,7 @@ impl VecBattleTechEnv {
             let bv = (tpl.initial_bv().max(1)) as f32;
             mechs.push(Arc::new((tpl, mp, bv)));
         }
+        let archetype_pools = UnitArchetypePools::from_templates(&mechs);
 
         let stitch_p = stitch_prob.clamp(0.0, 1.0);
         let fm_owned = force_mix.to_string();
@@ -1219,14 +1273,32 @@ impl VecBattleTechEnv {
                 } else {
                     resolved_sizes[i % resolved_sizes.len()]
                 };
-                let b_arc = Self::pick_or_stitch_board(&boards, ts, stitch_p, setup_rng);
-                let (t0_idx, t1_idx, sk0, sk1) = Self::sample_balanced_lances_with_skills(
-                    &mechs,
-                    ts,
-                    &fm_owned,
-                    skill_diversity,
-                    setup_rng,
-                );
+                let use_asym = parsed_arch.is_some()
+                    || (asym_p > 0.0
+                        && (setup_rng.random_int(10_000) as f32 / 10_000.0) < asym_p);
+                let (b_arc, t0_idx, t1_idx, sk0, sk1) = if use_asym {
+                    let (t0_i, t1_i, s0, s1, _arch) = sample_asymmetric_lances_with_skills(
+                        &mechs,
+                        &archetype_pools,
+                        ts,
+                        skill_diversity,
+                        parsed_arch,
+                        setup_rng,
+                    );
+                    let max_ts = t0_i.len().max(t1_i.len());
+                    let b = Self::pick_or_stitch_board(&boards, max_ts, stitch_p, setup_rng);
+                    (b, t0_i, t1_i, s0, s1)
+                } else {
+                    let b = Self::pick_or_stitch_board(&boards, ts, stitch_p, setup_rng);
+                    let (t0_i, t1_i, s0, s1) = Self::sample_balanced_lances_with_skills(
+                        &mechs,
+                        ts,
+                        &fm_owned,
+                        skill_diversity,
+                        setup_rng,
+                    );
+                    (b, t0_i, t1_i, s0, s1)
+                };
                 let t0: Vec<(UnitTemplate, String)> = t0_idx
                     .iter()
                     .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
@@ -1250,9 +1322,13 @@ impl VecBattleTechEnv {
                     use_deployment,
                     &mut rng,
                 );
-                if skill_diversity {
+                if skill_diversity
+                    || sk0.iter().any(|&s| s != (4, 5))
+                    || sk1.iter().any(|&s| s != (4, 5))
+                {
                     Self::apply_team_skills(&mut state, &sk0, &sk1);
                 }
+                state.center_control_weight = cc_w;
                 let (cur_graph, cur_tree) =
                     build_graph_and_action_tree(&state, &b_arc.2, state.active_player);
                 EnvWorker {
@@ -1278,12 +1354,14 @@ impl VecBattleTechEnv {
         Ok(Self {
             boards,
             mechs,
+            archetype_pools,
             team_size: resolved_sizes[0],
             team_sizes: resolved_sizes,
             max_rounds,
             bv_weight: 0.25,
             kill_weight: 0.0,
             shaping_gamma: 0.996,
+            center_control_weight: cc_w,
             psi_prob: 0.0,
             psi_max_pool: 0,
             bot_profile: BotProfile::Princess,
@@ -1292,9 +1370,37 @@ impl VecBattleTechEnv {
             skill_diversity,
             paired_mirror,
             stitch_prob: stitch_p,
+            asymmetric_prob: asym_p,
+            asymmetric_archetype: parsed_arch,
             base_seed: seed,
             workers,
         })
+    }
+
+    fn set_center_control_weight(&mut self, weight: f32) {
+        let w = weight.clamp(0.0, 1.0);
+        self.center_control_weight = w;
+        for worker in &mut self.workers {
+            worker.state.center_control_weight = w;
+        }
+    }
+
+    fn set_asymmetric_prob(&mut self, prob: f32) {
+        self.asymmetric_prob = prob.clamp(0.0, 1.0);
+    }
+
+    fn worker_team_counts(&self) -> Vec<(usize, usize)> {
+        self.workers
+            .iter()
+            .map(|w| (w.team0_indices.len(), w.team1_indices.len()))
+            .collect()
+    }
+
+    fn worker_rosters(&self) -> Vec<(Vec<usize>, Vec<usize>)> {
+        self.workers
+            .iter()
+            .map(|w| (w.team0_indices.clone(), w.team1_indices.clone()))
+            .collect()
     }
 
     fn set_team_sizes(&mut self, sizes: Vec<usize>) -> PyResult<()> {
@@ -1379,29 +1485,31 @@ impl VecBattleTechEnv {
     }
 
     fn reset_all<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let boards = &self.boards;
-        let mechs = &self.mechs;
-        let team_sizes = &self.team_sizes;
-        let max_rounds = self.max_rounds;
-        let bv_weight = self.bv_weight;
-        let kill_weight = self.kill_weight;
-        let shaping_gamma = self.shaping_gamma;
-        let psi_prob = self.psi_prob;
-        let bot_profile = self.bot_profile;
-        let use_dep = self.use_deployment;
-        let force_mix = self.force_mix.as_str();
-        let skill_div = self.skill_diversity;
-        let paired_m = self.paired_mirror;
-        let stitch_p = self.stitch_prob;
-        let b_seed = self.base_seed;
+        let cfg = ResetCfg {
+            boards: &self.boards,
+            mechs: &self.mechs,
+            archetype_pools: &self.archetype_pools,
+            team_sizes: &self.team_sizes,
+            max_rounds: self.max_rounds,
+            bv_weight: self.bv_weight,
+            kill_weight: self.kill_weight,
+            shaping_gamma: self.shaping_gamma,
+            center_control_weight: self.center_control_weight,
+            psi_prob: self.psi_prob,
+            bot_profile: self.bot_profile,
+            use_deployment: self.use_deployment,
+            force_mix: self.force_mix.as_str(),
+            skill_diversity: self.skill_diversity,
+            paired_mirror: self.paired_mirror,
+            stitch_prob: self.stitch_prob,
+            asymmetric_prob: self.asymmetric_prob,
+            asymmetric_archetype: self.asymmetric_archetype,
+            base_seed: self.base_seed,
+        };
         py.allow_threads(|| {
             self.workers.par_iter_mut().for_each(|w| {
                 w.last_done_from_psi = false;
-                Self::reset_worker(
-                    w, boards, mechs, team_sizes, max_rounds, bv_weight, kill_weight,
-                    shaping_gamma, psi_prob, bot_profile, use_dep, force_mix, skill_div,
-                    paired_m, stitch_p, b_seed,
-                );
+                Self::reset_worker(w, &cfg);
                 w.last_policy_phi = w.state.shaping_potential();
             });
         });
@@ -1470,21 +1578,28 @@ impl VecBattleTechEnv {
                 policy_sides.len()
             )));
         }
-        let boards = &self.boards;
-        let mechs = &self.mechs;
-        let team_sizes = &self.team_sizes;
-        let max_rounds = self.max_rounds;
-        let bv_weight = self.bv_weight;
-        let kill_weight = self.kill_weight;
-        let shaping_gamma = self.shaping_gamma;
-        let psi_prob = self.psi_prob;
+        let cfg = ResetCfg {
+            boards: &self.boards,
+            mechs: &self.mechs,
+            archetype_pools: &self.archetype_pools,
+            team_sizes: &self.team_sizes,
+            max_rounds: self.max_rounds,
+            bv_weight: self.bv_weight,
+            kill_weight: self.kill_weight,
+            shaping_gamma: self.shaping_gamma,
+            center_control_weight: self.center_control_weight,
+            psi_prob: self.psi_prob,
+            bot_profile: self.bot_profile,
+            use_deployment: self.use_deployment,
+            force_mix: self.force_mix.as_str(),
+            skill_diversity: self.skill_diversity,
+            paired_mirror: self.paired_mirror,
+            stitch_prob: self.stitch_prob,
+            asymmetric_prob: self.asymmetric_prob,
+            asymmetric_archetype: self.asymmetric_archetype,
+            base_seed: self.base_seed,
+        };
         let bot_profile = self.bot_profile;
-        let use_dep = self.use_deployment;
-        let force_mix = self.force_mix.as_str();
-        let skill_div = self.skill_diversity;
-        let paired_m = self.paired_mirror;
-        let stitch_p = self.stitch_prob;
-        let b_seed = self.base_seed;
 
         let res: Vec<Result<(), String>> = py.allow_threads(|| {
             self.workers
@@ -1494,11 +1609,7 @@ impl VecBattleTechEnv {
                     let sign = if pside == 0 { 1.0f32 } else { -1.0f32 };
                     w.last_done_from_psi = false;
                     loop {
-                        Self::reset_worker(
-                            w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                            kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                            skill_div, paired_m, stitch_p, b_seed,
-                        );
+                        Self::reset_worker(w, &cfg);
                         Self::advance_bot_turns(w, pside, bot_temperature, bot_profile)?;
                         if !w.state.done {
                             w.last_policy_phi = sign * w.state.shaping_potential();
@@ -1546,22 +1657,30 @@ impl VecBattleTechEnv {
             )));
         }
 
-        let boards = &self.boards;
-        let mechs = &self.mechs;
-        let team_sizes = &self.team_sizes;
-        let max_rounds = self.max_rounds;
-        let bv_weight = self.bv_weight;
-        let kill_weight = self.kill_weight;
+        let cfg = ResetCfg {
+            boards: &self.boards,
+            mechs: &self.mechs,
+            archetype_pools: &self.archetype_pools,
+            team_sizes: &self.team_sizes,
+            max_rounds: self.max_rounds,
+            bv_weight: self.bv_weight,
+            kill_weight: self.kill_weight,
+            shaping_gamma: self.shaping_gamma,
+            center_control_weight: self.center_control_weight,
+            psi_prob: self.psi_prob,
+            bot_profile: self.bot_profile,
+            use_deployment: self.use_deployment,
+            force_mix: self.force_mix.as_str(),
+            skill_diversity: self.skill_diversity,
+            paired_mirror: self.paired_mirror,
+            stitch_prob: self.stitch_prob,
+            asymmetric_prob: self.asymmetric_prob,
+            asymmetric_archetype: self.asymmetric_archetype,
+            base_seed: self.base_seed,
+        };
         let shaping_gamma = self.shaping_gamma;
-        let psi_prob = self.psi_prob;
         let psi_max_pool = self.psi_max_pool;
         let bot_profile = self.bot_profile;
-        let use_dep = self.use_deployment;
-        let force_mix = self.force_mix.as_str();
-        let skill_div = self.skill_diversity;
-        let paired_m = self.paired_mirror;
-        let stitch_p = self.stitch_prob;
-        let b_seed = self.base_seed;
 
         let step_results: Vec<Result<(f32, bool, Option<u8>), String>> = py.allow_threads(|| {
             self.workers
@@ -1608,11 +1727,7 @@ impl VecBattleTechEnv {
                         w.last_done_from_psi = w.cur_from_psi;
                         w.episodes_completed += 1;
                         loop {
-                            Self::reset_worker(
-                                w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                                kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                                skill_div, paired_m, stitch_p, b_seed,
-                            );
+                            Self::reset_worker(w, &cfg);
                             Self::advance_bot_turns(
                                 w,
                                 pside,
@@ -1671,22 +1786,28 @@ impl VecBattleTechEnv {
             )));
         }
 
-        let boards = &self.boards;
-        let mechs = &self.mechs;
-        let team_sizes = &self.team_sizes;
-        let max_rounds = self.max_rounds;
-        let bv_weight = self.bv_weight;
-        let kill_weight = self.kill_weight;
-        let shaping_gamma = self.shaping_gamma;
-        let psi_prob = self.psi_prob;
+        let cfg = ResetCfg {
+            boards: &self.boards,
+            mechs: &self.mechs,
+            archetype_pools: &self.archetype_pools,
+            team_sizes: &self.team_sizes,
+            max_rounds: self.max_rounds,
+            bv_weight: self.bv_weight,
+            kill_weight: self.kill_weight,
+            shaping_gamma: self.shaping_gamma,
+            center_control_weight: self.center_control_weight,
+            psi_prob: self.psi_prob,
+            bot_profile: self.bot_profile,
+            use_deployment: self.use_deployment,
+            force_mix: self.force_mix.as_str(),
+            skill_diversity: self.skill_diversity,
+            paired_mirror: self.paired_mirror,
+            stitch_prob: self.stitch_prob,
+            asymmetric_prob: self.asymmetric_prob,
+            asymmetric_archetype: self.asymmetric_archetype,
+            base_seed: self.base_seed,
+        };
         let psi_max_pool = self.psi_max_pool;
-        let bot_profile = self.bot_profile;
-        let use_dep = self.use_deployment;
-        let force_mix = self.force_mix.as_str();
-        let skill_div = self.skill_diversity;
-        let paired_m = self.paired_mirror;
-        let stitch_p = self.stitch_prob;
-        let b_seed = self.base_seed;
 
         let step_results: Vec<Result<([f32; 2], bool, Option<u8>), String>> = py.allow_threads(|| {
             self.workers
@@ -1703,11 +1824,7 @@ impl VecBattleTechEnv {
                     if out.done {
                         w.last_done_from_psi = w.cur_from_psi;
                         w.episodes_completed += 1;
-                        Self::reset_worker(
-                            w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                            kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                            skill_div, paired_m, stitch_p, b_seed,
-                        );
+                        Self::reset_worker(w, &cfg);
                         w.last_policy_phi = w.state.shaping_potential();
                     } else {
                         w.last_done_from_psi = false;
@@ -1750,21 +1867,27 @@ impl VecBattleTechEnv {
     /// times (including full v2 `StateGraph` + `ActionTree` construction + auto-reset).
     /// Returns `(total_env_steps, total_episodes_completed)`.
     fn bench_random_rollout(&mut self, py: Python<'_>, steps_per_env: usize) -> (usize, usize) {
-        let boards = &self.boards;
-        let mechs = &self.mechs;
-        let team_sizes = &self.team_sizes;
-        let max_rounds = self.max_rounds;
-        let bv_weight = self.bv_weight;
-        let kill_weight = self.kill_weight;
-        let shaping_gamma = self.shaping_gamma;
-        let psi_prob = self.psi_prob;
-        let bot_profile = self.bot_profile;
-        let use_dep = self.use_deployment;
-        let force_mix = self.force_mix.as_str();
-        let skill_div = self.skill_diversity;
-        let paired_m = self.paired_mirror;
-        let stitch_p = self.stitch_prob;
-        let b_seed = self.base_seed;
+        let cfg = ResetCfg {
+            boards: &self.boards,
+            mechs: &self.mechs,
+            archetype_pools: &self.archetype_pools,
+            team_sizes: &self.team_sizes,
+            max_rounds: self.max_rounds,
+            bv_weight: self.bv_weight,
+            kill_weight: self.kill_weight,
+            shaping_gamma: self.shaping_gamma,
+            center_control_weight: self.center_control_weight,
+            psi_prob: self.psi_prob,
+            bot_profile: self.bot_profile,
+            use_deployment: self.use_deployment,
+            force_mix: self.force_mix.as_str(),
+            skill_diversity: self.skill_diversity,
+            paired_mirror: self.paired_mirror,
+            stitch_prob: self.stitch_prob,
+            asymmetric_prob: self.asymmetric_prob,
+            asymmetric_archetype: self.asymmetric_archetype,
+            base_seed: self.base_seed,
+        };
         let total_eps: usize = py.allow_threads(|| {
             self.workers
                 .par_iter_mut()
@@ -1777,11 +1900,7 @@ impl VecBattleTechEnv {
                         if out.done {
                             eps += 1;
                             w.episodes_completed += 1;
-                            Self::reset_worker(
-                                w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                                kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                                skill_div, paired_m, stitch_p, b_seed,
-                            );
+                            Self::reset_worker(w, &cfg);
                         } else {
                             let (g, t) = build_graph_and_action_tree(
                                 &w.state,
@@ -1807,21 +1926,28 @@ impl VecBattleTechEnv {
         steps_per_env: usize,
         temperature: f32,
     ) -> (usize, usize) {
-        let boards = &self.boards;
-        let mechs = &self.mechs;
-        let team_sizes = &self.team_sizes;
-        let max_rounds = self.max_rounds;
-        let bv_weight = self.bv_weight;
-        let kill_weight = self.kill_weight;
-        let shaping_gamma = self.shaping_gamma;
-        let psi_prob = self.psi_prob;
+        let cfg = ResetCfg {
+            boards: &self.boards,
+            mechs: &self.mechs,
+            archetype_pools: &self.archetype_pools,
+            team_sizes: &self.team_sizes,
+            max_rounds: self.max_rounds,
+            bv_weight: self.bv_weight,
+            kill_weight: self.kill_weight,
+            shaping_gamma: self.shaping_gamma,
+            center_control_weight: self.center_control_weight,
+            psi_prob: self.psi_prob,
+            bot_profile: self.bot_profile,
+            use_deployment: self.use_deployment,
+            force_mix: self.force_mix.as_str(),
+            skill_diversity: self.skill_diversity,
+            paired_mirror: self.paired_mirror,
+            stitch_prob: self.stitch_prob,
+            asymmetric_prob: self.asymmetric_prob,
+            asymmetric_archetype: self.asymmetric_archetype,
+            base_seed: self.base_seed,
+        };
         let bot_profile = self.bot_profile;
-        let use_dep = self.use_deployment;
-        let force_mix = self.force_mix.as_str();
-        let skill_div = self.skill_diversity;
-        let paired_m = self.paired_mirror;
-        let stitch_p = self.stitch_prob;
-        let b_seed = self.base_seed;
         let total_eps: usize = py.allow_threads(|| {
             self.workers
                 .par_iter_mut()
@@ -1841,11 +1967,7 @@ impl VecBattleTechEnv {
                         if out.done {
                             eps += 1;
                             w.episodes_completed += 1;
-                            Self::reset_worker(
-                                w, boards, mechs, team_sizes, max_rounds, bv_weight,
-                                kill_weight, shaping_gamma, psi_prob, bot_profile, use_dep, force_mix,
-                                skill_div, paired_m, stitch_p, b_seed,
-                            );
+                            Self::reset_worker(w, &cfg);
                         } else {
                             let (g, t) = build_graph_and_action_tree(
                                 &w.state,

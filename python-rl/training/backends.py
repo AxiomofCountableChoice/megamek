@@ -382,6 +382,9 @@ class RustSimBackend:
         skill_diversity: bool = False,
         paired_mirror: bool = False,
         stitch_prob: float = 0.0,
+        asymmetric_prob: float = 0.0,
+        asymmetric_archetype: Optional[str] = None,
+        center_control_weight: float = 0.0,
     ) -> None:
         import rust_sim  # type: ignore
 
@@ -406,6 +409,9 @@ class RustSimBackend:
             skill_diversity=bool(skill_diversity),
             paired_mirror=bool(paired_mirror),
             stitch_prob=float(stitch_prob),
+            asymmetric_prob=float(asymmetric_prob),
+            asymmetric_archetype=asymmetric_archetype,
+            center_control_weight=float(center_control_weight),
         )
         self.gamma = float(gamma)
         self.vec.set_bot_profile(bot_profile)
@@ -427,6 +433,12 @@ class RustSimBackend:
         g = self.gamma if gamma is None else float(gamma)
         self.gamma = g
         self.vec.set_shaping_weights(float(bv_weight), float(kill_weight), g)
+
+    def set_center_control_weight(self, weight: float) -> None:
+        self.vec.set_center_control_weight(float(weight))
+
+    def set_asymmetric_prob(self, prob: float) -> None:
+        self.vec.set_asymmetric_prob(float(prob))
 
     def set_psi(self, psi_prob: float, max_pool: int = 64) -> None:
         self.vec.set_psi(float(psi_prob), int(max_pool))

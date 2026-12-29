@@ -20,7 +20,27 @@ This workspace skill encodes the empirically verified engineering practices and 
   - `DECLARE_FIRE` is emitted iff $\ge 1$ twist has $\ge 1$ ready weapon with `to_hit <= 12`, preventing Hold-Fire probability splitting across twists even at `beam_width=1`.
 
 ## 2. Empirical Training Recipes & Centralized TOML Configs (`python-rl/configs/`)
-- **Centralized Hyperparameter Truth (`training/config.py` + `configs/*.toml`):** All canonical production hyperparameters (`gamma = 1.0`, `trace_lambda = 0.95`, `clip_rho = clip_c = 1.0`, `M_eff = chunks_per_update × num_envs × unroll_len = 2 × 96 × 32 = 6,144`, `envs_per_step = 4`, `map_pool = "full_plus_random"`, `stitch_prob = 0.5`, `max_gpu_temp = 54`, AlphaStar League v2 role mix + 5 archetype anchors + BC-reset Exploiters) live in 4 versioned stdlib-`tomllib` files under `python-rl/configs/`. Pass `--config <file.toml>` to `train_bc.py` or `train_rl.py`; any explicit CLI flag (e.g., `--device cpu`, `--dump-config`) overrides the TOML cleanly, and unknown keys raise `ValueError`.
+- **Centralized Hyperparameter Truth (`training/config.py` + `configs/*.toml`):** All canonical production hyperparameters (`gamma = 1.0`, `trace_lambda = 0.95`, `clip_rho = clip_c = 1.0`, `M_eff = chunks_per_update × num_envs × unroll_len = 2 × 96 × 32 = 6,144`, **`envs_per_step = 2` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`** keeping RTX 5090 VRAM flat at `12–15 GiB` and thermals `46–52°C` at `30%` fan, `map_pool = "full_plus_random"`, `stitch_prob = 0.5`, `max_gpu_temp = 54`, AlphaStar League v2 role mix + 5 archetype anchors, plus Track B2.2 `asymmetric_prob`, `center_control_weight`, and dedicated `exploiter_entropy_coef`) live in versioned stdlib-`tomllib` files under `python-rl/configs/`. Pass `--config <file.toml>` to `train_bc.py` or `train_rl.py`; any explicit CLI flag (e.g., `--device cpu`, `--dump-config`) overrides the TOML cleanly, and unknown keys raise `ValueError`.
+- **Track B2.1 Phase 2 Verified Champion (`000b3e7d23`, `rl_d256_ca_b21_best.pt` = `main_snap_008.pt`, `#1` Nash `1.00`):**
+  - Strictly unseen 72-map `mixed_heldout` `5v5` (`384m`, draw-fixed): **`74.1%` (`278–93–13`, `+14.9 pp` vs. B2.0's `59.2%`, Brier `0.1068`, SignAcc `85.4%`, Sep `+0.777`)**; `main_snap_007` beat B2.0 **`96–26–6` (`77.3%`, `+213.3` Elo)** H2H.
+  - Authoritative live MegaMek `hard4` on strictly unseen official held-out maps (`--mirror-rosters`, `--map-pool full_corpus`): **`82.5%` (`33–7`, `2.65×` BV, `10/10 HARD_UTILITY`, `0.2%` Hold-Fire)** across `40m` fair-skill `4/5` (`75.0%` `1sheet_heldout`, `87.5%` `2sheet_heldout`), `37.5%` `1sheet_heldout` Veteran `3/4`, and **`54.5%` (`6–5`, `1.60×` BV)** beating uncompensated Veteran `3/4` on unseen `32×17` (`main_snap_007` check: `93.3%` `14–1` on `2sheet_heldout` `4/5`).
+- **Track B2.2 Asymmetric Diversity & Anti-Stalemate Runbook (`python-rl/configs/stage1b_b22_ab_*.toml`, `stage2_league_v2_b22.toml`, `eval_asymmetric_suite.py`):**
+  ```bash
+  # 1. Baseline asymmetric + 32x17 stalemate audit (pure MegaMek cc_w=0.0)
+  python-rl/venv/bin/python3 python-rl/eval_asymmetric_suite.py \
+    --ckpt python-rl/model_objects/rl_d256_ca_b21_best.pt --matches 32 --selfplay-matches 32
+
+  # 2. Controlled 30-update Stage 1B A/B (Arm C-only cc_w=0.0 vs. Arm A+C cc_w=0.50, identical seed=401)
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
+    --config python-rl/configs/stage1b_b22_ab_c_only.toml
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
+    --config python-rl/configs/stage1b_b22_ab_ac.toml
+
+  # 3. Stage 2 AlphaStar League v2 (pre-self-play Stage 1B Exploiter prior, high-exploration Exploiters)
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
+    --config python-rl/configs/stage2_league_v2_b22.toml \
+    --render-dashboard python-rl/model_objects/league_d256_ca_b22/dashboard.html
+  ```
 - **Canonical Track B2.1 Phase 2 Tabula Rasa Runbook (RTX 5090, `< 60°C` Thermal Guard):**
   ```bash
   # (Optional, already generated) Refresh procedural MegaMek map bank (300 clean maps in ~1.3s CPU)
@@ -46,7 +66,7 @@ This workspace skill encodes the empirically verified engineering practices and 
   ```
 
 ### Stage 0 — Behavioral Cloning (`python-rl/train_bc.py`)
-- **Pure Teacher-Forcing CE + Scalar MC Critic MSE (Coherent Single-Mode Teacher):** Use balanced `1v1..5v5` trajectories from `rust-sim` with **`--bot-profile princess`** (the single coherent `DEFAULT` policy) during Stage 0 BC — NOT `princess_varied`, because imitating contradictory unobserved personalities inflates irreducible Bayes entropy. Then switch to **`--bot-profile princess_varied`** (`3/8 DEFAULT` + `2/8 HARD_TACTICAL` + `3/8` specialists) for Stage 1/2 RL.
+- **Pure Teacher-Forcing CE + Scalar MC Critic MSE (Coherent Single-Mode Teacher):** Use balanced `1v1..5v5` trajectories from `rust-sim` with **`--bot-profile princess`** (the single coherent `DEFAULT` policy) during Stage 0 BC — NOT `princess_varied`, because imitating contradictory unobserved personalities inflates irreducible Bayes entropy. Then switch to **`--bot-profile princess_varied`** (`2/16 DEFAULT`, `4/16 HARD_TACTICAL`, `3/16 AGGRESSIVE_SWARM`, `2/16 RUTHLESS`, `3/16 CAUTIOUS_SNIPER`, `1/16 PIRATE`, `1/16 COHESIVE_LANCE`) for Stage 1/2 RL.
 - **Avoid `--winners-only` on Large Scale Mixes:** Prefer multi-chunk fresh datasets (`55k` samples/chunk, `batch_size=128`, `lr=6e-4 -> 3.5e-4 -> 2e-4`, each chunk `< 240s`).
 - Example command:
   ```bash

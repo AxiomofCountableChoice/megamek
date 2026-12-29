@@ -59,6 +59,8 @@ def main() -> None:
     parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout", "mixed_heldout"], default="1sheet", help="Board pool: 1sheet, 2sheet, mixed, or heldout")
     parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="core10", help="Official/procedural map corpus pool")
     parser.add_argument("--stitch-prob", type=float, default=0.0, help="Probability of on-the-fly horizontal 2-sheet stitching in Rust (mixed/2sheet)")
+    parser.add_argument("--asymmetric-prob", type=float, default=0.0, help="Probability of sampling physics-derived 6-archetype asymmetric Combined-Arms matchups")
+    parser.add_argument("--center-control-weight", type=float, default=0.0, help="Strictly-terminal zero-sum cumulative center-control tiebreak weight in [0, 1]")
     parser.add_argument("--use-deployment", action="store_true", default=False, help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--no-use-deployment", dest="use_deployment", action="store_false")
     parser.add_argument("--force-mix", choices=["uniform", "combined_arms"], default="uniform")
@@ -226,6 +228,8 @@ def main() -> None:
         force_mix=args.force_mix,
         skill_diversity=args.skill_diversity,
         stitch_prob=args.stitch_prob,
+        asymmetric_prob=args.asymmetric_prob,
+        center_control_weight=args.center_control_weight,
     )
     print(f"Generated {len(bc_dataset)} BC samples in {time.perf_counter() - t0:.2f}s.", flush=True)
 

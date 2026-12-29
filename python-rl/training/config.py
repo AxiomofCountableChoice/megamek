@@ -49,6 +49,8 @@ class EnvConfig:
     paired_mirror_train: bool = True
     bot_profile: str = "princess_varied"
     psi_prob: Optional[float] = None
+    asymmetric_prob: float = 0.0
+    center_control_weight: float = 0.0
 
 
 @dataclass
@@ -60,6 +62,7 @@ class VTraceConfig:
     critic_coef: float = 1.0
     entropy_coef: float = 0.0002
     entropy_coef_final: Optional[float] = 0.0001
+    exploiter_entropy_coef: Optional[float] = None
     kl_coef: float = 0.008
     exploiter_kl_coef: Optional[float] = 0.002
     ref_ema_alpha: float = 0.08
@@ -208,6 +211,7 @@ class TrainingConfig:
             f"clips=({self.vtrace.clip_rho_threshold},{self.vtrace.clip_c_threshold}) | "
             f"lr={self.optim.lr} crit_mult={self.optim.critic_lr_mult} kl={self.vtrace.kl_coef} | "
             f"maps={self.env.map_pool}/{self.env.map_size}(stitch={self.env.stitch_prob}) | "
+            f"asym={self.env.asymmetric_prob:.2f} cc_w={self.env.center_control_weight:.2f} | "
             f"max_gpu={self.thermal.max_gpu_temp}C"
         )
 
