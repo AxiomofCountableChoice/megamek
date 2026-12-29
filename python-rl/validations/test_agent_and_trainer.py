@@ -3000,6 +3000,53 @@ def test_b23_dual_diversity_league_smoke_and_gamescape_nuclear_norm(fast_assets,
             tr.backend.close()
 
 
+def test_tactical_telemetry_hold_fire_conditions_on_chosen_unit():
+    """
+    Verify `extract_tactical_telemetry` conditions Hold-Fire strictly on whether the *chosen*
+    unit (`path[0]`) has a legal `DECLARE_FIRE` child, so activating an out-of-range unit
+    first (while another friendly unit can shoot) is NOT miscounted as a voluntary Hold-Fire.
+    """
+    import numpy as np
+    from torch_geometric.data import HeteroData
+    from state_parser import StateParser
+    from training.impala_engine import extract_tactical_telemetry
+
+    su = StateParser.ACTION_SELECT_UNIT
+    hold = StateParser.ACTION_END_OR_HOLD_FIRE
+    decl = StateParser.ACTION_DECLARE_FIRE
+    wpn = StateParser.ACTION_WEAPON_ASSIGN_TARGET
+
+    # Unit 0 (node 0) has NO legal shots (only child is hold=node 1).
+    # Unit 1 (node 2) DOES have legal shots (children: hold=node 3, decl=node 4 -> wpn=node 5).
+    atypes = np.array([su, hold, su, hold, decl, wpn], dtype=np.int64)
+    parents = np.array([-1, 0, -1, 2, 2, 4], dtype=np.int64)
+    obs_dict = {"phase": 2, "action_type": atypes, "parent_idx": parents}
+
+    # Case 1: Agent activates Unit 0 (initiative sink, no shot available) -> NOT a voluntary hold!
+    t1 = extract_tactical_telemetry([obs_dict], [[0, 1]])
+    assert t1.firing_turns == 0 and t1.hold_fire_turns == 0 and t1.weapons_fired == 0
+
+    # Case 2: Agent activates Unit 1 and voluntarily chooses HOLD_FIRE -> counted as 1 hold!
+    t2 = extract_tactical_telemetry([obs_dict], [[2, 3]])
+    assert t2.firing_turns == 1 and t2.hold_fire_turns == 1 and t2.weapons_fired == 0
+
+    # Case 3: Agent activates Unit 1 and fires 1 weapon -> counted as 1 firing turn, 0 holds!
+    t3 = extract_tactical_telemetry([obs_dict], [[2, 4, 5]])
+    assert t3.firing_turns == 1 and t3.hold_fire_turns == 0 and t3.weapons_fired == 1
+
+    # Also verify HeteroData path matches identically
+    g = HeteroData()
+    g.global_context = torch.tensor([[0.0, 0.0, 2.0 / 3.0]], dtype=torch.float32)
+    g["action"].action_type_id = torch.from_numpy(atypes)
+    g["action"].parent_idx = torch.from_numpy(parents)
+    assert extract_tactical_telemetry([g], [[0, 1]]).firing_turns == 0
+    tg2 = extract_tactical_telemetry([g], [[2, 3]])
+    assert tg2.firing_turns == 1 and tg2.hold_fire_turns == 1
+    tg3 = extract_tactical_telemetry([g], [[2, 4, 5]])
+    assert tg3.firing_turns == 1 and tg3.hold_fire_turns == 0 and tg3.weapons_fired == 1
+
+
+
 
 
 

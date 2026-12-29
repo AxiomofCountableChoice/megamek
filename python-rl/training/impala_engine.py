@@ -379,7 +379,15 @@ def extract_tactical_telemetry(
                                 tel.cover_taken += 1
 
             elif phase == 2:
-                if not bool(np.any(atypes == dec_id)):
+                # Condition strictly on the *chosen* unit having a legal DECLARE_FIRE child,
+                # so smart BattleTech initiative sinks (activating an out-of-range unit first
+                # while another friendly unit can still shoot) are not miscounted as Hold-Fire.
+                u_node = int(path[0])
+                if parents is not None:
+                    has_chosen_declare = bool(np.any((atypes == dec_id) & (parents == u_node)))
+                else:
+                    has_chosen_declare = bool(np.any(atypes == dec_id))
+                if not has_chosen_declare:
                     continue
                 tel.firing_turns += 1
                 fired_any = False
@@ -433,7 +441,13 @@ def extract_tactical_telemetry(
                 continue
             phase = int(round(float(gc[0, 2].item()) * 3.0))
             atypes = obs["action"].action_type_id
-            if phase == 2 and bool((atypes == dec_id).any().item()):
+            u_node = int(path[0])
+            parents_t = getattr(obs["action"], "parent_idx", None)
+            if parents_t is not None:
+                has_chosen_declare = bool(((atypes == dec_id) & (parents_t == u_node)).any().item())
+            else:
+                has_chosen_declare = bool((atypes == dec_id).any().item())
+            if phase == 2 and has_chosen_declare:
                 tel.firing_turns += 1
                 fired_any = False
                 for idx in path:
