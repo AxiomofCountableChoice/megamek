@@ -55,6 +55,7 @@ def generate_rust_bot_bc_dataset(
     kill_weight: float = 0.0,
     seed: int = 100,
     max_rounds: int = 30,
+    max_rounds_2sheet: Optional[int] = None,
     use_deployment: bool = False,
     force_mix: str = "uniform",
     skill_diversity: bool = False,
@@ -82,6 +83,7 @@ def generate_rust_bot_bc_dataset(
         stitch_prob=float(stitch_prob),
         asymmetric_prob=float(asymmetric_prob),
         center_control_weight=float(center_control_weight),
+        max_rounds_2sheet=None if max_rounds_2sheet is None else int(max_rounds_2sheet),
     )
     vec.set_bot_profile(bot_profile)
     vec.set_shaping_weights(bv_weight, kill_weight, float(gamma))

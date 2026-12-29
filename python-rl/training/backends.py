@@ -377,6 +377,7 @@ class RustSimBackend:
         psi_max_pool: int = 64,
         seed: int = 42,
         max_rounds: int = 30,
+        max_rounds_2sheet: Optional[int] = None,
         use_deployment: bool = False,
         force_mix: str = "uniform",
         skill_diversity: bool = False,
@@ -412,6 +413,9 @@ class RustSimBackend:
             asymmetric_prob=float(asymmetric_prob),
             asymmetric_archetype=asymmetric_archetype,
             center_control_weight=float(center_control_weight),
+            max_rounds_2sheet=(
+                None if max_rounds_2sheet is None else int(max_rounds_2sheet)
+            ),
         )
         self.gamma = float(gamma)
         self.vec.set_bot_profile(bot_profile)

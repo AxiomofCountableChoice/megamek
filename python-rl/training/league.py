@@ -37,6 +37,11 @@ import torch
 
 from models.agent import MegaMekAgent
 from training.backends import EpisodeOutcome, RustSimBackend
+from training.behavioral_diversity import (
+    OccupancyRingBuffer,
+    RFFOccupancyModel,
+    RandomHeteroGraphKernel,
+)
 from training.common import (
     compute_annealed_weight,
     enforce_gpu_thermal_guard,
@@ -500,6 +505,35 @@ class PayoffMatrix:
             return 0.0, "none"
         return float(worst_deficit), hardest_opp
 
+    def gamescape_metrics(self, entities: Sequence[str]) -> Dict[str, float]:
+        """
+        Empirical Gamescape diversity metrics over stationary antisymmetric payoff matrix `A`
+        (Liu et al., NeurIPS 2021, `arXiv:2106.04958` Def. 2):
+          - `gamescape_nuclear_norm`: ||A||_* = sum_i sigma_i(A)
+          - `gamescape_eff_rank`:     exp(-sum_i p_i log p_i), p_i = sigma_i / sum_j sigma_j
+        """
+        names = list(dict.fromkeys(entities))
+        k = len(names)
+        if k < 2:
+            return {"gamescape_nuclear_norm": 0.0, "gamescape_eff_rank": 0.0}
+        mat = np.zeros((k, k), dtype=np.float64)
+        for i in range(k):
+            for j in range(i + 1, k):
+                if self.games_between(names[i], names[j]) > 0:
+                    val = float(self.win_prob(names[i], names[j]) - 0.5)
+                    mat[i, j] = val
+                    mat[j, i] = -val
+        sigmas = np.linalg.svd(mat, compute_uv=False)
+        nuc = float(np.sum(sigmas))
+        if nuc <= 1e-12:
+            return {"gamescape_nuclear_norm": 0.0, "gamescape_eff_rank": 0.0}
+        probs = sigmas / nuc
+        ent = -sum(float(p) * math.log(float(p)) for p in probs if p > 1e-12)
+        return {
+            "gamescape_nuclear_norm": nuc,
+            "gamescape_eff_rank": float(math.exp(ent)),
+        }
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "k_factor": self.k_factor,
@@ -916,6 +950,10 @@ class _RoleTracker:
     win_steps: Deque[int] = field(default_factory=lambda: deque(maxlen=256))
     loss_steps: Deque[int] = field(default_factory=lambda: deque(maxlen=256))
     psi_outcomes_filtered: int = 0
+    div_synced_gen: int = 0
+    last_delta_z: Optional[torch.Tensor] = None
+    last_div_h2: float = 0.0
+    last_div_rff: float = 0.0
 
 
 class NashLeagueCoordinator:
@@ -994,6 +1032,7 @@ class NashLeagueCoordinator:
         log_dir: Optional[Path] = None,
         seed: int = 42,
         max_rounds: int = 30,
+        max_rounds_2sheet: Optional[int] = None,
         use_deployment: bool = False,
         force_mix: str = "uniform",
         skill_diversity: bool = False,
@@ -1008,6 +1047,10 @@ class NashLeagueCoordinator:
         asymmetric_prob: float = 0.0,
         center_control_weight: float = 0.0,
         weight_decay: float = 1e-4,
+        exploiter_div_h2_coef: float = 0.0,
+        exploiter_div_rff_coef: float = 0.0,
+        exploiter_div_anneal_frac: float = 0.65,
+        div_buffer_size: int = 16384,
     ) -> None:
         self.board_paths = list(board_paths)
         self.mech_paths = list(mech_paths)
@@ -1082,6 +1125,30 @@ class NashLeagueCoordinator:
         self.center_control_weight = float(center_control_weight)
         self.seed = int(seed)
         self.max_rounds = int(max_rounds)
+        self.max_rounds_2sheet = None if max_rounds_2sheet is None else int(max_rounds_2sheet)
+        # Keep deterministic CRN tournament / anchor evaluations strictly at standard 30/45 rules
+        self.eval_max_rounds = max(int(max_rounds), 30)
+        self.exploiter_div_h2_coef = max(0.0, float(exploiter_div_h2_coef))
+        self.exploiter_div_rff_coef = max(0.0, float(exploiter_div_rff_coef))
+        self.exploiter_div_anneal_frac = max(0.0, min(1.0, float(exploiter_div_anneal_frac)))
+        self.div_buffer_size = max(512, int(div_buffer_size))
+
+        self.graph_kernel: Optional[RandomHeteroGraphKernel] = None
+        self.main_occ_buffer: Optional[OccupancyRingBuffer] = None
+        self.league_occ_buffer: Optional[OccupancyRingBuffer] = None
+        if self.exploiter_div_rff_coef > 0.0:
+            self.graph_kernel = RandomHeteroGraphKernel(
+                hidden_dim=32,
+                out_dim=128,
+                num_layers=2,
+                seed=202623,
+                feature_dims=dict(main_agent.encoder.feature_dims),
+                context_dim=int(main_agent.encoder.context_dim),
+                action_dim=int(main_agent.action_feature_dim),
+                edge_attr_dims=dict(main_agent.encoder.edge_attr_dims),
+            ).to(device)
+            self.main_occ_buffer = OccupancyRingBuffer(capacity=self.div_buffer_size, dim=128)
+            self.league_occ_buffer = OccupancyRingBuffer(capacity=self.div_buffer_size, dim=128)
 
         self.league_dir = league_dir
         self.snapshot_dir: Optional[Path] = None
@@ -1191,6 +1258,15 @@ class NashLeagueCoordinator:
                     r_opt = None
                 r_lr = self.exploiter_lr
 
+            role_rff_model: Optional[RFFOccupancyModel] = None
+            if role != "main" and self.exploiter_div_rff_coef > 0.0:
+                role_rff_model = RFFOccupancyModel(
+                    in_dim=128,
+                    rff_dim=512,
+                    lam=0.05,
+                    seed=202624 + r_idx,
+                    device=device,
+                )
             engine = ImpalaEngine(
                 agent=r_agent,
                 device=device,
@@ -1220,6 +1296,9 @@ class NashLeagueCoordinator:
                 kl_coef=self.kl_coef if role == "main" else self.exploiter_kl_coef,
                 ref_ema_alpha=self.ref_ema_alpha if role == "main" else self.exploiter_ref_ema_alpha,
                 max_gpu_temp=self.max_gpu_temp,
+                div_h2_coef=0.0 if role == "main" else self.exploiter_div_h2_coef,
+                div_rff_coef=0.0 if role == "main" else self.exploiter_div_rff_coef,
+                rff_model=role_rff_model,
             )
             engine.total_env_steps = int(rmeta.get("total_env_steps", 0))
             init_bv, init_kill = self._role_shaping[role]
@@ -1238,6 +1317,7 @@ class NashLeagueCoordinator:
                 psi_max_pool=64,
                 seed=self.seed + 1000 + r_idx * 313,
                 max_rounds=self.max_rounds,
+                max_rounds_2sheet=self.max_rounds_2sheet,
                 use_deployment=self.use_deployment,
                 force_mix=self.force_mix,
                 skill_diversity=self.skill_diversity,
@@ -1259,6 +1339,7 @@ class NashLeagueCoordinator:
                 opp_agent_template=main_agent,
                 snapshot_cache=self.snapshot_cache,
                 device=device,
+                graph_kernel=self.graph_kernel,
             )
             self.trackers[role] = _RoleTracker(
                 role=role,
@@ -1273,7 +1354,96 @@ class NashLeagueCoordinator:
                     maxlen=self.rolling_window,
                 ),
                 peak_rolling_wr=float(rmeta.get("peak_rolling_wr", 0.0)),
+                div_synced_gen=int(rmeta.get("div_synced_gen", 0)),
             )
+
+        # Restore persisted RFF occupancy buffers & stationary Exploiter diversity snapshots if resuming
+        if self.league_dir is not None and (self.league_dir / "rff_state.pt").is_file():
+            self._load_rff_state()
+
+    def _refresh_exploiter_diversity(self, role: str) -> None:
+        """
+        Freeze a stationary generation snapshot of `Main` (Bonus 1 Squared Hellinger reference)
+        and refit ONE exact closed-form Cholesky RFF GP posterior factor (Bonus 2) strictly ONCE
+        per Exploiter generation (`< 5 ms` GPU, zero SGD, zero mid-generation drift).
+        """
+        if role == "main" or role not in self.trackers:
+            return
+        if self.exploiter_div_h2_coef <= 0.0 and self.exploiter_div_rff_coef <= 0.0:
+            return
+        tr = self.trackers[role]
+        main_sd = (
+            self.trackers["main"].engine.learner_agent.state_dict()
+            if self.exploiter_div_h2_coef > 0.0
+            else None
+        )
+        with self._shared_infer_lock:
+            tr.engine.set_diversity_snapshot(main_state_dict=main_sd)
+            if self.exploiter_div_rff_coef > 0.0 and tr.engine.rff_model is not None:
+                buf = (
+                    self.main_occ_buffer
+                    if role == "main_exploiter"
+                    else self.league_occ_buffer
+                )
+                if buf is not None and len(buf) >= 256:
+                    ok = tr.engine.rff_model.fit_snapshot(buf.get_all(), min_samples=256)
+                    if ok:
+                        tr.div_synced_gen = tr.gen_idx
+                elif self.exploiter_div_h2_coef > 0.0:
+                    # Sync H2 immediately even before buffer reaches 256 samples; RFF refits once ready
+                    pass
+            elif self.exploiter_div_h2_coef > 0.0:
+                tr.div_synced_gen = tr.gen_idx
+
+    def _save_rff_state(self) -> None:
+        if self.league_dir is None:
+            return
+        if self.exploiter_div_h2_coef <= 0.0 and self.exploiter_div_rff_coef <= 0.0:
+            return
+        payload: Dict[str, Any] = {
+            "main_occ_buffer": None if self.main_occ_buffer is None else self.main_occ_buffer.state_dict(),
+            "league_occ_buffer": None if self.league_occ_buffer is None else self.league_occ_buffer.state_dict(),
+            "roles": {},
+        }
+        for r, tr in self.trackers.items():
+            if r == "main":
+                continue
+            payload["roles"][r] = {
+                "div_synced_gen": int(tr.div_synced_gen),
+                "rff_model": None if tr.engine.rff_model is None else tr.engine.rff_model.state_dict(),
+                "div_ref_sd": (
+                    None
+                    if tr.engine.div_ref_agent is None
+                    else {k: v.detach().cpu() for k, v in tr.engine.div_ref_agent.state_dict().items()}
+                ),
+            }
+        tmp = self.league_dir / "rff_state.pt.tmp"
+        dst = self.league_dir / "rff_state.pt"
+        torch.save(payload, tmp)
+        tmp.replace(dst)
+
+    def _load_rff_state(self) -> None:
+        assert self.league_dir is not None
+        path = self.league_dir / "rff_state.pt"
+        if not path.is_file():
+            return
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            if self.main_occ_buffer is not None and payload.get("main_occ_buffer"):
+                self.main_occ_buffer.load_state_dict(payload["main_occ_buffer"])
+            if self.league_occ_buffer is not None and payload.get("league_occ_buffer"):
+                self.league_occ_buffer.load_state_dict(payload["league_occ_buffer"])
+            for r, r_st in (payload.get("roles") or {}).items():
+                if r not in self.trackers:
+                    continue
+                tr = self.trackers[r]
+                tr.div_synced_gen = int(r_st.get("div_synced_gen", tr.div_synced_gen))
+                if tr.engine.rff_model is not None and r_st.get("rff_model"):
+                    tr.engine.rff_model.load_state_dict(r_st["rff_model"])
+                if r_st.get("div_ref_sd") is not None:
+                    tr.engine.set_diversity_snapshot(main_state_dict=r_st["div_ref_sd"])
+        except Exception as exc:
+            print(f"[NashLeague] Warning: could not restore {path} ({exc}); will refit cleanly.", flush=True)
 
     def _make_shaping_provider(self, role: str):
         def _provide() -> Tuple[float, float]:
@@ -1402,6 +1572,7 @@ class NashLeagueCoordinator:
                     "gen_updates": tr.gen_updates,
                     "peak_rolling_wr": tr.peak_rolling_wr,
                     "rolling_scores": list(tr.rolling_scores),
+                    "div_synced_gen": tr.div_synced_gen,
                 }
             state = {
                 "anchor_name": self.league.anchor_name,
@@ -1444,6 +1615,7 @@ class NashLeagueCoordinator:
                         tr.engine.optimizer,
                         meta={"role": r, "gen_idx": tr.gen_idx, "gen_updates": tr.gen_updates},
                     )
+            self._save_rff_state()
 
     def _load_league_state(self) -> None:
         assert self.league_dir is not None
@@ -1589,7 +1761,7 @@ class NashLeagueCoordinator:
                     team_sizes=self.team_sizes,
                     device=self.device,
                     seed=seed + idx * 131,
-                    max_rounds=self.max_rounds,
+                    max_rounds=self.eval_max_rounds,
                     snapshot_cache=self.snapshot_cache,
                     infer_lock=self._shared_infer_lock,
                     use_deployment=self.use_deployment,
@@ -1630,7 +1802,7 @@ class NashLeagueCoordinator:
                         team_sizes=self.team_sizes,
                         device=self.device,
                         seed=seed + 5000 + idx * 173,
-                        max_rounds=self.max_rounds,
+                        max_rounds=self.eval_max_rounds,
                         snapshot_cache=None,
                         infer_lock=self._shared_infer_lock,
                         use_deployment=self.use_deployment,
@@ -1684,7 +1856,7 @@ class NashLeagueCoordinator:
                             team_sizes=self.team_sizes,
                             device=self.device,
                             seed=seed + 9000 + s_i * 97 + a_i * 31,
-                            max_rounds=self.max_rounds,
+                            max_rounds=self.eval_max_rounds,
                             snapshot_cache=None,
                             infer_lock=self._shared_infer_lock,
                             use_deployment=self.use_deployment,
@@ -1726,7 +1898,7 @@ class NashLeagueCoordinator:
                             team_sizes=self.team_sizes,
                             device=self.device,
                             seed=seed + 12000 + a_i * 193 + b_i * 37,
-                            max_rounds=self.max_rounds,
+                            max_rounds=self.eval_max_rounds,
                             snapshot_cache=self.snapshot_cache,
                             infer_lock=self._shared_infer_lock,
                             use_deployment=self.use_deployment,
@@ -1805,6 +1977,7 @@ class NashLeagueCoordinator:
             det_nash_w, det_pool_eq_expl = self.eval_payoff.compute_pool_nash(
                 nash_entities, iterations=2000
             )
+            gamescape_m = self.eval_payoff.gamescape_metrics(nash_entities)
             det_nash_expl, det_hardest_opp = self.eval_payoff.main_exploitability(
                 "main", roster_names, min_games=1
             )
@@ -1831,6 +2004,8 @@ class NashLeagueCoordinator:
             "det_main_nash_weight": float(det_nash_w.get("main", 0.0)),
             "det_nash_weights": det_nash_w,
             "crossplay_coverage": float(crossplay_coverage),
+            "gamescape_nuclear_norm": float(gamescape_m["gamescape_nuclear_norm"]),
+            "gamescape_eff_rank": float(gamescape_m["gamescape_eff_rank"]),
             "det_wr_by_opp": det_wr_by_opp,
             "det_wr_vs_exploiters": det_wr_vs_exploiters,
             "det_tactical": det_tac.to_metrics(),
@@ -1869,7 +2044,7 @@ class NashLeagueCoordinator:
                 deterministic=True,
                 bot_profile=self.bot_profile,
                 seed=9999,
-                max_rounds=self.max_rounds,
+                max_rounds=self.eval_max_rounds,
                 use_deployment=self.use_deployment,
                 force_mix=self.force_mix,
                 skill_diversity=self.skill_diversity,
@@ -1891,7 +2066,7 @@ class NashLeagueCoordinator:
                     deterministic=True,
                     bot_profile="princess",
                     seed=14444,
-                    max_rounds=self.max_rounds,
+                    max_rounds=self.eval_max_rounds,
                     use_deployment=self.use_deployment,
                     force_mix=self.force_mix,
                     skill_diversity=self.skill_diversity,
@@ -1912,7 +2087,7 @@ class NashLeagueCoordinator:
                     deterministic=True,
                     bot_profile="hard_tactical",
                     seed=15555,
-                    max_rounds=self.max_rounds,
+                    max_rounds=self.eval_max_rounds,
                     use_deployment=self.use_deployment,
                     force_mix=self.force_mix,
                     skill_diversity=self.skill_diversity,
@@ -1958,6 +2133,8 @@ class NashLeagueCoordinator:
                     "event": "eval_checkpoint",
                     "main_update": cum_main_upd,
                     "chunk_main_update": 0,
+                    "gamescape_nuclear_norm": round(float(tourn.get("gamescape_nuclear_norm", 0.0)), 4),
+                    "gamescape_eff_rank": round(float(tourn.get("gamescape_eff_rank", 0.0)), 3),
                     "is_full_tournament": bool(tourn.get("is_full_tournament", False)),
                     "env_steps": tot_steps_all,
                     "main_elo": round(onl_elo, 1),
@@ -2119,6 +2296,11 @@ class NashLeagueCoordinator:
             flush=True,
         )
 
+        # Record graduated Exploiter's final occupancy into LeagueOccupancyBuffer before reset
+        if self.league_occ_buffer is not None and tr.last_delta_z is not None:
+            self.league_occ_buffer.push(tr.last_delta_z)
+            tr.last_delta_z = None
+
         # Reset Exploiter back to clean prior with fresh AdamW, seed, and online PFSP slate
         with self._league_lock:
             self.league.payoff.clear_entity_records(role)
@@ -2132,6 +2314,8 @@ class NashLeagueCoordinator:
             lr=self.exploiter_lr,
             new_seed=self.seed + tr.gen_idx * 997,
         )
+        # Snap stationary Main reference & refit closed-form RFF Cholesky ONCE for Generation (g+1)
+        self._refresh_exploiter_diversity(role)
         if self.exploiter_pbrs_warmup_updates > 0:
             self._set_role_shaping(role, self.exploiter_pbrs_bv, self.exploiter_pbrs_kill)
         else:
@@ -2248,12 +2432,41 @@ class NashLeagueCoordinator:
                     if (role == "main" or self.exploiter_entropy_coef is None)
                     else self.exploiter_entropy_coef
                 )
+                # Strictly Exploiter-only annealed Dual-Diversity (Main ALWAYS stays 100% pure zero-sum!)
+                cur_div_h2 = 0.0
+                cur_div_rff = 0.0
+                if role != "main" and (self.exploiter_div_h2_coef > 0.0 or self.exploiter_div_rff_coef > 0.0):
+                    if tr.div_synced_gen < tr.gen_idx:
+                        self._refresh_exploiter_diversity(role)
+                    ann_end = max(1, int(round(self.exploiter_div_anneal_frac * self.max_exploiter_updates)))
+                    div_frac = max(0.0, 1.0 - float(tr.gen_updates) / float(ann_end))
+                    cur_div_h2 = self.exploiter_div_h2_coef * div_frac
+                    cur_div_rff = self.exploiter_div_rff_coef * div_frac
+
                 res = tr.engine.learn_from_chunks(
                     fresh_chunks,
                     entropy_coef=role_ent,
                     in_critic_warmup=in_warmup,
+                    div_h2_coef=cur_div_h2,
+                    div_rff_coef=cur_div_rff,
                 )
                 self._record_chunk_outcomes(role, res["outcomes"])
+
+                # Passively stream full-graph Delta_z occupancy into FIFO ring buffers
+                if self.exploiter_div_rff_coef > 0.0:
+                    dz_parts = [c.delta_z for c in fresh_chunks if c.delta_z is not None]
+                    if dz_parts:
+                        dz_cat = torch.cat([d.reshape(-1, d.size(-1)) for d in dz_parts], dim=0)
+                        if role == "main":
+                            if self.main_occ_buffer is not None:
+                                self.main_occ_buffer.push(dz_cat)
+                            if self.league_occ_buffer is not None:
+                                self.league_occ_buffer.push(dz_cat)
+                        else:
+                            tr.last_delta_z = dz_cat
+                if role != "main":
+                    tr.last_div_h2 = float(res.get("div_h2", 0.0))
+                    tr.last_div_rff = float(res.get("div_rff", 0.0))
 
                 tr.updates_done += 1
                 tr.gen_updates += 1
@@ -2350,11 +2563,21 @@ class NashLeagueCoordinator:
                     if "main_exploiter" in self.trackers:
                         me = self.trackers["main_exploiter"]
                         me_wr = sum(me.rolling_scores) / max(len(me.rolling_scores), 1) if me.rolling_scores else 0.0
-                        exp_info += f" | MExp(g{me.gen_idx},u{me.gen_updates})={me_wr:.0%}"
+                        div_s = (
+                            f"[H2={me.last_div_h2:.2f},RFF={me.last_div_rff:.2f}]"
+                            if (self.exploiter_div_h2_coef > 0.0 or self.exploiter_div_rff_coef > 0.0)
+                            else ""
+                        )
+                        exp_info += f" | MExp(g{me.gen_idx},u{me.gen_updates})={me_wr:.0%}{div_s}"
                     if "league_exploiter" in self.trackers:
                         le = self.trackers["league_exploiter"]
                         le_wr = sum(le.rolling_scores) / max(len(le.rolling_scores), 1) if le.rolling_scores else 0.0
-                        exp_info += f" LExp(g{le.gen_idx},u{le.gen_updates})={le_wr:.0%}"
+                        div_s = (
+                            f"[H2={le.last_div_h2:.2f},RFF={le.last_div_rff:.2f}]"
+                            if (self.exploiter_div_h2_coef > 0.0 or self.exploiter_div_rff_coef > 0.0)
+                            else ""
+                        )
+                        exp_info += f" LExp(g{le.gen_idx},u{le.gen_updates})={le_wr:.0%}{div_s}"
                     kl_s = f" KL={metrics['kl_ref']:.4f}" if self.kl_coef > 0.0 else ""
                     print(
                         f"[NashLeague upd {main_upd:4d}/{total_main_updates}] steps={tot_steps_all:7d} ({sps:5.0f} sps) "
@@ -2400,7 +2623,7 @@ class NashLeagueCoordinator:
                         deterministic=True,
                         bot_profile=self.bot_profile,
                         seed=9999,
-                        max_rounds=self.max_rounds,
+                        max_rounds=self.eval_max_rounds,
                         use_deployment=self.use_deployment,
                         force_mix=self.force_mix,
                         skill_diversity=self.skill_diversity,
@@ -2422,7 +2645,7 @@ class NashLeagueCoordinator:
                             deterministic=True,
                             bot_profile="princess",
                             seed=14444,
-                            max_rounds=self.max_rounds,
+                            max_rounds=self.eval_max_rounds,
                             use_deployment=self.use_deployment,
                             force_mix=self.force_mix,
                             skill_diversity=self.skill_diversity,
@@ -2443,7 +2666,7 @@ class NashLeagueCoordinator:
                             deterministic=True,
                             bot_profile="hard_tactical",
                             seed=15555,
-                            max_rounds=self.max_rounds,
+                            max_rounds=self.eval_max_rounds,
                             use_deployment=self.use_deployment,
                             force_mix=self.force_mix,
                             skill_diversity=self.skill_diversity,
@@ -2479,6 +2702,8 @@ class NashLeagueCoordinator:
                         self.writer.add_scalar("League/OnlineMainElo", onl_elo, cum_main_upd)
                         self.writer.add_scalar("League/OnlineMainEloSE", onl_se, cum_main_upd)
                         self.writer.add_scalar("League/DetNashExploitability", det_expl, cum_main_upd)
+                        self.writer.add_scalar("League/GamescapeNuclearNorm", tourn.get("gamescape_nuclear_norm", 0.0), cum_main_upd)
+                        self.writer.add_scalar("League/GamescapeEffRank", tourn.get("gamescape_eff_rank", 0.0), cum_main_upd)
                         self.writer.add_scalar("League/PFSPLagMAE", tourn["pfsp_lag_mae"], cum_main_upd)
                         self.writer.add_scalar("League/PFSPWeightTV", tourn["pfsp_weight_tv"], cum_main_upd)
 
@@ -2491,6 +2716,8 @@ class NashLeagueCoordinator:
                     metrics["mean_win_steps"] = mean_win_steps
                     metrics["mean_loss_steps"] = mean_loss_steps
                     metrics["psi_outcomes_filtered"] = float(main_tr.psi_outcomes_filtered)
+                    metrics["gamescape_nuclear_norm"] = float(tourn.get("gamescape_nuclear_norm", 0.0))
+                    metrics["gamescape_eff_rank"] = float(tourn.get("gamescape_eff_rank", 0.0))
 
                     print(
                         f"  >>> NASH LEAGUE EVAL ({int(ev['matches'])}m vs {self.bot_profile}): "
@@ -2498,7 +2725,8 @@ class NashLeagueCoordinator:
                         f"WR={ev['win_rate']:.1%} (Score={ev['score_rate']:.1%}){extra_str} | "
                         f"DetElo={det_elo:.1f}±{1.96 * det_se:.1f} (Onl={onl_elo:.1f}±{1.96 * onl_se:.1f}) | "
                         f"DetExpl={det_expl:+.2f}({det_hard}) MainNashW={tourn['det_main_nash_weight']:.2f} "
-                        f"XPlay={tourn.get('crossplay_coverage', 0.0):.0%} | "
+                        f"XPlay={tourn.get('crossplay_coverage', 0.0):.0%} "
+                        f"GS={tourn.get('gamescape_nuclear_norm', 0.0):.2f}(r={tourn.get('gamescape_eff_rank', 0.0):.1f}) | "
                         f"EpLen(W/L)={mean_win_steps:.1f}/{mean_loss_steps:.1f} "
                         f"LagMAE={tourn['pfsp_lag_mae']:.3f} TV={tourn['pfsp_weight_tv']:.3f} "
                         f"[{tourn['tournament_s']:.1f}s]",
@@ -2512,6 +2740,8 @@ class NashLeagueCoordinator:
                             "chunk_main_update": main_upd,
                             "is_full_tournament": bool(tourn.get("is_full_tournament", False)),
                             "crossplay_coverage": round(float(tourn.get("crossplay_coverage", 0.0)), 4),
+                            "gamescape_nuclear_norm": round(float(tourn.get("gamescape_nuclear_norm", 0.0)), 4),
+                            "gamescape_eff_rank": round(float(tourn.get("gamescape_eff_rank", 0.0)), 3),
                             "env_steps": tot_steps_all,
                             "main_elo": round(onl_elo, 1),
                             "online_main_elo": round(onl_elo, 1),

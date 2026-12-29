@@ -378,6 +378,7 @@ pub struct VecBattleTechEnv {
     team_size: usize,
     team_sizes: Vec<usize>,
     max_rounds: u16,
+    max_rounds_2sheet: Option<u16>,
     bv_weight: f32,
     kill_weight: f32,
     shaping_gamma: f32,
@@ -402,6 +403,7 @@ struct ResetCfg<'a> {
     archetype_pools: &'a UnitArchetypePools,
     team_sizes: &'a [usize],
     max_rounds: u16,
+    max_rounds_2sheet: Option<u16>,
     bv_weight: f32,
     kill_weight: f32,
     shaping_gamma: f32,
@@ -1083,7 +1085,7 @@ impl VecBattleTechEnv {
             .map(|&m| (cfg.mechs[m].0.clone(), cfg.mechs[m].1.clone()))
             .collect();
         let ep_max_rounds = if worker.cur_board.0.width > 20 || worker.cur_board.0.height > 20 {
-            cfg.max_rounds.max(45)
+            cfg.max_rounds_2sheet.unwrap_or_else(|| cfg.max_rounds.max(45))
         } else {
             cfg.max_rounds
         };
@@ -1180,7 +1182,7 @@ impl VecBattleTechEnv {
 #[pymethods]
 impl VecBattleTechEnv {
     #[new]
-    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false, paired_mirror=false, stitch_prob=0.0, asymmetric_prob=0.0, asymmetric_archetype=None, center_control_weight=0.0))]
+    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false, paired_mirror=false, stitch_prob=0.0, asymmetric_prob=0.0, asymmetric_archetype=None, center_control_weight=0.0, max_rounds_2sheet=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         num_envs: usize,
@@ -1198,6 +1200,7 @@ impl VecBattleTechEnv {
         asymmetric_prob: f32,
         asymmetric_archetype: Option<&str>,
         center_control_weight: f32,
+        max_rounds_2sheet: Option<u16>,
     ) -> PyResult<Self> {
         if num_envs == 0 || mech_paths.is_empty() {
             return Err(PyValueError::new_err(
@@ -1308,7 +1311,7 @@ impl VecBattleTechEnv {
                     .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
                     .collect();
                 let ep_max_rounds = if b_arc.0.width > 20 || b_arc.0.height > 20 {
-                    max_rounds.max(45)
+                    max_rounds_2sheet.unwrap_or_else(|| max_rounds.max(45))
                 } else {
                     max_rounds
                 };
@@ -1358,6 +1361,7 @@ impl VecBattleTechEnv {
             team_size: resolved_sizes[0],
             team_sizes: resolved_sizes,
             max_rounds,
+            max_rounds_2sheet,
             bv_weight: 0.25,
             kill_weight: 0.0,
             shaping_gamma: 0.996,
@@ -1401,6 +1405,10 @@ impl VecBattleTechEnv {
             .iter()
             .map(|w| (w.team0_indices.clone(), w.team1_indices.clone()))
             .collect()
+    }
+
+    fn worker_max_rounds(&self) -> Vec<u16> {
+        self.workers.iter().map(|w| w.state.max_rounds).collect()
     }
 
     fn set_team_sizes(&mut self, sizes: Vec<usize>) -> PyResult<()> {
@@ -1491,6 +1499,7 @@ impl VecBattleTechEnv {
             archetype_pools: &self.archetype_pools,
             team_sizes: &self.team_sizes,
             max_rounds: self.max_rounds,
+            max_rounds_2sheet: self.max_rounds_2sheet,
             bv_weight: self.bv_weight,
             kill_weight: self.kill_weight,
             shaping_gamma: self.shaping_gamma,
@@ -1584,6 +1593,7 @@ impl VecBattleTechEnv {
             archetype_pools: &self.archetype_pools,
             team_sizes: &self.team_sizes,
             max_rounds: self.max_rounds,
+            max_rounds_2sheet: self.max_rounds_2sheet,
             bv_weight: self.bv_weight,
             kill_weight: self.kill_weight,
             shaping_gamma: self.shaping_gamma,
@@ -1663,6 +1673,7 @@ impl VecBattleTechEnv {
             archetype_pools: &self.archetype_pools,
             team_sizes: &self.team_sizes,
             max_rounds: self.max_rounds,
+            max_rounds_2sheet: self.max_rounds_2sheet,
             bv_weight: self.bv_weight,
             kill_weight: self.kill_weight,
             shaping_gamma: self.shaping_gamma,
@@ -1792,6 +1803,7 @@ impl VecBattleTechEnv {
             archetype_pools: &self.archetype_pools,
             team_sizes: &self.team_sizes,
             max_rounds: self.max_rounds,
+            max_rounds_2sheet: self.max_rounds_2sheet,
             bv_weight: self.bv_weight,
             kill_weight: self.kill_weight,
             shaping_gamma: self.shaping_gamma,
@@ -1873,6 +1885,7 @@ impl VecBattleTechEnv {
             archetype_pools: &self.archetype_pools,
             team_sizes: &self.team_sizes,
             max_rounds: self.max_rounds,
+            max_rounds_2sheet: self.max_rounds_2sheet,
             bv_weight: self.bv_weight,
             kill_weight: self.kill_weight,
             shaping_gamma: self.shaping_gamma,
@@ -1932,6 +1945,7 @@ impl VecBattleTechEnv {
             archetype_pools: &self.archetype_pools,
             team_sizes: &self.team_sizes,
             max_rounds: self.max_rounds,
+            max_rounds_2sheet: self.max_rounds_2sheet,
             bv_weight: self.bv_weight,
             kill_weight: self.kill_weight,
             shaping_gamma: self.shaping_gamma,

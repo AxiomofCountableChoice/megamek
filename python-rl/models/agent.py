@@ -330,6 +330,7 @@ class MegaMekAgent(nn.Module):
         mu_step_log_probs=None,
         entropy_clip_rho: float | None = None,
         ref_cand_log_probs: torch.Tensor | None = None,
+        div_ref_cand_log_probs: torch.Tensor | None = None,
     ):
         """
         Fully vectorized Parallel Teacher-Forcing evaluation over a batched `HeteroData`:
@@ -356,6 +357,7 @@ class MegaMekAgent(nn.Module):
         pi_log_prob_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         entropy_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         kl_ref_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        div_h2_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         correct_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         top3_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
         steps_total = torch.zeros(batch_size, device=device, dtype=torch.float32)
@@ -389,6 +391,8 @@ class MegaMekAgent(nn.Module):
                 ret.append(cand_lp_bundle)
             if ref_cand_log_probs is not None:
                 ret.append(kl_ref_total)
+            if div_ref_cand_log_probs is not None:
+                ret.append(div_h2_total)
             return tuple(ret)
 
         if y_seq_concat is None or y_seq_concat.size(0) == 0:
@@ -666,6 +670,23 @@ class MegaMekAgent(nn.Module):
                 step_kl + (pi_prefix_lp - pi_prefix_lp.detach()) * step_kl.detach()
             )
             kl_ref_total = kl_ref_total.scatter_add(0, step_b_t, step_kl_rn)
+
+        # Exact Prefix Radon–Nikodym Bounded ActionTree Squared Hellinger Distance H^2(pi_theta, pi_div_ref):
+        #   H^2(p_m, q_m) = 1 - sum_zeta exp(0.5 * (log p_zeta + log q_zeta)) in [0, 1]
+        # Normalized by ActionTree depth M(a_b) so 3-step Movement and 10-step Firing share [0, 1].
+        if div_ref_cand_log_probs is not None:
+            bhatt = torch.zeros((num_steps_tot,), device=device, dtype=torch.float32)
+            bhatt = bhatt.scatter_add(
+                0,
+                cand_step_t,
+                torch.exp(0.5 * (log_probs + div_ref_cand_log_probs.detach().float())),
+            )
+            step_h2 = (1.0 - bhatt).clamp(min=0.0, max=1.0)
+            step_h2_rn = rho_bar_prefix * (
+                step_h2 + (pi_prefix_lp - pi_prefix_lp.detach()) * step_h2.detach()
+            )
+            div_h2_total = div_h2_total.scatter_add(0, step_b_t, step_h2_rn)
+            div_h2_total = div_h2_total / steps_total.clamp(min=1.0)
 
         if return_per_step_log_probs:
             sb_cpu = step_b_t.detach().cpu().tolist()

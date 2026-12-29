@@ -2646,6 +2646,361 @@ def test_b22_center_control_terminal_payoff_and_exploiter_entropy_config(fast_as
             tr.backend.close()
 
 
+def test_b23_max_rounds_2sheet_override_and_toml_configs(fast_assets):
+    """
+    Verify Track B2.3 configurable 2-sheet tournament match horizon (`max_rounds_2sheet`)
+    and strict validation of all 4 centralized Track B2.3 TOML configs.
+    """
+    import rust_sim
+    from training.config import load_training_config
+
+    cfg_dir = Path(__file__).resolve().parent.parent / "configs"
+    c_bc = load_training_config(cfg_dir / "stage0_bc_b23.toml")
+    c_s1 = load_training_config(cfg_dir / "stage1_pbrs_b23.toml")
+    c_s1b = load_training_config(cfg_dir / "stage1b_sparse_b23.toml")
+    c_s2 = load_training_config(cfg_dir / "stage2_league_v2_b23.toml")
+
+    assert c_bc.env.bot_profile == "hard_tactical"
+    for cfg in (c_bc, c_s1, c_s1b, c_s2):
+        assert cfg.env.max_rounds == 20
+        assert cfg.env.max_rounds_2sheet == 26
+        assert cfg.env.center_control_weight == pytest.approx(0.0)
+        assert cfg.vtrace.gamma == pytest.approx(1.0)
+    assert c_s2.league.anchor_prob == pytest.approx(0.35)
+    assert c_s2.league.exploiter_div_h2_coef == pytest.approx(0.015)
+    assert c_s2.league.exploiter_div_rff_coef == pytest.approx(0.003)
+    assert c_s2.league.exploiter_div_anneal_frac == pytest.approx(0.65)
+
+    boards, mechs = fast_assets
+    # Legacy default (`max_rounds_2sheet=None`): 16x17 uses max_rounds=20, 32x17 stitched uses max(20, 45)=45
+    v_leg = rust_sim.VecBattleTechEnv(
+        8,
+        boards,
+        mechs,
+        team_size=4,
+        seed=2301,
+        max_rounds=20,
+        team_sizes=[2, 4],
+        stitch_prob=1.0,
+    )
+    leg_mr = set(v_leg.worker_max_rounds())
+    assert 20 in leg_mr and 45 in leg_mr, f"Expected {{20, 45}} with default None, got {leg_mr}"
+
+    # Explicit Track B2.3 override (`max_rounds_2sheet=26`): 16x17 -> 20, 32x17 stitched -> 26
+    v_ovr = rust_sim.VecBattleTechEnv(
+        8,
+        boards,
+        mechs,
+        team_size=4,
+        seed=2301,
+        max_rounds=20,
+        team_sizes=[2, 4],
+        stitch_prob=1.0,
+        max_rounds_2sheet=26,
+    )
+    ovr_mr = set(v_ovr.worker_max_rounds())
+    assert ovr_mr == {20, 26}, f"Expected exact {{20, 26}} after override, got {ovr_mr}"
+    v_ovr.reset_all()
+    assert set(v_ovr.worker_max_rounds()) == {20, 26}, "reset_all must preserve max_rounds_2sheet"
+
+
+def test_b23_prefix_rn_squared_hellinger_properties(fast_assets):
+    """
+    Verify Bonus 1 (Prefix-RN Bounded Action-Space Squared Hellinger H^2):
+      1. Identical policy (pi == ref) produces exact H^2 == 0.0 and zero gradient.
+      2. Perturbed policy produces strictly bounded H^2 in (0, 1] with finite non-NaN gradients.
+      3. Taking one gradient ascent step on H^2 strictly increases H^2 away from `ref`.
+    """
+    import copy
+    import rust_sim
+    from training.common import collate_rust_obs_batch
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2310)
+    agent = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    ref_agent = copy.deepcopy(agent).to(cpu)
+    ref_agent.eval()
+
+    vec = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=2, seed=2311, use_deployment=True)
+    obs = vec.reset_all()
+    paths = vec.bot_action_paths(0.0, "hard_tactical")
+    batch = collate_rust_obs_batch(obs, y_sequences=paths, device=cpu)
+
+    with torch.no_grad():
+        ref_out = ref_agent.evaluate_actions(batch, return_cand_log_probs=True)
+        ref_cand_lp = ref_out[-1][0]
+
+    # 1. Exact fixed-point zero when pi == ref
+    agent.zero_grad(set_to_none=True)
+    ev0 = agent.evaluate_actions(batch, div_ref_cand_log_probs=ref_cand_lp)
+    h2_0 = ev0[-1]
+    assert h2_0.shape == (4,)
+    assert float(h2_0.abs().max().item()) < 1e-6, f"Expected H^2 == 0 at pi == ref, got {h2_0}"
+    (-h2_0.mean()).backward()
+    grad_norm_0 = sum(
+        float(p.grad.abs().max().item()) for p in agent.parameters() if p.grad is not None
+    )
+    assert grad_norm_0 < 1e-6, f"Expected zero gradient at exact minimum pi == ref, got {grad_norm_0}"
+
+    # 2. Perturb actor pointer weights -> strictly positive bounded H^2 in (0, 1] with finite grads
+    with torch.no_grad():
+        agent.actor_pointer.W_pointer.add_(0.75 * torch.randn_like(agent.actor_pointer.W_pointer))
+    agent.zero_grad(set_to_none=True)
+    ev1 = agent.evaluate_actions(batch, div_ref_cand_log_probs=ref_cand_lp)
+    h2_1 = ev1[-1]
+    assert torch.isfinite(h2_1).all()
+    assert float(h2_1.min().item()) >= 0.0 and float(h2_1.max().item()) <= 1.0 + 1e-6
+    h2_before = float(h2_1.mean().item())
+    assert h2_before > 1e-4, f"Expected strictly positive H^2 after perturbation, got {h2_before}"
+    (-h2_1.mean()).backward()
+    for p in agent.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), "Non-finite gradient in Prefix-RN Squared Hellinger!"
+
+    # 3. One ascent step on H^2 strictly pushes pi further from ref
+    with torch.no_grad():
+        for p in agent.parameters():
+            if p.grad is not None:
+                p.sub_(0.1 * p.grad)
+    with torch.no_grad():
+        h2_after = float(agent.evaluate_actions(batch, div_ref_cand_log_probs=ref_cand_lp)[-1].mean().item())
+    assert h2_after > h2_before, f"Expected H^2 ascent to increase divergence ({h2_before:.5f} -> {h2_after:.5f})"
+
+
+def test_b23_random_gnn_r180_invariance_and_rff_posterior_discrimination(fast_assets):
+    """
+    Verify Bonus 2 (`RandomHeteroGraphKernel` + `RFFOccupancyModel`):
+      1. Zero trainable parameters (`requires_grad == False` everywhere).
+      2. Exact bit-for-bit `R_180` invariance (`atol = 1e-5`) and unit-permutation invariance
+         over the FULL untouched BattleTech HeteroData graph.
+      3. Closed-form Cholesky RFF GP posterior std `r_RFF in [0, 1]` assigns strictly lower
+         novelty to held-out trajectories from the fitted policy distribution than to genuinely
+         different trajectories (passive/camping vs. active maneuvering on identical maps).
+    """
+    import copy
+    import rust_sim
+    from training.behavioral_diversity import (
+        OccupancyRingBuffer,
+        RFFOccupancyModel,
+        RandomHeteroGraphKernel,
+    )
+    from training.common import collate_rust_obs_batch
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    kernel = RandomHeteroGraphKernel(hidden_dim=32, out_dim=128, num_layers=2, seed=202623).to(cpu)
+    assert all(not p.requires_grad for p in kernel.parameters())
+
+    # 1. Exact R_180 invariance and unit-permutation invariance on real rust-sim graphs
+    vec = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=2, seed=2320, use_deployment=False)
+    obs = vec.reset_all()
+    paths = vec.bot_action_paths(0.0, "hard_tactical")
+    b_orig = collate_rust_obs_batch(obs, y_sequences=paths, device=cpu)
+    e_orig = kernel(b_orig)
+    assert e_orig.shape == (4, 128) and torch.isfinite(e_orig).all()
+
+    # Construct exact R_180-flipped copy (negating R_180-odd cols + swapping hexAdj_d <-> hexAdj_{(d+3)%6})
+    b_rot = copy.deepcopy(b_orig)
+    b_rot["hex"].x[:, 0:2] = -b_rot["hex"].x[:, 0:2]
+    b_rot["unit"].x[:, 1:7] = -b_rot["unit"].x[:, 1:7]
+    is_mp = b_rot["action"].x[:, 2] > 0.5
+    if is_mp.any():
+        b_rot["action"].x[is_mp, 12:14] = -b_rot["action"].x[is_mp, 12:14]
+    orig_hex_edges = [b_orig["hex", f"hexAdj_{d}", "hex"].edge_index.clone() for d in range(6)]
+    for d in range(6):
+        b_rot["hex", f"hexAdj_{d}", "hex"].edge_index = orig_hex_edges[(d + 3) % 6]
+    e_rot = kernel(b_rot)
+    assert torch.allclose(e_orig, e_rot, atol=1e-5), (
+        f"R_180 invariance violated: max diff = {(e_orig - e_rot).abs().max().item():.2e}"
+    )
+
+    # Unit-permutation invariance: permute unit node order & remap all unit-incident edges on graph 0
+    b_one = collate_rust_obs_batch([obs[0]], y_sequences=[paths[0]], device=cpu)
+    e_one = kernel(b_one)
+    b_perm = copy.deepcopy(b_one)
+    n_u = int(b_perm["unit"].x.size(0))
+    perm = torch.arange(n_u - 1, -1, -1, dtype=torch.long)
+    inv_perm = torch.empty_like(perm)
+    inv_perm[perm] = torch.arange(n_u, dtype=torch.long)
+    b_perm["unit"].x = b_perm["unit"].x[perm]
+    for et in b_perm.edge_types:
+        ei = b_perm[et].edge_index
+        if ei.numel() == 0:
+            continue
+        src_t, _, dst_t = et
+        new_ei = ei.clone()
+        if src_t == "unit":
+            new_ei[0] = inv_perm[new_ei[0]]
+        if dst_t == "unit":
+            new_ei[1] = inv_perm[new_ei[1]]
+        b_perm[et].edge_index = new_ei
+    e_perm = kernel(b_perm)
+    assert torch.allclose(e_one, e_perm, atol=1e-5), (
+        f"Unit-permutation invariance violated: max diff = {(e_one - e_perm).abs().max().item():.2e}"
+    )
+
+    # 2. Closed-form RFF GP Posterior Discrimination:
+    # Fit strictly on CautiousSniper trajectories; score held-out CautiousSniper vs. AggressiveSwarm
+    def _collect_delta_z(bot_prof: str, seed: int, steps: int = 36) -> torch.Tensor:
+        v = rust_sim.VecBattleTechEnv(8, boards, mechs, team_size=2, seed=seed, max_rounds=20)
+        ob = v.reset_all()
+        psi0 = [None] * 8
+        dz_all = []
+        for _ in range(steps):
+            ps = v.bot_action_paths(0.05, bot_prof)
+            b = collate_rust_obs_batch(ob, y_sequences=ps, device=cpu)
+            psi = kernel(b)
+            for i in range(8):
+                if psi0[i] is None:
+                    psi0[i] = psi[i].clone()
+                dz_all.append(psi[i] - psi0[i])
+            ob, _, dones, _ = v.step_batch(ps)
+            for i in range(8):
+                if bool(dones[i]):
+                    psi0[i] = None
+        return torch.stack(dz_all, dim=0)
+
+    dz_fit = _collect_delta_z("cautious_sniper", seed=2330, steps=40)  # 320 samples
+    dz_in_dist = _collect_delta_z("cautious_sniper", seed=2331, steps=20)  # 160 held-out same-policy
+    dz_ood = _collect_delta_z("aggressive_swarm", seed=2331, steps=20)  # 160 orthogonal-policy
+
+    buf = OccupancyRingBuffer(capacity=512, dim=128)
+    buf.push(dz_fit)
+    assert len(buf) == dz_fit.size(0)
+
+    rff = RFFOccupancyModel(in_dim=128, rff_dim=512, lam=0.05, seed=202624, device=cpu)
+    assert rff.fit_snapshot(buf.get_all(), min_samples=256) is True
+    r_in = rff.score(dz_in_dist)
+    r_ood = rff.score(dz_ood)
+    assert torch.isfinite(r_in).all() and torch.isfinite(r_ood).all()
+    assert float(r_in.min()) >= 0.0 and float(r_in.max()) <= 1.0
+    assert float(r_ood.min()) >= 0.0 and float(r_ood.max()) <= 1.0
+    assert float(r_ood.mean()) > float(r_in.mean()), (
+        f"Expected orthogonal policy RFF score ({r_ood.mean():.4f}) > in-distribution ({r_in.mean():.4f})"
+    )
+
+
+def test_b23_dual_diversity_league_smoke_and_gamescape_nuclear_norm(fast_assets, tmp_path):
+    """
+    End-to-end smoke test of Track B2.3 Dual-Diversity Exploiter Oracle + Gamescape metrics:
+      1. Main stays 100% pure zero-sum (`div_h2_coef == 0`, `div_rff_coef == 0`, no `rff_model`).
+      2. Main passively fills `main_occ_buffer` & `league_occ_buffer`; Exploiters fit stationary
+         once-per-generation RFF Cholesky factors, anneal cleanly, graduate, persist `rff_state.pt`,
+         and reload cleanly on resume.
+      3. `PayoffMatrix.gamescape_metrics` records positive `gamescape_nuclear_norm` & `gamescape_eff_rank`
+         in `league_history.jsonl`, and `render_league_dashboard` renders them cleanly.
+    """
+    from render_league_dashboard import render_league_dashboard
+    from training.league import NashLeagueCoordinator
+    import json
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2340)
+    agent = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    league_dir = tmp_path / "league_b23_smoke"
+    dash_path = tmp_path / "dashboard_b23.html"
+
+    coord = NashLeagueCoordinator(
+        main_agent=agent,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        role_weights={"main": 2, "main_exploiter": 1, "league_exploiter": 1},
+        team_size=1,
+        num_envs=16,
+        unroll_length=8,
+        envs_per_step=8,
+        microbatch_size=64,
+        chunks_per_update=1,
+        max_lag=0,
+        lr=1.0e-4,
+        exploiter_lr=1.8e-4,
+        entropy_coef=0.0002,
+        exploiter_entropy_coef=0.0005,
+        kl_coef=0.01,
+        exploiter_kl_coef=0.0005,
+        exploiter_pbrs_warmup_updates=0,
+        snapshot_every=2,
+        min_exploiter_updates=1,
+        max_exploiter_updates=2,
+        rolling_window=16,
+        tournament_matches=4,
+        crossplay_matches=4,
+        max_rounds=12,
+        max_rounds_2sheet=16,
+        exploiter_div_h2_coef=0.015,
+        exploiter_div_rff_coef=0.003,
+        exploiter_div_anneal_frac=0.65,
+        div_buffer_size=1024,
+        league_dir=league_dir,
+        dashboard_path=dash_path,
+        max_gpu_temp=0,
+        seed=2341,
+    )
+    # 1. Strict zero-sum isolation for Main vs. Dual-Diversity on Exploiters
+    assert coord.trackers["main"].engine.div_h2_coef == 0.0
+    assert coord.trackers["main"].engine.div_rff_coef == 0.0
+    assert coord.trackers["main"].engine.div_ref_agent is None
+    assert coord.trackers["main"].engine.rff_model is None
+    assert coord.trackers["main_exploiter"].engine.div_h2_coef == pytest.approx(0.015)
+    assert coord.trackers["main_exploiter"].engine.div_rff_coef == pytest.approx(0.003)
+    assert coord.trackers["main_exploiter"].engine.rff_model is not None
+    assert coord.trackers["league_exploiter"].engine.rff_model is not None
+
+    # 2. Run 4 Main updates (8 total updates: 2 MainExp + 2 LeagueExp -> triggers Gen-1 graduation!)
+    res = coord.run(
+        total_main_updates=4,
+        eval_every=4,
+        eval_matches=4,
+        eval_zero_shot_4v4=False,
+        eval_5v5=False,
+    )
+    assert len(res["graduations"]) >= 1, "Expected at least one Exploiter graduation in 4 Main updates"
+    assert coord.main_occ_buffer is not None and len(coord.main_occ_buffer) == 4 * 16 * 8
+    assert coord.league_occ_buffer is not None and len(coord.league_occ_buffer) > len(coord.main_occ_buffer)
+    assert (league_dir / "rff_state.pt").is_file()
+    assert dash_path.is_file()
+
+    # Check Gamescape metrics logged in history & rendered in HTML dashboard
+    hist_lines = [json.loads(ln) for ln in (league_dir / "league_history.jsonl").read_text().splitlines() if ln.strip()]
+    eval_evs = [e for e in hist_lines if e.get("event") == "eval_checkpoint"]
+    assert eval_evs and "gamescape_nuclear_norm" in eval_evs[-1]
+    assert eval_evs[-1]["gamescape_nuclear_norm"] >= 0.0
+    assert eval_evs[-1]["gamescape_eff_rank"] >= 0.0
+    html_text = dash_path.read_text(encoding="utf-8")
+    assert "Gamescape ||A||*" in html_text
+
+    # 3. Verify clean resume restores RFF buffers & fitted state cleanly
+    coord2 = NashLeagueCoordinator(
+        main_agent=MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu),
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        team_size=1,
+        num_envs=4,
+        unroll_length=4,
+        max_lag=0,
+        exploiter_div_h2_coef=0.015,
+        exploiter_div_rff_coef=0.003,
+        div_buffer_size=1024,
+        league_dir=league_dir,
+        max_gpu_temp=0,
+        seed=2342,
+    )
+    try:
+        assert coord2.main_occ_buffer is not None and len(coord2.main_occ_buffer) == 512
+        assert coord2.trackers["main_exploiter"].engine.rff_model is not None
+        assert coord2.trackers["main_exploiter"].engine.rff_model.fitted is True
+    finally:
+        for tr in coord2.trackers.values():
+            tr.backend.close()
+
+
+
 
 
 

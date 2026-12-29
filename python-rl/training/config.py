@@ -43,6 +43,7 @@ class EnvConfig:
     team_size: int = 4
     team_sizes: Optional[str] = "2,3,4,5"
     max_rounds: int = 30
+    max_rounds_2sheet: Optional[int] = None
     use_deployment: bool = True
     force_mix: str = "combined_arms"
     skill_diversity: bool = True
@@ -145,6 +146,9 @@ class LeagueConfig:
     rolling_window: int = 64
     main_exploiter_threshold: float = 0.60
     league_exploiter_threshold: float = 0.65
+    exploiter_div_h2_coef: float = 0.0
+    exploiter_div_rff_coef: float = 0.0
+    exploiter_div_anneal_frac: float = 0.65
     online_payoff_decay: float = 0.98
     eval_every: int = 20
     eval_matches: int = 96
@@ -211,7 +215,9 @@ class TrainingConfig:
             f"clips=({self.vtrace.clip_rho_threshold},{self.vtrace.clip_c_threshold}) | "
             f"lr={self.optim.lr} crit_mult={self.optim.critic_lr_mult} kl={self.vtrace.kl_coef} | "
             f"maps={self.env.map_pool}/{self.env.map_size}(stitch={self.env.stitch_prob}) | "
+            f"rnds={self.env.max_rounds}/{self.env.max_rounds_2sheet or max(self.env.max_rounds, 45)} "
             f"asym={self.env.asymmetric_prob:.2f} cc_w={self.env.center_control_weight:.2f} | "
+            f"div=({self.league.exploiter_div_h2_coef:.3f},{self.league.exploiter_div_rff_coef:.4f}) | "
             f"max_gpu={self.thermal.max_gpu_temp}C"
         )
 

@@ -127,6 +127,7 @@ def main() -> None:
     )
     parser.add_argument("--checkpoint", type=Path, default=SCRIPT_DIR / "model_objects" / "bc_agent.pt")
     parser.add_argument("--max-rounds", type=int, default=30)
+    parser.add_argument("--max-rounds-2sheet", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
 
     loaded_cfg = apply_config_to_parser(parser, pre_args.config)
@@ -224,6 +225,7 @@ def main() -> None:
         winners_only=args.winners_only,
         seed=args.seed,
         max_rounds=args.max_rounds,
+        max_rounds_2sheet=args.max_rounds_2sheet,
         use_deployment=args.use_deployment,
         force_mix=args.force_mix,
         skill_diversity=args.skill_diversity,

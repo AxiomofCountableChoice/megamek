@@ -148,6 +148,7 @@ class RolloutChunk:
     hold_fire_turns: int = 0
     weapons_fired: int = 0
     tactical: TacticalTelemetry = field(default_factory=TacticalTelemetry)
+    delta_z: Optional[torch.Tensor] = None  # (T, N, d_emb) full-graph R_180-sym Round-0 displacement (CPU)
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +584,7 @@ class ImpalaActorWorker:
         opp_agent_template: Optional[MegaMekAgent] = None,
         snapshot_cache: Optional[SnapshotGPUCache] = None,
         device: Optional[torch.device] = None,
+        graph_kernel: Optional[Any] = None,
     ) -> None:
         self.worker_id = int(worker_id)
         self.role_name = str(role_name)
@@ -605,6 +607,8 @@ class ImpalaActorWorker:
         self._env_ep_steps: List[int] = [0] * backend.num_envs
         self._pending_pre_step_rew: List[float] = [0.0] * backend.num_envs
         self._aborted_outcomes: List[EpisodeOutcome] = []
+        self.graph_kernel: Optional[Any] = graph_kernel
+        self._env_psi0: List[Optional[torch.Tensor]] = [None] * backend.num_envs
         self.max_guard_mult: int = 48  # G_max = 48*T + 64 = 1600 at T=32 (>4x legal 6v1 ceiling)
         self._snapshot_cache: Optional[SnapshotGPUCache] = snapshot_cache
         if two_player and self._snapshot_cache is None and opp_agent_template is not None:
@@ -619,9 +623,55 @@ class ImpalaActorWorker:
         self._obs_list = self.backend.reset()
         self._env_ep_steps = [0] * self.backend.num_envs
         self._pending_pre_step_rew = [0.0] * self.backend.num_envs
+        self._env_psi0 = [None] * self.backend.num_envs
         self._aborted_outcomes.clear()
         if self.two_player and self.opponent_selector is not None:
             self._env_opponents = [self.opponent_selector() for _ in range(self.backend.num_envs)]
+
+    @torch.no_grad()
+    def _compute_chunk_delta_z(
+        self,
+        obs_tn: List[List[Any]],
+        paths_tn: List[List[List[int]]],
+        done_tn: torch.Tensor,
+        mb_size: int = 128,
+    ) -> Optional[torch.Tensor]:
+        """Compute full-graph R_180-sym Round-0 episode displacement `(T, N, d_emb)` on CPU."""
+        if self.graph_kernel is None:
+            return None
+        T = len(obs_tn)
+        N = len(obs_tn[0]) if T > 0 else 0
+        if T == 0 or N == 0:
+            return None
+        flat_obs = [obs_tn[t][i] for t in range(T) for i in range(N)]
+        flat_paths = [paths_tn[t][i] for t in range(T) for i in range(N)]
+        cpu_mbs = [
+            self.backend.collate_obs(
+                flat_obs[s : s + mb_size],
+                y_sequences=flat_paths[s : s + mb_size],
+                device=None,
+            )
+            for s in range(0, len(flat_obs), mb_size)
+        ]
+        k_dev = next(self.graph_kernel.parameters()).device
+        non_blocking = k_dev.type == "cuda"
+        psi_parts: List[torch.Tensor] = []
+        with self.replica._lock:
+            for cpu_mb in cpu_mbs:
+                mb = cpu_mb.to(k_dev, non_blocking=non_blocking)
+                psi_parts.append(self.graph_kernel(mb).detach().cpu().float())
+        psi_tn = torch.cat(psi_parts, dim=0).view(T, N, -1)
+        delta_z = torch.empty_like(psi_tn)
+        for i in range(N):
+            psi0 = self._env_psi0[i]
+            for t in range(T):
+                if psi0 is None:
+                    psi0 = psi_tn[t, i].clone()
+                delta_z[t, i] = psi_tn[t, i] - psi0
+                if float(done_tn[t, i].item()) > 0.5:
+                    psi0 = None
+            self._env_psi0[i] = psi0
+        return delta_z
 
     def _apply_shaping_if_needed(self) -> None:
         if self.shaping_provider is not None:
@@ -958,6 +1008,7 @@ class ImpalaActorWorker:
 
         dom_opp = max(opp_mix.items(), key=lambda kv: kv[1])[0] if opp_mix else "mixed"
         opp_summary = dom_opp if len(opp_mix) == 1 else f"mix({len(opp_mix)}:{dom_opp})"
+        delta_z_cpu = self._compute_chunk_delta_z(obs_tn, paths_tn, done_tn)
 
         return RolloutChunk(
             worker_id=self.worker_id,
@@ -982,6 +1033,7 @@ class ImpalaActorWorker:
             hold_fire_turns=tac_tot.hold_fire_turns,
             weapons_fired=tac_tot.weapons_fired,
             tactical=tac_tot,
+            delta_z=delta_z_cpu,
         )
 
     @torch.no_grad()
@@ -1320,6 +1372,9 @@ class ImpalaEngine:
         kl_coef: float = 0.0,
         ref_ema_alpha: float = 0.03,
         max_gpu_temp: int = 0,
+        div_h2_coef: float = 0.0,
+        div_rff_coef: float = 0.0,
+        rff_model: Optional[Any] = None,
     ) -> None:
         self.learner_agent = agent
         self.device = device
@@ -1333,6 +1388,9 @@ class ImpalaEngine:
         self.kl_coef = float(kl_coef)
         self.ref_ema_alpha = float(ref_ema_alpha)
         self.max_gpu_temp = int(max_gpu_temp)
+        self.div_h2_coef = float(div_h2_coef)
+        self.div_rff_coef = float(div_rff_coef)
+        self.rff_model: Optional[Any] = rff_model
         self.critic_coef = float(critic_coef)
         self.normalize_adv = bool(normalize_adv)
         self.envs_per_step = int(envs_per_step)
@@ -1370,6 +1428,31 @@ class ImpalaEngine:
             self.ref_agent.eval()
             for p in self.ref_agent.parameters():
                 p.requires_grad_(False)
+        # Exploiter-only generation-frozen Main reference for Prefix-RN Squared Hellinger repulsion
+        self.div_ref_agent: Optional[MegaMekAgent] = None
+        if self.div_h2_coef > 0.0:
+            self.div_ref_agent = copy.deepcopy(self.learner_agent).to(device)
+            self.div_ref_agent.eval()
+            for p in self.div_ref_agent.parameters():
+                p.requires_grad_(False)
+
+    @torch.no_grad()
+    def set_diversity_snapshot(
+        self,
+        main_state_dict: Optional[Dict[str, torch.Tensor]] = None,
+        rff_model: Optional[Any] = None,
+    ) -> None:
+        """Freeze a stationary generation snapshot of `Main` + RFF posterior strictly for Exploiters."""
+        if main_state_dict is not None and (self.div_ref_agent is not None or self.div_h2_coef > 0.0):
+            if self.div_ref_agent is None:
+                self.div_ref_agent = copy.deepcopy(self.learner_agent).to(self.device)
+                for p in self.div_ref_agent.parameters():
+                    p.requires_grad_(False)
+            dev_sd = {k: v.to(self.device) for k, v in main_state_dict.items()}
+            self.div_ref_agent.load_state_dict(dev_sd)
+            self.div_ref_agent.eval()
+        if rff_model is not None:
+            self.rff_model = rff_model
 
     def set_lr(self, lr: float) -> None:
         self.optimizer.param_groups[0]["lr"] = float(lr)
@@ -1426,6 +1509,8 @@ class ImpalaEngine:
         entropy_coef: Optional[float] = None,
         kl_coef: Optional[float] = None,
         in_critic_warmup: bool = False,
+        div_h2_coef: Optional[float] = None,
+        div_rff_coef: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Consume one `RolloutChunk` strictly once under Pure 1-Pass Macro-Level IMPALA V-Trace."""
         return self.learn_from_chunks(
@@ -1435,6 +1520,8 @@ class ImpalaEngine:
             entropy_coef=entropy_coef,
             kl_coef=kl_coef,
             in_critic_warmup=in_critic_warmup,
+            div_h2_coef=div_h2_coef,
+            div_rff_coef=div_rff_coef,
         )
 
     def learn_from_chunks(
@@ -1445,6 +1532,8 @@ class ImpalaEngine:
         entropy_coef: Optional[float] = None,
         kl_coef: Optional[float] = None,
         in_critic_warmup: bool = False,
+        div_h2_coef: Optional[float] = None,
+        div_rff_coef: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Consume one or more `RolloutChunk`s into a single exact large-batch Pure 1-Pass
@@ -1478,7 +1567,10 @@ class ImpalaEngine:
 
         cur_ent_coef = self.entropy_coef if entropy_coef is None else float(entropy_coef)
         cur_kl_coef = self.kl_coef if kl_coef is None else float(kl_coef)
+        cur_div_h2_coef = self.div_h2_coef if div_h2_coef is None else float(div_h2_coef)
+        cur_div_rff_coef = self.div_rff_coef if div_rff_coef is None else float(div_rff_coef)
         use_ref_kl = (not in_critic_warmup) and (self.ref_agent is not None) and (cur_kl_coef > 0.0)
+        use_div_h2 = (not in_critic_warmup) and (self.div_ref_agent is not None) and (cur_div_h2_coef > 0.0)
         non_blocking = self.device.type == "cuda"
 
         # Precompute GPU tensors, current-learner V_{omega_k}(g_T) bootstrap values, and
@@ -1486,6 +1578,8 @@ class ImpalaEngine:
         prepared: List[Dict[str, Any]] = []
         adv_parts: List[torch.Tensor] = []
         total_transitions = 0
+        div_rff_sum = 0.0
+        div_rff_cnt = 0
         for ch in fresh_chunks:
             T = ch.unroll_length
             N = ch.num_envs
@@ -1496,6 +1590,22 @@ class ImpalaEngine:
             v_roll_tn = ch.v_roll_preds.to(self.device, non_blocking=non_blocking)
             rew_tn = ch.rewards.to(self.device, non_blocking=non_blocking)
             done_tn = ch.dones.to(self.device, non_blocking=non_blocking)
+
+            # Bonus 2 (Exploiter-only): Stationary Full-Graph RFF GP Posterior Std intrinsic bonus
+            if (
+                not in_critic_warmup
+                and self.rff_model is not None
+                and getattr(self.rff_model, "fitted", False)
+                and cur_div_rff_coef > 0.0
+                and ch.delta_z is not None
+            ):
+                with self.replica._lock, torch.no_grad():
+                    r_rff_tn = self.rff_model.score(
+                        ch.delta_z.to(self.device, non_blocking=non_blocking)
+                    )
+                rew_tn = rew_tn + cur_div_rff_coef * r_rff_tn
+                div_rff_sum += float(r_rff_tn.sum().item())
+                div_rff_cnt += int(r_rff_tn.numel())
 
             if ch.boot_obs and len(ch.boot_obs) == N:
                 boot_cpu_mbs = [
@@ -1562,6 +1672,7 @@ class ImpalaEngine:
             "critic_loss": 0.0,
             "entropy_mean": 0.0,
             "kl_ref_mean": 0.0,
+            "div_h2_mean": 0.0,
             "rho_mean": 0.0,
             "rho_p10": 0.0,
             "approx_kl": 0.0,
@@ -1612,6 +1723,7 @@ class ImpalaEngine:
                     pi_parts = []
                     ent_parts = []
                     kl_parts = []
+                    div_h2_parts = []
                     vp_parts = []
                     for cpu_mb, mb_mu_s in cpu_mbs:
                         mb = cpu_mb.to(self.device, non_blocking=non_blocking)
@@ -1620,24 +1732,36 @@ class ImpalaEngine:
                             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
                                 ref_out = self.ref_agent.evaluate_actions(mb, return_cand_log_probs=True)
                                 ref_cand_lp = ref_out[-1][0]
+                        div_ref_cand_lp = None
+                        if use_div_h2 and self.div_ref_agent is not None:
+                            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                                div_out = self.div_ref_agent.evaluate_actions(mb, return_cand_log_probs=True)
+                                div_ref_cand_lp = div_out[-1][0]
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
                             ev_out = self.learner_agent.evaluate_actions(
                                 mb,
                                 mu_step_log_probs=mb_mu_s,
                                 entropy_clip_rho=None,
                                 ref_cand_log_probs=ref_cand_lp,
+                                div_ref_cand_log_probs=div_ref_cand_lp,
                             )
                         pi_lp_m, ent_m, v_pred_m = ev_out[0], ev_out[1], ev_out[2]
                         pi_parts.append(pi_lp_m.float())
                         ent_parts.append(ent_m.float())
                         vp_parts.append(v_pred_m.float())
+                        opt_idx = 5
                         if ref_cand_lp is not None:
-                            kl_parts.append(ev_out[-1].float())
+                            kl_parts.append(ev_out[opt_idx].float())
+                            opt_idx += 1
+                        if div_ref_cand_lp is not None:
+                            div_h2_parts.append(ev_out[opt_idx].float())
+                            opt_idx += 1
 
                     pi_lp_tn = torch.cat(pi_parts, dim=0).view(T, cn)
                     ent_tn = torch.cat(ent_parts, dim=0).view(T, cn)
                     v_preds_tn = torch.cat(vp_parts, dim=0).view(T, cn)
                     kl_ref_tn = torch.cat(kl_parts, dim=0).view(T, cn) if kl_parts else None
+                    div_h2_tn = torch.cat(div_h2_parts, dim=0).view(T, cn) if div_h2_parts else None
 
                     vt = compute_macro_vtrace(
                         pi_log_probs=pi_lp_tn,
@@ -1654,6 +1778,8 @@ class ImpalaEngine:
                         entropy_coef=cur_ent_coef,
                         kl_ref=kl_ref_tn,
                         kl_coef=cur_kl_coef if use_ref_kl else 0.0,
+                        div_h2=div_h2_tn,
+                        div_h2_coef=cur_div_h2_coef if use_div_h2 else 0.0,
                         critic_coef=self.critic_coef,
                         normalize_adv=self.normalize_adv,
                         adv_stats=global_adv_stats,
@@ -1688,6 +1814,7 @@ class ImpalaEngine:
                     vt_accum["critic_loss"] += float(vt["critic_loss"].item()) * slice_weight
                     vt_accum["entropy_mean"] += float(vt["entropy_mean"].item()) * slice_weight
                     vt_accum["kl_ref_mean"] += float(vt["kl_ref_mean"].item()) * slice_weight
+                    vt_accum["div_h2_mean"] += float(vt["div_h2_mean"].item()) * slice_weight
                     vt_accum["rho_mean"] += float(vt["rho_mean"].item()) * slice_weight
                     vt_accum["rho_p10"] += float(vt["rho_p10"].item()) * slice_weight
                     vt_accum["approx_kl"] += float(vt["approx_kl"].item()) * slice_weight
@@ -1752,6 +1879,8 @@ class ImpalaEngine:
             "critic_loss": vt_accum["critic_loss"] * inv,
             "entropy": vt_accum["entropy_mean"] * inv,
             "kl_ref": vt_accum["kl_ref_mean"] * inv,
+            "div_h2": vt_accum["div_h2_mean"] * inv,
+            "div_rff": (div_rff_sum / max(div_rff_cnt, 1)) if div_rff_cnt > 0 else 0.0,
             "rho_mean": vt_accum["rho_mean"] * inv,
             "rho_p10": vt_accum["rho_p10"] * inv,
             "approx_kl": vt_accum["approx_kl"] * inv,

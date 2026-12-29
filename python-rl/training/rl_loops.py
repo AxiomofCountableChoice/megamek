@@ -94,6 +94,7 @@ def train_stage1_vs_bot(
     log_dir: Optional[Path] = None,
     seed: int = 42,
     max_rounds: int = 30,
+    max_rounds_2sheet: Optional[int] = None,
     use_deployment: bool = False,
     force_mix: str = "uniform",
     skill_diversity: bool = False,
@@ -106,6 +107,9 @@ def train_stage1_vs_bot(
     stitch_prob: float = 0.0,
     asymmetric_prob: float = 0.0,
     center_control_weight: float = 0.0,
+    exploiter_div_h2_coef: float = 0.0,
+    exploiter_div_rff_coef: float = 0.0,
+    exploiter_div_anneal_frac: float = 0.65,
 ) -> Dict[str, Any]:
     """
     Purely model-free Pure 1-Pass Macro-Level IMPALA V-Trace vs. stationary opponent
@@ -197,6 +201,7 @@ def train_stage1_vs_bot(
                 psi_max_pool=64,
                 seed=seed + a_idx * 997,
                 max_rounds=max_rounds,
+                max_rounds_2sheet=max_rounds_2sheet,
                 use_deployment=use_deployment,
                 force_mix=force_mix,
                 skill_diversity=skill_diversity,
@@ -337,7 +342,7 @@ def train_stage1_vs_bot(
                     deterministic=True,
                     bot_profile=bot_profile,
                     seed=7777 + upd,
-                    max_rounds=max_rounds,
+                    max_rounds=max(max_rounds, 30),
                     use_deployment=use_deployment,
                     force_mix=force_mix,
                     skill_diversity=skill_diversity,
@@ -359,7 +364,7 @@ def train_stage1_vs_bot(
                         deterministic=True,
                         bot_profile="princess",
                         seed=14444 + upd,
-                        max_rounds=max_rounds,
+                        max_rounds=max(max_rounds, 30),
                         use_deployment=use_deployment,
                         force_mix=force_mix,
                         skill_diversity=skill_diversity,
@@ -380,7 +385,7 @@ def train_stage1_vs_bot(
                         deterministic=True,
                         bot_profile="hard_tactical",
                         seed=15555 + upd,
-                        max_rounds=max_rounds,
+                        max_rounds=max(max_rounds, 30),
                         use_deployment=use_deployment,
                         force_mix=force_mix,
                         skill_diversity=skill_diversity,
@@ -496,6 +501,7 @@ def train_stage2_league(
     log_dir: Optional[Path] = None,
     seed: int = 42,
     max_rounds: int = 30,
+    max_rounds_2sheet: Optional[int] = None,
     use_deployment: bool = False,
     force_mix: str = "uniform",
     skill_diversity: bool = False,
@@ -510,6 +516,9 @@ def train_stage2_league(
     stitch_prob: float = 0.0,
     asymmetric_prob: float = 0.0,
     center_control_weight: float = 0.0,
+    exploiter_div_h2_coef: float = 0.0,
+    exploiter_div_rff_coef: float = 0.0,
+    exploiter_div_anneal_frac: float = 0.65,
 ) -> Dict[str, Any]:
     """
     Stage 2 Self-Play League entrypoint delegating directly to `NashLeagueCoordinator`.
@@ -583,6 +592,7 @@ def train_stage2_league(
         log_dir=log_dir,
         seed=seed,
         max_rounds=max_rounds,
+        max_rounds_2sheet=max_rounds_2sheet,
         use_deployment=use_deployment,
         force_mix=force_mix,
         skill_diversity=skill_diversity,
@@ -597,6 +607,9 @@ def train_stage2_league(
         asymmetric_prob=asymmetric_prob,
         center_control_weight=center_control_weight,
         weight_decay=weight_decay,
+        exploiter_div_h2_coef=exploiter_div_h2_coef,
+        exploiter_div_rff_coef=exploiter_div_rff_coef,
+        exploiter_div_anneal_frac=exploiter_div_anneal_frac,
     )
     if tournament_only:
         return coord.run_tournament_checkpoint(

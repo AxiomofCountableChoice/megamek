@@ -240,6 +240,24 @@ def main() -> None:
     parser.add_argument("--main-exploiter-threshold", type=float, default=0.60)
     parser.add_argument("--league-exploiter-threshold", type=float, default=0.65)
     parser.add_argument(
+        "--exploiter-div-h2-coef",
+        type=float,
+        default=0.0,
+        help="Exploiter-only Prefix-RN Squared Hellinger action repulsion weight (annealed -> 0; Main always 0.0)",
+    )
+    parser.add_argument(
+        "--exploiter-div-rff-coef",
+        type=float,
+        default=0.0,
+        help="Exploiter-only Full-Graph Random-GNN RFF GP posterior std reward scale (annealed -> 0; Main always 0.0)",
+    )
+    parser.add_argument(
+        "--exploiter-div-anneal-frac",
+        type=float,
+        default=0.65,
+        help="Fraction of max_exploiter_updates over which Exploiter diversity bonuses linearly anneal to 0.0",
+    )
+    parser.add_argument(
         "--online-payoff-decay",
         type=float,
         default=0.98,
@@ -287,6 +305,12 @@ def main() -> None:
     parser.add_argument("--log-dir", type=Path, default=None)
     parser.add_argument("--export-replay", type=Path, default=None)
     parser.add_argument("--max-rounds", type=int, default=30)
+    parser.add_argument(
+        "--max-rounds-2sheet",
+        type=int,
+        default=None,
+        help="Optional explicit round cap on 2-sheet (32x17) boards (default None -> max(max_rounds, 45))",
+    )
     parser.add_argument("--seed", type=int, default=42)
 
     loaded_cfg = apply_config_to_parser(parser, pre_args.config)
@@ -414,6 +438,7 @@ def main() -> None:
             log_dir=args.log_dir,
             seed=args.seed,
             max_rounds=args.max_rounds,
+            max_rounds_2sheet=args.max_rounds_2sheet,
             use_deployment=args.use_deployment,
             force_mix=args.force_mix,
             skill_diversity=args.skill_diversity,
@@ -426,6 +451,9 @@ def main() -> None:
             stitch_prob=args.stitch_prob,
             asymmetric_prob=args.asymmetric_prob,
             center_control_weight=args.center_control_weight,
+            exploiter_div_h2_coef=args.exploiter_div_h2_coef,
+            exploiter_div_rff_coef=args.exploiter_div_rff_coef,
+            exploiter_div_anneal_frac=args.exploiter_div_anneal_frac,
         )
 
     if args.stage in ("league", "full"):
@@ -510,6 +538,7 @@ def main() -> None:
             log_dir=args.log_dir,
             seed=args.seed + 100,
             max_rounds=args.max_rounds,
+            max_rounds_2sheet=args.max_rounds_2sheet,
             use_deployment=args.use_deployment,
             force_mix=args.force_mix,
             skill_diversity=args.skill_diversity,
@@ -523,6 +552,9 @@ def main() -> None:
             stitch_prob=args.stitch_prob,
             asymmetric_prob=args.asymmetric_prob,
             center_control_weight=args.center_control_weight,
+            exploiter_div_h2_coef=args.exploiter_div_h2_coef,
+            exploiter_div_rff_coef=args.exploiter_div_rff_coef,
+            exploiter_div_anneal_frac=args.exploiter_div_anneal_frac,
         )
         print(
             f"Stage 2 League complete: DetElo={res_l['det_main_elo']:.1f}±{1.96 * res_l['det_main_elo_se']:.1f} "

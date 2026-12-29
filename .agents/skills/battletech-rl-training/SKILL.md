@@ -26,20 +26,28 @@ This workspace skill encodes the empirically verified engineering practices and 
   - Authoritative live MegaMek `hard4` on strictly unseen official held-out maps (`--mirror-rosters`, `--map-pool full_corpus`): **`82.5%` (`33–7`, `2.65×` BV, `10/10 HARD_UTILITY`, `0.2%` Hold-Fire)** across `40m` fair-skill `4/5` (`75.0%` `1sheet_heldout`, `87.5%` `2sheet_heldout`), `37.5%` `1sheet_heldout` Veteran `3/4`, and **`54.5%` (`6–5`, `1.60×` BV)** beating uncompensated Veteran `3/4` on unseen `32×17` (`main_snap_007` check: `93.3%` `14–1` on `2sheet_heldout` `4/5`).
 - **Track B2.2 Asymmetric Diversity & Anti-Stalemate Runbook (`python-rl/configs/stage1b_b22_ab_*.toml`, `stage2_league_v2_b22.toml`, `eval_asymmetric_suite.py`):**
   ```bash
-  # 1. Baseline asymmetric + 32x17 stalemate audit (pure MegaMek cc_w=0.0)
+  # 1. Baseline asymmetric + 32x17 stalemate audit (pure MegaMek cc_w=0.0, 30/45 rounds)
   python-rl/venv/bin/python3 python-rl/eval_asymmetric_suite.py \
     --ckpt python-rl/model_objects/rl_d256_ca_b21_best.pt --matches 32 --selfplay-matches 32
+  ```
+- **Track B2.3 Tabula Rasa Mobile Foundation + Bitter-Lesson Dual-Diversity Exploiter Runbook (`python-rl/configs/*_b23.toml`):**
+  - Uses coherent mobile `HardTactical` Stage 0 BC (`TMM = 1.01`, `50%` vs `Princess`), tournament-authentic training horizons (`max_rounds = 20, max_rounds_2sheet = 26`, keeping eval strictly at `30 / 45`), pure zero-sum `center_control_weight = 0.0`, and strictly Exploiter-only annealed Dual-Diversity (`exploiter_div_h2_coef = 0.015` Prefix-RN Squared Hellinger + `exploiter_div_rff_coef = 0.003` Full-Graph $R_{180}$-Sym Random-GNN $\Delta z_t$ once-per-gen Cholesky RFF GP Posterior Std, `exploiter_div_anneal_frac = 0.65`, `anchor_prob = 0.35`, plus Gamescape Nuclear Norm $\|\mathbf{A}\|_*$ & Effective Rank telemetry):
+  ```bash
+  # Stage 0: Coherent Mobile HardTactical BC (2 x 60k = 120k demos, 20/26 rounds)
+  python-rl/venv/bin/python3 python-rl/train_bc.py --config python-rl/configs/stage0_bc_b23.toml
+  python-rl/venv/bin/python3 python-rl/train_bc.py --config python-rl/configs/stage0_bc_b23.toml \
+    --load python-rl/model_objects/bc_d256_ca_b23_latest.pt --lr 2.5e-4 --seed 43
 
-  # 2. Controlled 30-update Stage 1B A/B (Arm C-only cc_w=0.0 vs. Arm A+C cc_w=0.50, identical seed=401)
+  # Stage 1 & 1B: Tabula Rasa Pure-IMPALA PBRS -> Pure-Sparse (cc_w=0.0, 20/26 rounds, upgraded authentic bots)
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
-    --config python-rl/configs/stage1b_b22_ab_c_only.toml
+    --config python-rl/configs/stage1_pbrs_b23.toml
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
-    --config python-rl/configs/stage1b_b22_ab_ac.toml
+    --config python-rl/configs/stage1b_sparse_b23.toml
 
-  # 3. Stage 2 AlphaStar League v2 (pre-self-play Stage 1B Exploiter prior, high-exploration Exploiters)
+  # Gate 2: Stage 2 AlphaStar League v2 with Bitter-Lesson Dual-Diversity Exploiters (cc_w=0.0)
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
-    --config python-rl/configs/stage2_league_v2_b22.toml \
-    --render-dashboard python-rl/model_objects/league_d256_ca_b22/dashboard.html
+    --config python-rl/configs/stage2_league_v2_b23.toml \
+    --render-dashboard python-rl/model_objects/league_d256_ca_b23/dashboard.html
   ```
 - **Canonical Track B2.1 Phase 2 Tabula Rasa Runbook (RTX 5090, `< 60°C` Thermal Guard):**
   ```bash

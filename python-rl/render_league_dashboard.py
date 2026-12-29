@@ -288,6 +288,8 @@ def build_dashboard_html(
       const hardOpp = lastDet ? (lastDet.det_hardest_opponent || lastDet.hardest_opponent || "none") : "none";
       const lagMae = last ? (last.pfsp_lag_mae ?? 0) : 0;
       const weightTv = last ? (last.pfsp_weight_tv ?? 0) : 0;
+      const gsNuc = lastDet ? (lastDet.gamescape_nuclear_norm ?? null) : null;
+      const gsRank = lastDet ? (lastDet.gamescape_eff_rank ?? null) : null;
       const cov = last ? last.cover_rate : null;
       const foc = last ? last.focus_fire_rate : null;
       const tmm = last ? last.mean_tmm : null;
@@ -316,9 +318,9 @@ def build_dashboard_html(
           sub: `Mean TMM: ${{fmtNum(tmm, 2)}} · Wpn/Fire: ${{fmtNum(last ? last.wpn_per_fire : null, 2)}}`,
         }},
         {{
-          label: "EWMA λ Diagnostics",
-          value: `MAE ${{fmtNum(lagMae, 3)}}`,
-          sub: `PFSP TV: ${{fmtNum(weightTv, 3)}} · Graduations: ${{grads.length}}`,
+          label: gsNuc !== null ? "Gamescape ||A||* & λ" : "EWMA λ Diagnostics",
+          value: gsNuc !== null ? `||A||* ${{fmtNum(gsNuc, 2)}} (r=${{fmtNum(gsRank, 1)}})` : `MAE ${{fmtNum(lagMae, 3)}}`,
+          sub: gsNuc !== null ? `MAE ${{fmtNum(lagMae, 3)}} · TV ${{fmtNum(weightTv, 3)}} · Grads: ${{grads.length}}` : `PFSP TV: ${{fmtNum(weightTv, 3)}} · Graduations: ${{grads.length}}`,
         }},
       ];
 
