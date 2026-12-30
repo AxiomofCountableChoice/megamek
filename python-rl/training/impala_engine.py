@@ -14,6 +14,7 @@ Unifies:
 from __future__ import annotations
 
 import copy
+import math
 import queue
 import random
 import threading
@@ -1442,29 +1443,58 @@ class ImpalaEngine:
             self.ref_agent.eval()
             for p in self.ref_agent.parameters():
                 p.requires_grad_(False)
-        # Exploiter-only generation-frozen Main reference for Prefix-RN Squared Hellinger repulsion
-        self.div_ref_agent: Optional[MegaMekAgent] = None
+        # Exploiter-only generation-frozen RL population mixture for Prefix-RN Squared Hellinger repulsion:
+        # `MainExploiter` repels from `Main` (+ prior ME); `LeagueExploiter` repels from the RL population
+        # mixture `q_bar_m = sum_j w_j q_m^(j)` (Liu et al. Eq. 2), strictly excluding non-RL bot anchors.
+        self.div_ref_agents: List[MegaMekAgent] = []
+        self.div_ref_weights: List[float] = []
         if self.div_h2_coef > 0.0:
-            self.div_ref_agent = copy.deepcopy(self.learner_agent).to(device)
-            self.div_ref_agent.eval()
-            for p in self.div_ref_agent.parameters():
+            ref0 = copy.deepcopy(self.learner_agent).to(device)
+            ref0.eval()
+            for p in ref0.parameters():
                 p.requires_grad_(False)
+            self.div_ref_agents.append(ref0)
+            self.div_ref_weights.append(1.0)
+
+    @property
+    def div_ref_agent(self) -> Optional[MegaMekAgent]:
+        return self.div_ref_agents[0] if self.div_ref_agents else None
 
     @torch.no_grad()
     def set_diversity_snapshot(
         self,
         main_state_dict: Optional[Dict[str, torch.Tensor]] = None,
         rff_model: Optional[Any] = None,
+        ref_mixture: Optional[Sequence[Tuple[Dict[str, torch.Tensor], float]]] = None,
     ) -> None:
-        """Freeze a stationary generation snapshot of `Main` + RFF posterior strictly for Exploiters."""
-        if main_state_dict is not None and (self.div_ref_agent is not None or self.div_h2_coef > 0.0):
-            if self.div_ref_agent is None:
-                self.div_ref_agent = copy.deepcopy(self.learner_agent).to(self.device)
-                for p in self.div_ref_agent.parameters():
+        """
+        Freeze a stationary generation snapshot (single policy OR weighted RL population mixture
+        `[(state_dict, weight), ...]`) + RFF posterior strictly for Exploiters.
+        """
+        mix_spec: Optional[List[Tuple[Dict[str, torch.Tensor], float]]] = None
+        if ref_mixture is not None and len(ref_mixture) > 0:
+            mix_spec = [(sd, float(w)) for sd, w in ref_mixture if float(w) > 0.0]
+        elif main_state_dict is not None:
+            mix_spec = [(main_state_dict, 1.0)]
+
+        if mix_spec and (self.div_ref_agents or self.div_h2_coef > 0.0):
+            tot_w = sum(w for _, w in mix_spec)
+            norm_mix = [(sd, w / max(tot_w, 1e-12)) for sd, w in mix_spec]
+            k = len(norm_mix)
+            while len(self.div_ref_agents) < k:
+                m_copy = copy.deepcopy(self.learner_agent).to(self.device)
+                m_copy.eval()
+                for p in m_copy.parameters():
                     p.requires_grad_(False)
-            dev_sd = {k: v.to(self.device) for k, v in main_state_dict.items()}
-            self.div_ref_agent.load_state_dict(dev_sd)
-            self.div_ref_agent.eval()
+                self.div_ref_agents.append(m_copy)
+            if len(self.div_ref_agents) > k:
+                self.div_ref_agents = self.div_ref_agents[:k]
+            self.div_ref_weights = []
+            for idx_m, (sd, w) in enumerate(norm_mix):
+                dev_sd = {key: val.to(self.device) for key, val in sd.items()}
+                self.div_ref_agents[idx_m].load_state_dict(dev_sd)
+                self.div_ref_agents[idx_m].eval()
+                self.div_ref_weights.append(float(w))
         if rff_model is not None:
             self.rff_model = rff_model
 
@@ -1584,7 +1614,7 @@ class ImpalaEngine:
         cur_div_h2_coef = self.div_h2_coef if div_h2_coef is None else float(div_h2_coef)
         cur_div_rff_coef = self.div_rff_coef if div_rff_coef is None else float(div_rff_coef)
         use_ref_kl = (not in_critic_warmup) and (self.ref_agent is not None) and (cur_kl_coef > 0.0)
-        use_div_h2 = (not in_critic_warmup) and (self.div_ref_agent is not None) and (cur_div_h2_coef > 0.0)
+        use_div_h2 = (not in_critic_warmup) and bool(self.div_ref_agents) and (cur_div_h2_coef > 0.0)
         non_blocking = self.device.type == "cuda"
 
         # Precompute GPU tensors, current-learner V_{omega_k}(g_T) bootstrap values, and
@@ -1605,7 +1635,10 @@ class ImpalaEngine:
             rew_tn = ch.rewards.to(self.device, non_blocking=non_blocking)
             done_tn = ch.dones.to(self.device, non_blocking=non_blocking)
 
-            # Bonus 2 (Exploiter-only): Stationary Full-Graph RFF GP Posterior Std intrinsic bonus
+            # Bonus 2 (Exploiter-only): Zero-mean centered Full-Graph RFF GP Posterior Std bonus.
+            # Subtracting the (T, N) chunk mean keeps E[r_rff_centered] == 0 so gamma=1.0 never
+            # rewards stalling / longer episodes, while rewarding genuinely novel states (> 0)
+            # over familiar already-covered states (< 0). Raw uncentered std is logged for telemetry.
             if (
                 not in_critic_warmup
                 and self.rff_model is not None
@@ -1617,7 +1650,8 @@ class ImpalaEngine:
                     r_rff_tn = self.rff_model.score(
                         ch.delta_z.to(self.device, non_blocking=non_blocking)
                     )
-                rew_tn = rew_tn + cur_div_rff_coef * r_rff_tn
+                r_rff_centered = r_rff_tn - r_rff_tn.mean()
+                rew_tn = rew_tn + cur_div_rff_coef * r_rff_centered
                 div_rff_sum += float(r_rff_tn.sum().item())
                 div_rff_cnt += int(r_rff_tn.numel())
 
@@ -1747,10 +1781,29 @@ class ImpalaEngine:
                                 ref_out = self.ref_agent.evaluate_actions(mb, return_cand_log_probs=True)
                                 ref_cand_lp = ref_out[-1][0]
                         div_ref_cand_lp = None
-                        if use_div_h2 and self.div_ref_agent is not None:
+                        if use_div_h2 and self.div_ref_agents:
                             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                                div_out = self.div_ref_agent.evaluate_actions(mb, return_cand_log_probs=True)
-                                div_ref_cand_lp = div_out[-1][0]
+                                if len(self.div_ref_agents) == 1:
+                                    div_out = self.div_ref_agents[0].evaluate_actions(
+                                        mb, return_cand_log_probs=True
+                                    )
+                                    div_ref_cand_lp = div_out[-1][0]
+                                else:
+                                    # Exact log-space population mixture:
+                                    #   log q_bar_m(z) = logsumexp_j (log w_j + log q_m^(j)(z))
+                                    # Preserves exact sum_z exp(log q_bar_m(z)) == 1 at every micro-step m.
+                                    weighted_lps = []
+                                    for ref_m, w_m in zip(self.div_ref_agents, self.div_ref_weights):
+                                        if w_m <= 0.0:
+                                            continue
+                                        d_out = ref_m.evaluate_actions(mb, return_cand_log_probs=True)
+                                        weighted_lps.append(
+                                            d_out[-1][0].float() + math.log(max(w_m, 1e-12))
+                                        )
+                                    if weighted_lps:
+                                        div_ref_cand_lp = torch.logsumexp(
+                                            torch.stack(weighted_lps, dim=0), dim=0
+                                        )
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
                             ev_out = self.learner_agent.evaluate_actions(
                                 mb,

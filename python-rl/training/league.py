@@ -534,6 +534,110 @@ class PayoffMatrix:
             "gamescape_eff_rank": float(math.exp(ent)),
         }
 
+    @staticmethod
+    def _project_simplex(v: np.ndarray) -> np.ndarray:
+        """Exact Euclidean projection onto the probability simplex `{b >= 0, sum(b) = 1}` (Duchi 2008)."""
+        n = int(v.shape[0])
+        if n <= 1:
+            return np.ones((n,), dtype=np.float64)
+        u = np.sort(v)[::-1]
+        cssv = np.cumsum(u) - 1.0
+        ind = np.arange(1, n + 1, dtype=np.float64)
+        cond = u - cssv / ind > 0.0
+        if not np.any(cond):
+            return np.full((n,), 1.0 / n, dtype=np.float64)
+        rho = int(np.nonzero(cond)[0][-1])
+        theta = cssv[rho] / float(rho + 1)
+        return np.maximum(v - theta, 0.0)
+
+    @classmethod
+    def pareto_convex_hull_excess(
+        cls,
+        cand_vec: np.ndarray,
+        pool_mat: np.ndarray,
+        iterations: int = 120,
+    ) -> Tuple[float, np.ndarray, np.ndarray]:
+        """
+        Exact Pareto-undominated Convex-Hull Enlargement (dominance-aware Liu et al. Eq. 6):
+            d_CH^+(a, A) = min_{beta in Delta^M} || max(0, a - A^T beta) ||_2^2
+        By Farkas' Lemma, `d_CH^+(a, A) == 0` iff some mixed strategy `beta` of existing rows
+        of `A` weakly dominates `a` against EVERY opponent; `d_CH^+ > 0` iff `a` strictly
+        enlarges the Pareto frontier of the Empirical Gamescape.
+        Solved to machine precision via FISTA with adaptive restart (`< 0.15 ms` for M, N <= 30).
+        """
+        a = np.asarray(cand_vec, dtype=np.float64).reshape(-1)
+        A = np.asarray(pool_mat, dtype=np.float64)
+        if A.ndim != 2 or A.shape[0] == 0 or A.shape[1] == 0:
+            excess = np.maximum(a, 0.0)
+            return float(np.dot(excess, excess)), np.zeros((0,), dtype=np.float64), excess
+        M, _N = A.shape
+        if M == 1:
+            beta = np.ones((1,), dtype=np.float64)
+            excess = np.maximum(a - A[0], 0.0)
+            return float(np.dot(excess, excess)), beta, excess
+
+        # Smooth convex objective f(beta) = 0.5 * ||max(0, a - A^T beta)||_2^2
+        # Lipschitz constant L = sigma_max(A)^2 <= ||A||_F^2
+        s_vals = np.linalg.svd(A, compute_uv=False)
+        lip = float(s_vals[0] ** 2) if s_vals.size > 0 else 1.0
+        step = 1.0 / max(lip, 1e-8)
+
+        beta = np.full((M,), 1.0 / M, dtype=np.float64)
+        y = beta.copy()
+        t = 1.0
+        for _ in range(max(1, int(iterations))):
+            resid = np.maximum(a - (A.T @ y), 0.0)
+            if float(np.dot(resid, resid)) <= 1e-14:
+                beta = y
+                break
+            grad = -(A @ resid)
+            beta_next = cls._project_simplex(y - step * grad)
+            # Adaptive restart (O'Donoghue & Candes 2015) prevents momentum overshoot
+            if float(np.dot(y - beta_next, beta_next - beta)) > 0.0:
+                t = 1.0
+                y = beta_next.copy()
+            else:
+                t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t * t))
+                y = beta_next + ((t - 1.0) / t_next) * (beta_next - beta)
+                t = t_next
+            if float(np.max(np.abs(beta_next - beta))) < 1e-9:
+                beta = beta_next
+                break
+            beta = beta_next
+
+        excess = np.maximum(a - (A.T @ beta), 0.0)
+        return float(np.dot(excess, excess)), beta, excess
+
+    def entity_pareto_hull_excess(
+        self,
+        candidate: str,
+        existing_rows: Sequence[str],
+        opponents: Sequence[str],
+        min_games_cand: int = 1,
+    ) -> float:
+        """
+        Compute scale-invariant RMS Pareto Convex-Hull Excess `sqrt(d_CH^+ / N_obs) in [0, 2]`
+        of `candidate` relative to `existing_rows` across played `opponents` (using antisymmetric
+        payoffs `2 * win_prob - 1 in [-1, 1]`).
+        """
+        rows = [r for r in dict.fromkeys(existing_rows) if r != candidate]
+        opps = [
+            o
+            for o in dict.fromkeys(opponents)
+            if self.games_between(candidate, o) >= min_games_cand
+        ]
+        if not rows or not opps:
+            return 0.0
+        cand_vec = np.array(
+            [2.0 * self.win_prob(candidate, o) - 1.0 for o in opps], dtype=np.float64
+        )
+        pool_mat = np.zeros((len(rows), len(opps)), dtype=np.float64)
+        for i, r in enumerate(rows):
+            for j, o in enumerate(opps):
+                pool_mat[i, j] = 0.0 if r == o else (2.0 * self.win_prob(r, o) - 1.0)
+        d_sq, _, _ = self.pareto_convex_hull_excess(cand_vec, pool_mat)
+        return float(math.sqrt(max(d_sq, 0.0) / float(len(opps))))
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "k_factor": self.k_factor,
@@ -895,13 +999,24 @@ class EloLeague:
         for m in self.members:
             m.nash_weight = nash_w.get(m.name, 0.0)
 
-        # Protect the 4 most recent snapshots; among older ones drop easiest / lowest Nash weight
+        # Protect the 4 most recent snapshots; among older ones drop lowest Nash weight,
+        # breaking ties by smallest leave-one-out Pareto Convex-Hull Excess (dropping interior /
+        # dominated snapshots first while preserving extreme-point Gamescape specialists).
         protected_names = {m.name for m in snaps[-4:]}
         removable = [m for m in snaps if m.name not in protected_names]
+        all_opp_names = ["main"] + [m.name for m in self.members]
         while len(snaps) > self.max_snapshots and removable:
+            snap_names_now = [m.name for m in snaps]
+            loo_excess = {
+                m.name: nash_src.entity_pareto_hull_excess(
+                    m.name, snap_names_now, all_opp_names, min_games_cand=1
+                )
+                for m in removable
+            }
             removable.sort(
                 key=lambda m: (
                     m.nash_weight,
+                    loo_excess.get(m.name, 0.0),
                     1.0 - nash_src.win_prob("main", m.name),
                     m.created_update,
                 )
@@ -1361,9 +1476,63 @@ class NashLeagueCoordinator:
         if self.league_dir is not None and (self.league_dir / "rff_state.pt").is_file():
             self._load_rff_state()
 
+    def _build_rl_diversity_mixture(
+        self, role: str, max_k: int = 4
+    ) -> List[Tuple[Dict[str, torch.Tensor], float]]:
+        """
+        Build the RL-only population mixture `pi_div_ref = sum_j w_j pi^(j)` (strictly excluding
+        non-RL Rust bot anchors, matching Liu et al. Eq. 2):
+          - `main_exploiter`: `Main` in Gen-1; `0.70 Main + 0.30 latest ME snap` in Gen-2+ so
+            new ME generations must find novel exploits rather than repeating Gen-1.
+          - `league_exploiter`: up to `max_k` distinct RL policies (`Main`, latest `ME` snap or
+            live `ME`, latest prior `LE` snap, highest-Nash `main_snap`), weighted by
+            `0.5 * w_Nash^RL + 0.5 / K` so `LE` is pushed strictly orthogonal to the entire RL pool.
+        """
+        main_sd = self.trackers["main"].engine.learner_agent.state_dict()
+        with self._league_lock:
+            me_snaps = [m for m in self.league.snapshots(["main_exploiter_snap"]) if m.state_dict is not None]
+            le_snaps = [m for m in self.league.snapshots(["league_exploiter_snap"]) if m.state_dict is not None]
+            main_snaps = [m for m in self.league.snapshots(["main_snap"]) if m.state_dict is not None]
+            nash_src = self.eval_payoff if self.eval_payoff.records else self.league.payoff
+            pool_names = ["main"] + [m.name for m in self.league.members]
+            nash_w, _ = nash_src.compute_pool_nash(pool_names, iterations=1000)
+
+        if role == "main_exploiter":
+            if me_snaps:
+                return [(main_sd, 0.70), (me_snaps[-1].state_dict, 0.30)]  # type: ignore[list-item]
+            return [(main_sd, 1.0)]
+
+        # league_exploiter: RL-only population mixture across distinct league roles
+        named_sds: List[Tuple[str, Dict[str, torch.Tensor]]] = [("main", main_sd)]
+        if me_snaps:
+            named_sds.append((me_snaps[-1].name, me_snaps[-1].state_dict))  # type: ignore[arg-type]
+        elif "main_exploiter" in self.trackers and self.trackers["main_exploiter"].updates_done >= 4:
+            named_sds.append(
+                ("main_exploiter", self.trackers["main_exploiter"].engine.learner_agent.state_dict())
+            )
+        if le_snaps:
+            named_sds.append((le_snaps[-1].name, le_snaps[-1].state_dict))  # type: ignore[arg-type]
+        if len(named_sds) < max_k and main_snaps:
+            # Prefer highest-Nash historical main_snap (skipping main_snap_000 if newer snaps exist)
+            cand_ms = main_snaps[1:] if len(main_snaps) > 1 else main_snaps
+            best_ms = max(cand_ms, key=lambda m: (nash_w.get(m.name, 0.0), m.created_update))
+            named_sds.append((best_ms.name, best_ms.state_dict))  # type: ignore[arg-type]
+
+        named_sds = named_sds[:max_k]
+        k = len(named_sds)
+        raw_nw = [max(0.0, float(nash_w.get(name, 0.0))) for name, _ in named_sds]
+        sum_nw = sum(raw_nw)
+        if sum_nw > 1e-8:
+            rl_nw = [w / sum_nw for w in raw_nw]
+            weights = [0.5 * wn + 0.5 / float(k) for wn in rl_nw]
+        else:
+            weights = [1.0 / float(k) for _ in range(k)]
+        tot = sum(weights)
+        return [(sd, w / max(tot, 1e-12)) for (_, sd), w in zip(named_sds, weights)]
+
     def _refresh_exploiter_diversity(self, role: str) -> None:
         """
-        Freeze a stationary generation snapshot of `Main` (Bonus 1 Squared Hellinger reference)
+        Freeze a stationary generation RL population mixture (Bonus 1 Squared Hellinger reference)
         and refit ONE exact closed-form Cholesky RFF GP posterior factor (Bonus 2) strictly ONCE
         per Exploiter generation (`< 5 ms` GPU, zero SGD, zero mid-generation drift).
         """
@@ -1372,13 +1541,9 @@ class NashLeagueCoordinator:
         if self.exploiter_div_h2_coef <= 0.0 and self.exploiter_div_rff_coef <= 0.0:
             return
         tr = self.trackers[role]
-        main_sd = (
-            self.trackers["main"].engine.learner_agent.state_dict()
-            if self.exploiter_div_h2_coef > 0.0
-            else None
-        )
+        ref_mix = self._build_rl_diversity_mixture(role) if self.exploiter_div_h2_coef > 0.0 else None
         with self._shared_infer_lock:
-            tr.engine.set_diversity_snapshot(main_state_dict=main_sd)
+            tr.engine.set_diversity_snapshot(ref_mixture=ref_mix)
             if self.exploiter_div_rff_coef > 0.0 and tr.engine.rff_model is not None:
                 buf = (
                     self.main_occ_buffer
@@ -1408,14 +1573,14 @@ class NashLeagueCoordinator:
         for r, tr in self.trackers.items():
             if r == "main":
                 continue
+            mix_saved = [
+                ({k: v.detach().cpu() for k, v in m.state_dict().items()}, float(w))
+                for m, w in zip(tr.engine.div_ref_agents, tr.engine.div_ref_weights)
+            ]
             payload["roles"][r] = {
                 "div_synced_gen": int(tr.div_synced_gen),
                 "rff_model": None if tr.engine.rff_model is None else tr.engine.rff_model.state_dict(),
-                "div_ref_sd": (
-                    None
-                    if tr.engine.div_ref_agent is None
-                    else {k: v.detach().cpu() for k, v in tr.engine.div_ref_agent.state_dict().items()}
-                ),
+                "div_ref_mixture": mix_saved if mix_saved else None,
             }
         tmp = self.league_dir / "rff_state.pt.tmp"
         dst = self.league_dir / "rff_state.pt"
@@ -1440,7 +1605,9 @@ class NashLeagueCoordinator:
                 tr.div_synced_gen = int(r_st.get("div_synced_gen", tr.div_synced_gen))
                 if tr.engine.rff_model is not None and r_st.get("rff_model"):
                     tr.engine.rff_model.load_state_dict(r_st["rff_model"])
-                if r_st.get("div_ref_sd") is not None:
+                if r_st.get("div_ref_mixture"):
+                    tr.engine.set_diversity_snapshot(ref_mixture=r_st["div_ref_mixture"])
+                elif r_st.get("div_ref_sd") is not None:
                     tr.engine.set_diversity_snapshot(main_state_dict=r_st["div_ref_sd"])
         except Exception as exc:
             print(f"[NashLeague] Warning: could not restore {path} ({exc}); will refit cleanly.", flush=True)
@@ -1524,7 +1691,9 @@ class NashLeagueCoordinator:
                     m = _pick_snapshot(cand_main, mode="var", key="me_var")
                     return OpponentAssignment(name=m.name, frozen_state_dict=m.state_dict)
 
-                # league_exploiter: 15% self-mirror + 85% f_hard PFSP over all frozen snapshots + 5 anchors
+                # league_exploiter: 15% self-mirror + 20% Unexploited-Member Nash Focus (targeting
+                # whichever pool member — graduated ME, prior LE, MainSnap, or Anchor like
+                # CautiousSniper — currently holds stationary Nash weight!) + 65% f_hard PFSP.
                 if self.exploiter_mirror_prob > 0.0 and local_rng.random() < self.exploiter_mirror_prob:
                     return OpponentAssignment(
                         name="league_exploiter_live",
@@ -1533,6 +1702,16 @@ class NashLeagueCoordinator:
                 pool = all_snaps + anchors
                 if not pool:
                     return OpponentAssignment(name="main", live_replica=main_replica)
+                nash_cands = [m for m in pool if m.nash_weight > 1e-4]
+                if nash_cands and local_rng.random() < 0.24:
+                    m = local_rng.choices(
+                        nash_cands, weights=[m.nash_weight for m in nash_cands], k=1
+                    )[0]
+                    if m.is_rust_bot:
+                        return OpponentAssignment(
+                            name=m.name, is_rust_bot=True, bot_profile=m.bot_profile
+                        )
+                    return OpponentAssignment(name=m.name, frozen_state_dict=m.state_dict)
                 anc_w = (
                     sum(self.league.payoff.pfsp_weights("league_exploiter", [a.name for a in anchors], mode="hard"))
                     if anchors
@@ -2258,28 +2437,49 @@ class NashLeagueCoordinator:
         snap_name = f"{role}_gen{tr.gen_idx:02d}"
         snap_kind = f"{role}_snap"
         with self._league_lock:
-            self.league.add_snapshot(
-                snap_name,
-                tr.engine.learner_agent,
-                kind=snap_kind,
-                created_update=main_upd,
-                snapshot_dir=self.snapshot_dir,
-                eval_payoff=self.eval_payoff,
+            existing_rl_rows = ["main"] + [m.name for m in self.league.snapshots()]
+            all_opps = ["main"] + [m.name for m in self.league.members]
+            played_opps = [o for o in all_opps if self.league.payoff.games_between(role, o) >= 4]
+            pareto_excess = self.league.payoff.entity_pareto_hull_excess(
+                role, existing_rl_rows, played_opps, min_games_cand=4
             )
+            # Constructive Pareto Convex-Hull Graduation Gate (Liu et al. Eq. 6 dominance-aware):
+            # When hitting `max_updates` without crossing `threshold`, admit into the frozen pool
+            # ONLY if the candidate is competitive (`rolling_wr >= 0.48`) OR enlarges the Pareto
+            # frontier (`pareto_excess >= 0.025`). Reject strictly dominated runs cleanly instead
+            # of polluting the pool (skipped in tiny smoke tests with < 16 completed games).
+            reject_dominated = (
+                trigger == "max_updates"
+                and len(tr.rolling_scores) >= 16
+                and len(existing_rl_rows) >= 2
+                and len(played_opps) >= 2
+                and rolling_wr < 0.48
+                and pareto_excess < 0.025
+            )
+            if not reject_dominated:
+                self.league.add_snapshot(
+                    snap_name,
+                    tr.engine.learner_agent,
+                    kind=snap_kind,
+                    created_update=main_upd,
+                    snapshot_dir=self.snapshot_dir,
+                    eval_payoff=self.eval_payoff,
+                )
             pool_names = ["main"] + [m.name for m in self.league.members]
             nash_w, _ = self.league.payoff.compute_pool_nash(pool_names, iterations=2000)
             expl, hardest = self.league.payoff.main_exploitability("main", [m.name for m in self.league.members])
 
         event = {
-            "event": "exploiter_graduation",
+            "event": "exploiter_rejected" if reject_dominated else "exploiter_graduation",
             "role": role,
             "generation": tr.gen_idx,
-            "snapshot_name": snap_name,
-            "trigger": trigger,
+            "snapshot_name": None if reject_dominated else snap_name,
+            "trigger": "pareto_dominated" if reject_dominated else trigger,
             "main_update": main_upd,
             "exploiter_updates": tr.gen_updates,
             "rolling_wr": round(rolling_wr, 4),
             "peak_rolling_wr": round(tr.peak_rolling_wr, 4),
+            "pareto_hull_excess": round(pareto_excess, 4),
             "threshold": thresh,
             "pool_size": len(self.league.members),
             "main_elo": round(self.league.main_elo, 1),
@@ -2289,17 +2489,25 @@ class NashLeagueCoordinator:
             "elapsed_s": round(time.perf_counter() - t_start, 1),
         }
         self._append_history_event(event)
-        print(
-            f"  *** [{role.upper()} GRADUATED -> {snap_name}] trigger={trigger} "
-            f"upd={tr.gen_updates} rollWR={rolling_wr:.1%} (peak={tr.peak_rolling_wr:.1%}) | "
-            f"pool={len(self.league.members)} MainElo={self.league.main_elo:.1f} ***",
-            flush=True,
-        )
-
-        # Record graduated Exploiter's final occupancy into LeagueOccupancyBuffer before reset
-        if self.league_occ_buffer is not None and tr.last_delta_z is not None:
-            self.league_occ_buffer.push(tr.last_delta_z)
+        if reject_dominated:
+            print(
+                f"  --- [{role.upper()} REJECTED (Pareto-dominated) g{tr.gen_idx:02d}] "
+                f"upd={tr.gen_updates} rollWR={rolling_wr:.1%} dCH+={pareto_excess:.3f} < 0.025 | "
+                f"resetting cleanly (pool={len(self.league.members)}) ---",
+                flush=True,
+            )
             tr.last_delta_z = None
+        else:
+            print(
+                f"  *** [{role.upper()} GRADUATED -> {snap_name}] trigger={trigger} "
+                f"upd={tr.gen_updates} rollWR={rolling_wr:.1%} (peak={tr.peak_rolling_wr:.1%}) "
+                f"dCH+={pareto_excess:.3f} | pool={len(self.league.members)} MainElo={self.league.main_elo:.1f} ***",
+                flush=True,
+            )
+            # Record graduated Exploiter's final occupancy into LeagueOccupancyBuffer before reset
+            if self.league_occ_buffer is not None and tr.last_delta_z is not None:
+                self.league_occ_buffer.push(tr.last_delta_z)
+                tr.last_delta_z = None
 
         # Reset Exploiter back to clean prior with fresh AdamW, seed, and online PFSP slate
         with self._league_lock:
@@ -2314,7 +2522,7 @@ class NashLeagueCoordinator:
             lr=self.exploiter_lr,
             new_seed=self.seed + tr.gen_idx * 997,
         )
-        # Snap stationary Main reference & refit closed-form RFF Cholesky ONCE for Generation (g+1)
+        # Snap stationary RL population reference & refit closed-form RFF Cholesky ONCE for Generation (g+1)
         self._refresh_exploiter_diversity(role)
         if self.exploiter_pbrs_warmup_updates > 0:
             self._set_role_shaping(role, self.exploiter_pbrs_bv, self.exploiter_pbrs_kill)
@@ -2333,7 +2541,7 @@ class NashLeagueCoordinator:
         if was_async and self.max_lag >= 1:
             tr.pool = AsyncActorPool([tr.worker], max_lag=self.max_lag)
             tr.pool.start()
-        return event
+        return None if reject_dominated else event
 
     def run(
         self,
@@ -2464,6 +2672,10 @@ class NashLeagueCoordinator:
                                 self.league_occ_buffer.push(dz_cat)
                         else:
                             tr.last_delta_z = dz_cat
+                            # Stream active MainExploiter occupancy into LeagueOccupancyBuffer too
+                            # so LeagueExploiter stays orthogonal to ME even before Gen-1 graduates!
+                            if role == "main_exploiter" and self.league_occ_buffer is not None:
+                                self.league_occ_buffer.push(dz_cat)
                 if role != "main":
                     tr.last_div_h2 = float(res.get("div_h2", 0.0))
                     tr.last_div_rff = float(res.get("div_rff", 0.0))

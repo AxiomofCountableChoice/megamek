@@ -3046,6 +3046,220 @@ def test_tactical_telemetry_hold_fire_conditions_on_chosen_unit():
     assert tg3.firing_turns == 1 and tg3.hold_fire_turns == 0 and tg3.weapons_fired == 1
 
 
+def test_b23b_pareto_convex_hull_excess_farkas_and_dominated_pruning():
+    """
+    Verify exact Simplex-QP Pareto Convex-Hull Excess `d_CH^+(a, A)` (dominance-aware Liu et al. Eq. 6):
+      1. Interior convex combination of existing rows -> `d_CH^+ == 0`.
+      2. Strictly dominated terrible policy `[-1, -1, -1]` (far from convex hull in standard Euclidean
+         Eq. 6!) -> `d_CH^+ == 0` (Farkas certificate: never rewards collapsed losers!).
+      3. Out-of-hull extreme point `a = 2*a1 - a2` with `M >= N` (where Theorem 2 affine bound Eq. 7
+         degenerates to 0!) -> `d_CH^+ > 0` with exact analytical value!
+      4. `EloLeague._prune_snapshots()` drops an interior dominated snapshot before a Pareto specialist.
+    """
+    import numpy as np
+    from training.league import EloLeague, LeagueMember, PayoffMatrix
+
+    # Existing 2x2 payoff matrix A (M = N = 2):
+    #   Row 0 (specialist vs opp0): [+0.6, -0.2]
+    #   Row 1 (specialist vs opp1): [-0.2, +0.6]
+    A = np.array([[0.6, -0.2], [-0.2, 0.6]], dtype=np.float64)
+
+    # 1. Exact convex combination beta=(0.5, 0.5) -> [0.2, 0.2] -> d_CH^+ == 0
+    d_int, beta_int, ex_int = PayoffMatrix.pareto_convex_hull_excess(np.array([0.2, 0.2]), A)
+    assert d_int < 1e-10, f"Interior point must have 0 excess, got {d_int}"
+    assert np.allclose(beta_int.sum(), 1.0, atol=1e-9) and np.all(beta_int >= -1e-9)
+    assert np.allclose(ex_int, 0.0, atol=1e-5)
+
+    # 2. Strictly dominated loser [-1.0, -1.0] -> d_CH^+ == 0 (unlike standard Eq. 6!)
+    d_dom, _, _ = PayoffMatrix.pareto_convex_hull_excess(np.array([-1.0, -1.0]), A)
+    assert d_dom < 1e-10, f"Dominated loser must have 0 Pareto excess, got {d_dom}"
+
+    # 3. Point a = 2*a0 - a1 = [1.4, -1.0] lies in the affine hull (M=N=2, Theorem 2 bound == 0!),
+    #    yet strictly beats Row 0 on opp0 by +0.8 -> exact analytical min excess = (1.4 - 0.6)^2 = 0.64!
+    d_ext, beta_ext, ex_ext = PayoffMatrix.pareto_convex_hull_excess(np.array([1.4, -1.0]), A)
+    assert abs(d_ext - 0.64) < 1e-6, f"Expected exact d_CH^+ = 0.64, got {d_ext}"
+    assert abs(beta_ext[0] - 1.0) < 1e-4 and abs(ex_ext[0] - 0.8) < 1e-4 and ex_ext[1] < 1e-6
+
+    # 4. Pruning prefers dropping an interior dominated snapshot over a Pareto extreme specialist
+    lg = EloLeague(max_snapshots=5, use_archetype_anchors=False)
+    eval_pm = PayoffMatrix(online_decay=1.0, non_stationary_entities=())
+    # Create 6 snapshots: 2 older removable (s_interior vs s_specialist) + 4 protected recent
+    for idx, nm in enumerate(("s_interior", "s_specialist", "p1", "p2", "p3", "p4")):
+        lg.members.append(LeagueMember(name=nm, kind="main_snap", created_update=idx))
+    # Give s_interior and s_specialist equal 0.0 Nash weight and equal winrate vs main,
+    # but s_specialist crushes rust_hard_tactical_bot while s_interior is interior to p1/p2.
+    eval_pm.set_pair_counts("main", "s_interior", 10, 10, 0)
+    eval_pm.set_pair_counts("main", "s_specialist", 10, 10, 0)
+    eval_pm.set_pair_counts("p1", "rust_princess_varied_bot", 18, 2, 0)
+    eval_pm.set_pair_counts("p1", "rust_hard_tactical_bot", 2, 18, 0)
+    eval_pm.set_pair_counts("p2", "rust_princess_varied_bot", 2, 18, 0)
+    eval_pm.set_pair_counts("p2", "rust_hard_tactical_bot", 14, 6, 0)
+    eval_pm.set_pair_counts("p1", "main", 18, 2, 0)
+    eval_pm.set_pair_counts("p2", "main", 18, 2, 0)
+    eval_pm.set_pair_counts("s_interior", "rust_princess_varied_bot", 8, 12, 0)
+    eval_pm.set_pair_counts("s_interior", "rust_hard_tactical_bot", 8, 12, 0)
+    eval_pm.set_pair_counts("s_specialist", "rust_princess_varied_bot", 2, 18, 0)
+    eval_pm.set_pair_counts("s_specialist", "rust_hard_tactical_bot", 20, 0, 0)
+    lg._prune_snapshots(eval_payoff=eval_pm)
+    rem_names = {m.name for m in lg.snapshots()}
+    assert "s_specialist" in rem_names and "s_interior" not in rem_names, (
+        f"Expected interior dominated snapshot dropped first, kept={rem_names}"
+    )
+
+
+def test_b23b_population_mixture_hellinger_and_zero_mean_centered_rff(fast_assets):
+    """
+    Verify:
+      1. Multi-policy `ImpalaEngine.set_diversity_snapshot(ref_mixture=...)` computes exact log-space
+         population mixture `log q_bar_m = logsumexp_j(log w_j + log q_m^(j))` matching `sum w_j q_j`.
+      2. Under a 2-policy RL mixture (0.5 A + 0.5 B), cloning A has strictly lower Mixture H^2 than
+         a genuinely distinct 3rd policy C, and cloning A under K=1 gives exact H^2 == 0.
+      3. Zero-mean chunk centering of `r_rff_tn` eliminates episode-length / survival bias: shifting
+         all RFF scores by a constant `+c` produces bit-identical V-Trace rewards & losses!
+    """
+    import copy
+    import math
+    from training.backends import RustSimBackend
+    from training.behavioral_diversity import RandomHeteroGraphKernel, RFFOccupancyModel
+    from training.impala_engine import ImpalaActorWorker, ImpalaEngine, OpponentAssignment
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2310)
+    ag_a = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    torch.manual_seed(2311)
+    ag_b = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    torch.manual_seed(2312)
+    ag_c = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+
+    be = RustSimBackend(
+        num_envs=4, board_paths=boards, mech_paths=mechs, team_size=1,
+        mode="two_player", seed=2310, max_rounds=8,
+    )
+    try:
+        obs = be.reset()
+        batch_raw = be.collate_obs(obs, device=cpu)
+        ag_a.eval(); ag_b.eval(); ag_c.eval()
+        with torch.no_grad():
+            paths, _, _ = ag_a.act_batch(batch_raw, deterministic=False, temperature=1.0)
+            batch = be.collate_obs(obs, y_sequences=paths, device=cpu)
+            lp_a = ag_a.evaluate_actions(batch, return_cand_log_probs=True)[-1][0].float()
+            lp_b = ag_b.evaluate_actions(batch, return_cand_log_probs=True)[-1][0].float()
+            # Exact log-space mixture vs probability-space mixture
+            log_mix = torch.logsumexp(
+                torch.stack([lp_a + math.log(0.5), lp_b + math.log(0.5)], dim=0), dim=0
+            )
+            prob_mix = 0.5 * torch.exp(lp_a) + 0.5 * torch.exp(lp_b)
+            assert torch.allclose(torch.exp(log_mix), prob_mix, atol=1e-5)
+
+            # Cloning A under K=1 -> H^2 == 0
+            h2_a_vs_a = ag_a.evaluate_actions(batch, div_ref_cand_log_probs=lp_a)[5].mean().item()
+            assert abs(h2_a_vs_a) < 1e-5
+            # Under 0.5 A + 0.5 B mixture: cloning A gets bounded partial credit, distinct C gets more
+            h2_a_vs_mix = ag_a.evaluate_actions(batch, div_ref_cand_log_probs=log_mix)[5].mean().item()
+            h2_c_vs_mix = ag_c.evaluate_actions(batch, div_ref_cand_log_probs=log_mix)[5].mean().item()
+            assert 0.0 <= h2_a_vs_mix <= 1.0 and 0.0 <= h2_c_vs_mix <= 1.0
+            assert h2_c_vs_mix > h2_a_vs_mix, (
+                f"Expected orthogonal policy C ({h2_c_vs_mix:.4f}) > clone A ({h2_a_vs_mix:.4f}) vs 0.5A+0.5B"
+            )
+
+        # Verify ImpalaEngine multi-ref mixture & zero-mean RFF centering invariance to constant shift
+        rff = RFFOccupancyModel(in_dim=32, rff_dim=64, lam=0.05, seed=99, device=cpu)
+        rff.fit_snapshot(torch.randn(512, 32), min_samples=64)
+        g_kern = RandomHeteroGraphKernel(hidden_dim=16, out_dim=32, num_layers=1, seed=99).to(cpu)
+
+        eng1 = ImpalaEngine(
+            copy.deepcopy(ag_c), cpu, lr=1e-4, max_lag=0, envs_per_step=4,
+            div_h2_coef=0.02, div_rff_coef=0.01, rff_model=rff, seed=1,
+        )
+        eng1.set_diversity_snapshot(ref_mixture=[(ag_a.state_dict(), 0.5), (ag_b.state_dict(), 0.5)])
+        assert len(eng1.div_ref_agents) == 2 and abs(sum(eng1.div_ref_weights) - 1.0) < 1e-9
+
+        worker = ImpalaActorWorker(
+            0, "league_exploiter", be, eng1.replica, unroll_length=4,
+            two_player=True,
+            opponent_selector=lambda: OpponentAssignment(name="bot", is_rust_bot=True, bot_profile="princess"),
+            graph_kernel=g_kern, device=cpu,
+        )
+        chunk = worker.collect_chunk()
+        assert chunk.delta_z is not None
+
+        # Shift RFF score by +0.50 constant -> zero-mean centered reward MUST produce identical loss!
+        class _ShiftedRFF:
+            fitted = True
+            def __init__(self, base, shift: float):
+                self._base = base
+                self._shift = shift
+            def score(self, dz):
+                return self._base.score(dz) + self._shift
+
+        eng2 = ImpalaEngine(
+            copy.deepcopy(ag_c), cpu, lr=1e-4, max_lag=0, envs_per_step=4,
+            div_h2_coef=0.02, div_rff_coef=0.01, rff_model=_ShiftedRFF(rff, 0.50), seed=1,
+        )
+        eng2.set_diversity_snapshot(ref_mixture=[(ag_a.state_dict(), 0.5), (ag_b.state_dict(), 0.5)])
+        res1 = eng1.learn_from_chunks([chunk], div_h2_coef=0.02, div_rff_coef=0.01)
+        res2 = eng2.learn_from_chunks([chunk], div_h2_coef=0.02, div_rff_coef=0.01)
+        assert abs(res1["actor_loss"] - res2["actor_loss"]) < 1e-5
+        assert abs(res1["critic_loss"] - res2["critic_loss"]) < 1e-5
+        assert res1["div_h2"] > 0.0 and abs((res2["div_rff"] - res1["div_rff"]) - 0.50) < 1e-4
+    finally:
+        be.close()
+
+
+def test_b23b_rl_only_diversity_mixture_excludes_anchors(fast_assets, tmp_path: Path):
+    """
+    Verify `NashLeagueCoordinator._build_rl_diversity_mixture`:
+      - Strictly excludes non-RL Rust bot anchors even when an anchor holds high Nash weight.
+      - For `league_exploiter`, mixes `Main` + latest `ME` snap + latest `LE` snap + top `main_snap`
+        with normalized weights summing to 1.0.
+      - For `main_exploiter`, mixes `0.70 Main + 0.30 latest ME snap` in Gen-2+.
+    """
+    from training.league import NashLeagueCoordinator
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2320)
+    ag = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    coord = NashLeagueCoordinator(
+        main_agent=ag,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        team_size=1,
+        num_envs=2,
+        unroll_length=2,
+        max_lag=0,
+        exploiter_div_h2_coef=0.015,
+        exploiter_div_rff_coef=0.0,
+        league_dir=tmp_path / "lg_mix",
+        max_gpu_temp=0,
+        seed=2320,
+    )
+    try:
+        # Add graduated ME and LE snapshots + give an anchor dominant Nash weight
+        coord.league.add_snapshot("main_exploiter_gen01", ag, kind="main_exploiter_snap", created_update=10)
+        coord.league.add_snapshot("league_exploiter_gen01", ag, kind="league_exploiter_snap", created_update=12)
+        coord.eval_payoff.set_pair_counts("rust_cautious_sniper_bot", "main", 20, 0, 0)
+        coord.eval_payoff.set_pair_counts("rust_cautious_sniper_bot", "main_snap_000", 20, 0, 0)
+        coord.eval_payoff.set_pair_counts("rust_cautious_sniper_bot", "main_exploiter_gen01", 20, 0, 0)
+        coord.eval_payoff.set_pair_counts("rust_cautious_sniper_bot", "league_exploiter_gen01", 20, 0, 0)
+
+        le_mix = coord._build_rl_diversity_mixture("league_exploiter", max_k=4)
+        assert len(le_mix) == 4, f"Expected 4 RL policies (Main + ME + LE + main_snap), got {len(le_mix)}"
+        assert abs(sum(w for _, w in le_mix) - 1.0) < 1e-9
+        assert all(w > 0.0 and isinstance(sd, dict) for sd, w in le_mix)
+
+        me_mix = coord._build_rl_diversity_mixture("main_exploiter", max_k=4)
+        assert len(me_mix) == 2
+        assert abs(me_mix[0][1] - 0.70) < 1e-9 and abs(me_mix[1][1] - 0.30) < 1e-9
+    finally:
+        for tr in coord.trackers.values():
+            tr.backend.close()
+
+
+
 
 
 
