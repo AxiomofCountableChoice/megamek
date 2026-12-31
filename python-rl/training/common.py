@@ -181,20 +181,243 @@ def discover_clean_board_corpus(
     }
 
 
+_CORE32_COMBINED_ARMS_REL: Tuple[str, ...] = (
+    # 12 Biped BattleMechs
+    "meks/3039u/Hunchback HBK-4G.mtf",
+    "meks/3039u/Centurion CN9-A.mtf",
+    "meks/3039u/Wolverine WVR-6R.mtf",
+    "meks/3039u/Shadow Hawk SHD-2H.mtf",
+    "meks/3039u/Awesome AWS-8Q.mtf",
+    "meks/3039u/Catapult CPLT-C1.mtf",
+    "meks/3039u/Jenner JR7-D.mtf",
+    "meks/3039u/Warhammer WHM-6R.mtf",
+    "meks/3039u/Atlas AS7-D.mtf",
+    "meks/3039u/Thunderbolt TDR-5S.mtf",
+    "meks/3039u/Griffin GRF-1N.mtf",
+    "meks/3039u/Panther PNT-9R.mtf",
+    # 2 Quad BattleMechs
+    "meks/3039u/Goliath GOL-1H.mtf",
+    "meks/3039u/Scorpion SCP-1N.mtf",
+    # 12 Ground Combat Vehicles (Tracked / Wheeled / Hover, Turreted & Turretless)
+    "vehicles/3039u/Manticore Heavy Tank.blk",
+    "vehicles/3039u/Demolisher Heavy Tank (Mk. II).blk",
+    "vehicles/3039u/Bulldog Medium Tank.blk",
+    "vehicles/3039u/Scorpion Light Tank.blk",
+    "vehicles/3039u/Schrek PPC Carrier.blk",
+    "vehicles/3039u/LRM Carrier.blk",
+    "vehicles/3039u/SRM Carrier.blk",
+    "vehicles/3039u/Hetzer Wheeled Assault Gun.blk",
+    "vehicles/3039u/Vedette Medium Tank.blk",
+    "vehicles/3039u/Striker Light Tank.blk",
+    "vehicles/3039u/Pegasus Scout Hover Tank.blk",
+    "vehicles/3039u/Saladin Assault Hover Tank.blk",
+    # 6 Conventional Ranged Infantry Platoons (Foot / Motorized / Jump)
+    "infantry/TW/IS Platoons/Foot Platoon (Rifle).blk",
+    "infantry/TW/IS Platoons/Foot Platoon (Laser).blk",
+    "infantry/TW/IS Platoons/Motorized Platoon (SRM).blk",
+    "infantry/TW/IS Platoons/Motorized Platoon (MG).blk",
+    "infantry/TW/IS Platoons/Jump Platoon (Laser).blk",
+    "infantry/TW/IS Platoons/Jump Platoon (SRM).blk",
+)
+
+# 3 strictly non-core Infantry Platoons (1 per movement mode) held out so `full_3025_heldout`
+# supports full 3-arm Combined-Arms & all 6 Asymmetric archetypes with 100% unseen units.
+_HELDOUT_INFANTRY_REL: Tuple[str, ...] = (
+    "infantry/TW/IS Platoons/Foot Platoon (Flamer).blk",
+    "infantry/TW/IS Platoons/Motorized Platoon (LRM).blk",
+    "infantry/TW/IS Platoons/Jump Platoon (Rifle).blk",
+)
+
+
+def discover_clean_unit_corpus() -> Dict[str, Any]:
+    """
+    Scan official IntroTech 3025/3039 unit files (`../mm-data/data/mekfiles/{meks/3039u,
+    vehicles/3039u, infantry/TW/IS Platoons}`) through Rust's exact `inspect_clean_unit`
+    validator (cached to `generated_maps/clean_unit_corpus_cache.json` for <5ms startup)
+    and return strictly disjoint train & chassis-family held-out splits:
+      - `train`:   ~271 clean armed units (contains all 32 `core32` units + their entire
+                   chassis families so zero held-out variant shares a Mek/Vehicle chassis
+                   with `core32` or `train`)
+      - `heldout`: ~55 strictly unseen units (~15% of non-core Mek & Tracked/Wheeled/Hover
+                   Vehicle chassis families stratified by class & BV, plus 3 unseen Infantry
+                   platoons covering Foot/Motorized/Jump)
+      - `all`:     all 326 clean armed IntroTech 3025/3039 units
+      - `meta`:    per-path `{class_tag, chassis, bv, num_weapons}` metadata dict
+    """
+    import rust_sim  # type: ignore
+
+    mekfiles_root = MM_DATA_DIR / "mekfiles"
+    cache_path = GENERATED_MAPS_DIR / "clean_unit_corpus_cache.json"
+
+    records: List[Dict[str, Any]] = []
+    loaded_cache = False
+    if cache_path.is_file():
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                payload.get("mekfiles_root") == str(mekfiles_root.resolve())
+                and isinstance(payload.get("records"), list)
+                and len(payload["records"]) > 0
+            ):
+                recs = [r for r in payload["records"] if Path(r["path"]).is_file()]
+                if len(recs) == len(payload["records"]):
+                    records = recs
+                    loaded_cache = True
+        except Exception:
+            loaded_cache = False
+
+    if not loaded_cache and mekfiles_root.is_dir():
+        scan_dirs = [
+            (mekfiles_root / "meks" / "3039u", "*.mtf"),
+            (mekfiles_root / "vehicles" / "3039u", "*.blk"),
+            (mekfiles_root / "infantry" / "TW" / "IS Platoons", "*.blk"),
+        ]
+        for root_dir, pattern in scan_dirs:
+            if not root_dir.is_dir():
+                continue
+            for p in sorted(root_dir.glob(pattern)):
+                try:
+                    class_tag, chassis, bv, num_weapons, is_clean = rust_sim.inspect_clean_unit(str(p))
+                except Exception:
+                    continue
+                if not is_clean:
+                    continue
+                records.append(
+                    {
+                        "path": str(p.resolve()),
+                        "class_tag": str(class_tag),
+                        "chassis": str(chassis),
+                        "bv": int(bv),
+                        "num_weapons": int(num_weapons),
+                    }
+                )
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "mekfiles_root": str(mekfiles_root.resolve()),
+                        "records": records,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    core32_paths = {
+        str((mekfiles_root / rel).resolve())
+        for rel in _CORE32_COMBINED_ARMS_REL
+        if (mekfiles_root / rel).is_file()
+    }
+    heldout_inf_paths = {
+        str((mekfiles_root / rel).resolve())
+        for rel in _HELDOUT_INFANTRY_REL
+        if (mekfiles_root / rel).is_file()
+    }
+
+    # Identify Mek & Vehicle chassis families touched by core32 so they remain strictly in train
+    core32_families: set[Tuple[str, str]] = set()
+    for r in records:
+        if r["path"] in core32_paths and r["class_tag"] != "infantry":
+            fam_cat = "mek" if r["class_tag"] in ("biped_mek", "quad_mek") else r["class_tag"]
+            core32_families.add((fam_cat, r["chassis"].strip().lower()))
+
+    # Group non-core Mek & Vehicle records by (strat_bucket, chassis_lower)
+    fam_groups: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
+        "mek": {},
+        "tracked_veh": {},
+        "wheeled_veh": {},
+        "hover_veh": {},
+    }
+    for r in records:
+        ct = r["class_tag"]
+        if ct == "infantry":
+            continue
+        fam_cat = "mek" if ct in ("biped_mek", "quad_mek") else ct
+        if fam_cat not in fam_groups:
+            continue
+        ch_key = r["chassis"].strip().lower()
+        if (fam_cat, ch_key) in core32_families:
+            continue
+        fam_groups[fam_cat].setdefault(ch_key, []).append(r)
+
+    def _stratified_pick(items: List[Tuple[float, str]], frac: float = 0.17, min_pick: int = 1) -> set[str]:
+        if not items:
+            return set()
+        items_sorted = sorted(items, key=lambda x: (x[0], x[1]))
+        n_tot = len(items_sorted)
+        k_pick = max(min_pick, int(round(n_tot * frac)))
+        k_pick = min(k_pick, max(1, n_tot - 1)) if n_tot > 1 else 0
+        if k_pick <= 0:
+            return set()
+        if k_pick == 1:
+            idxs = [n_tot // 2]
+        else:
+            idxs = [int(round(i * (n_tot - 1) / (k_pick - 1))) for i in range(k_pick)]
+        return {items_sorted[idx][1] for idx in idxs}
+
+    heldout_families: set[Tuple[str, str]] = set()
+    for fam_cat, fdict in fam_groups.items():
+        fam_bvs = [
+            (sum(x["bv"] for x in recs) / max(len(recs), 1), ch_key)
+            for ch_key, recs in fdict.items()
+        ]
+        # ~18% of non-core chassis families (~15% of total corpus across Meks + all 3 Vehicle modes)
+        picked = _stratified_pick(fam_bvs, frac=0.18, min_pick=2 if fam_cat == "mek" else 1)
+        for ch_key in picked:
+            heldout_families.add((fam_cat, ch_key))
+
+    train_paths: List[str] = []
+    heldout_paths: List[str] = []
+    meta: Dict[str, Dict[str, Any]] = {}
+    for r in records:
+        p = r["path"]
+        meta[p] = {
+            "class_tag": r["class_tag"],
+            "chassis": r["chassis"],
+            "bv": r["bv"],
+            "num_weapons": r["num_weapons"],
+        }
+        ct = r["class_tag"]
+        if ct == "infantry":
+            if p in heldout_inf_paths:
+                heldout_paths.append(p)
+            else:
+                train_paths.append(p)
+        else:
+            fam_cat = "mek" if ct in ("biped_mek", "quad_mek") else ct
+            ch_key = r["chassis"].strip().lower()
+            if (fam_cat, ch_key) in heldout_families:
+                heldout_paths.append(p)
+            else:
+                train_paths.append(p)
+
+    return {
+        "train": train_paths,
+        "heldout": heldout_paths,
+        "all": [r["path"] for r in records],
+        "meta": meta,
+    }
+
+
 def default_training_assets(
     preset: str = "standard",
     map_size: str = "1sheet",
     map_pool: str = "core10",
+    unit_pool: str = "core32",
 ) -> Tuple[List[str], List[str]]:
     """
-    Return official IntroTech boards & TRO 3025 units.
+    Return official IntroTech boards & TRO 3025/3039 units.
       - `map_size`: `1sheet`, `2sheet`, `1sheet_heldout`, `2sheet_heldout`, `mixed`, or `mixed_heldout`.
-      - `map_pool`:
-          * `core10` (default): canonical 5 (16x17) + 5 (32x17) training set for A/B continuity.
-          * `full_corpus`: all 351 clean official 16x17 + 17 clean official 32x17 train boards
-            (strictly disjoint from the 60 `1sheet_heldout` + 12 `2sheet_heldout` = 72 unseen maps).
-          * `full_plus_random`: `full_corpus` + MegaMek `MapBankGenerator` procedural `.board` bank
-            in `python-rl/generated_maps/` (strictly train-only).
+      - `map_pool`: `core10`, `full_corpus`, or `full_plus_random`.
+      - `unit_pool`:
+          * `core32` (default): canonical hand-picked preset roster (bit-exact legacy continuity).
+          * `full_3025`: ~271 clean armed IntroTech 3025/3039 train units across ~100 chassis families.
+          * `full_3025_heldout`: ~55 strictly unseen held-out chassis variants (0% Mek/Vehicle chassis
+            overlap with `full_3025` or `core32`, plus 3 unseen Infantry platoons).
+          * `full_3025_all`: all 326 clean armed IntroTech 3025/3039 units.
     """
     boards_root = MM_DATA_DIR / "boards"
     pool = str(map_pool or "core10").lower()
@@ -232,6 +455,21 @@ def default_training_assets(
         raise ValueError(
             f"Unknown map_size='{map_size}'; expected '1sheet', '1sheet_heldout', '2sheet', '2sheet_heldout', 'mixed', or 'mixed_heldout'"
         )
+    upool = str(unit_pool or "core32").lower()
+    if upool in ("full_3025", "full_3025_heldout", "full_3025_all"):
+        ucorpus = discover_clean_unit_corpus()
+        if upool == "full_3025":
+            unit_list = ucorpus["train"]
+        elif upool == "full_3025_heldout":
+            unit_list = ucorpus["heldout"]
+        else:
+            unit_list = ucorpus["all"]
+        return [str(p) for p in boards], list(unit_list)
+    if upool != "core32":
+        raise ValueError(
+            f"Unknown unit_pool='{unit_pool}'; expected 'core32', 'full_3025', 'full_3025_heldout', or 'full_3025_all'"
+        )
+
     base = MM_DATA_DIR / "mekfiles" / "meks" / "3039u"
     veh = MM_DATA_DIR / "mekfiles" / "vehicles" / "3039u"
     inf = MM_DATA_DIR / "mekfiles" / "infantry" / "TW" / "IS Platoons"

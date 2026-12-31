@@ -596,6 +596,7 @@ class ImpalaActorWorker:
         two_player: bool = False,
         opponent_selector: Optional[Callable[[], OpponentAssignment]] = None,
         shaping_provider: Optional[Callable[[], Tuple[float, float]]] = None,
+        draw_payoff_provider: Optional[Callable[[], float]] = None,
         opp_agent_template: Optional[MegaMekAgent] = None,
         snapshot_cache: Optional[SnapshotGPUCache] = None,
         device: Optional[torch.device] = None,
@@ -610,6 +611,7 @@ class ImpalaActorWorker:
         self.two_player = bool(two_player)
         self.opponent_selector = opponent_selector
         self.shaping_provider = shaping_provider
+        self.draw_payoff_provider = draw_payoff_provider
         self.device = device if device is not None else replica.device
         self.pin_memory = self.device.type == "cuda"
 
@@ -925,6 +927,15 @@ class ImpalaActorWorker:
                 ms = main_sides[i]
                 r_main = float(rews_np[i, ms])
                 is_done = bool(dones_np[i])
+                # Exploiter-only 1D CARA draw payoff (-tanh(eta/2)) on non-PSI draws;
+                # Main always has draw_payoff_provider=None and EpisodeOutcome.won stays strictly pure.
+                if (
+                    is_done
+                    and self.draw_payoff_provider is not None
+                    and not from_psi_flags[i]
+                    and (winners[i] is None or int(winners[i]) not in (0, 1))
+                ):
+                    r_main += float(self.draw_payoff_provider())
                 if players[i] == ms:
                     self._env_ep_steps[i] += 1
                     r_total = r_main + self._pending_pre_step_rew[i]

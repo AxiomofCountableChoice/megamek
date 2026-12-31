@@ -110,6 +110,9 @@ def train_stage1_vs_bot(
     exploiter_div_h2_coef: float = 0.0,
     exploiter_div_rff_coef: float = 0.0,
     exploiter_div_anneal_frac: float = 0.65,
+    exploiter_meta_mode: str = "off",
+    exploiter_meta_gamma: float = 0.85,
+    exploiter_meta_ucb_beta: float = 1.5,
 ) -> Dict[str, Any]:
     """
     Purely model-free Pure 1-Pass Macro-Level IMPALA V-Trace vs. stationary opponent
@@ -519,6 +522,9 @@ def train_stage2_league(
     exploiter_div_h2_coef: float = 0.0,
     exploiter_div_rff_coef: float = 0.0,
     exploiter_div_anneal_frac: float = 0.65,
+    exploiter_meta_mode: str = "off",
+    exploiter_meta_gamma: float = 0.85,
+    exploiter_meta_ucb_beta: float = 1.5,
 ) -> Dict[str, Any]:
     """
     Stage 2 Self-Play League entrypoint delegating directly to `NashLeagueCoordinator`.
@@ -610,6 +616,9 @@ def train_stage2_league(
         exploiter_div_h2_coef=exploiter_div_h2_coef,
         exploiter_div_rff_coef=exploiter_div_rff_coef,
         exploiter_div_anneal_frac=exploiter_div_anneal_frac,
+        exploiter_meta_mode=exploiter_meta_mode,
+        exploiter_meta_gamma=exploiter_meta_gamma,
+        exploiter_meta_ucb_beta=exploiter_meta_ucb_beta,
     )
     if tournament_only:
         return coord.run_tournament_checkpoint(

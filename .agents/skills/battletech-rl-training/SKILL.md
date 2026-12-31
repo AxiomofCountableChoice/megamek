@@ -30,8 +30,11 @@ This workspace skill encodes the empirically verified engineering practices and 
   python-rl/venv/bin/python3 python-rl/eval_asymmetric_suite.py \
     --ckpt python-rl/model_objects/rl_d256_ca_b21_best.pt --matches 32 --selfplay-matches 32
   ```
-- **Track B2.3 Tabula Rasa Mobile Foundation + Bitter-Lesson Dual-Diversity Exploiter Runbook (`python-rl/configs/*_b23.toml`):**
-  - Uses coherent mobile `HardTactical` Stage 0 BC (`TMM = 1.01`, `50%` vs `Princess`), tournament-authentic training horizons (`max_rounds = 20, max_rounds_2sheet = 26`, keeping eval strictly at `30 / 45`), pure zero-sum `center_control_weight = 0.0`, and strictly Exploiter-only annealed Dual-Diversity (`exploiter_div_h2_coef = 0.015` Prefix-RN Squared Hellinger + `exploiter_div_rff_coef = 0.003` Full-Graph $R_{180}$-Sym Random-GNN $\Delta z_t$ once-per-gen Cholesky RFF GP Posterior Std, `exploiter_div_anneal_frac = 0.65`, `anchor_prob = 0.35`, plus Gamescape Nuclear Norm $\|\mathbf{A}\|_*$ & Effective Rank telemetry):
+- **Track B2.3b Verified Champion (`fedf4eb8b8`, `rl_d256_ca_b23b_best.pt` = `main_snap_009.pt`, `#1` BT `1243.7 ± 21.8`, `#1` Nash `0.450`, all 5 Rust anchors at `0.000` Nash):**
+  - Strictly unseen `72`-map Rust H2H vs. `B2.1_Best`: **`52.3%`** (`17–14–33`, `64m mixed_heldout`) & **`53.1%`** (`1–0–15` undefeated, `16m 2sheet_heldout`); specialist calibration: `75.0%` `aggressive_swarm`, `62.5%` `hard_tactical` (Bias `+0.04 pp`), `62.5%` `cautious_sniper`, `56.2%` `ruthless_flanker`.
+  - Authoritative live MegaMek `hard4` on strictly unseen official held-out maps (`--mirror-rosters --use-deployment --map-pool full_corpus`, `40/40` completed, `0` orphan JVMs): **`16–0` (`100.0%`, `2.47×` BV, `0.0%` Hold-Fire) UNDEFEATED on unseen `32×17` fair `4/5`**, **`11–5` (`68.8%`) on unseen `16×17` fair `4/5`** → **`84.4%` (`27–5`) combined fair `4/5`** (`+1.9 pp` over B2.1), and **`62.5%` (`5–3`, `1.47×` BV, `+8.0 pp` over B2.1)** beating uncompensated **Veteran `3/4`** on unseen `32×17` (`10/10 HARD_UTILITY`, `10/10 DEFAULT_HARD` across all 40 live games!).
+- **Track B2.3 Tabula Rasa Mobile Foundation + Track B2.3b Population-Orthogonal Dual-Diversity & Pareto Convex-Hull Runbook (`python-rl/configs/*_b23.toml`):**
+  - Uses coherent mobile `HardTactical` Stage 0 BC (`TMM = 1.01`, `50%` vs `Princess`), tournament-authentic training horizons (`max_rounds = 20, max_rounds_2sheet = 26`, keeping eval strictly at `30 / 45`), pure zero-sum `center_control_weight = 0.0`, and strictly Exploiter-only annealed Dual-Diversity (`exploiter_div_h2_coef = 0.015` RL-only Population-Mixture Prefix-RN Squared Hellinger $\log\bar{q}_m = \operatorname{logsumexp}_j(\log w_j + \log q_m^{(j)})$ excluding non-RL bot anchors + `exploiter_div_rff_coef = 0.003` Zero-Mean Centered Full-Graph $R_{180}$-Sym Random-GNN $\Delta z_t$ once-per-gen Cholesky RFF GP Posterior Std, `exploiter_div_anneal_frac = 0.65`, `anchor_prob = 0.35`, Exact Simplex-QP Pareto Convex-Hull Excess $d_{\text{CH}}^+$ graduation/rejection & pruning, Unexploited-Member Nash Focus, plus Gamescape Nuclear Norm $\|\mathbf{A}\|_*$ & Effective Rank telemetry):
   ```bash
   # Stage 0: Coherent Mobile HardTactical BC (2 x 60k = 120k demos, 20/26 rounds)
   python-rl/venv/bin/python3 python-rl/train_bc.py --config python-rl/configs/stage0_bc_b23.toml
@@ -48,6 +51,22 @@ This workspace skill encodes the empirically verified engineering practices and 
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
     --config python-rl/configs/stage2_league_v2_b23.toml \
     --render-dashboard python-rl/model_objects/league_d256_ca_b23/dashboard.html
+  ```
+- **Track B2.4 Full 326-Unit IntroTech 3025/3039 Corpus & 1D CARA Risk Outer-Loop Meta-Controller (`python-rl/configs/*_b24.toml`, `training/meta_utility.py`):**
+  - Expands unit rosters `10.2×` (`--unit-pool full_3025` ~`271` clean armed train units vs. strictly chassis-disjoint `--unit-pool full_3025_heldout` ~`55` unseen chassis variants + 3 unseen Infantry platoons; proportional Quad scaling in `py_bindings.rs`, `team_sizes = "1,2,3,4,5"` adding crisp `1v1` Mek duels), and equips Stage 2 Exploiters with per-role non-stationary 1D RBF GP-UCB (`--exploiter-meta-mode gp_ucb --exploiter-meta-gamma 0.85 --exploiter-meta-ucb-beta 1.5`, 3-point warm-start $\eta \in \{+3.5, 0.0, -0.8\}$ → active GP-UCB at `g >= 4`, breach threshold $p^*(\eta) = \sigma(-\eta)$, `Main` strictly pure `+1/0/-1` `cc_w=0.0`):
+  ```bash
+  # Zero-shot unseen-chassis + unseen-map diagnostics (Rust & live MegaMek)
+  python-rl/venv/bin/python3 python-rl/eval_asymmetric_suite.py \
+    --ckpt python-rl/model_objects/rl_d256_ca_b23b_best.pt --unit-pool full_3025_heldout --matches 32 --selfplay-matches 32
+  python-rl/venv/bin/python3 python-rl/eval_critic_calibration.py \
+    --ckpt python-rl/model_objects/rl_d256_ca_b23b_best.pt --unit-pool full_3025_heldout --map-size mixed_heldout --matches 16 --team-size 5
+
+  # Phase 2 Warm-Start from B2.3b Best: 60u full_3025 Stage 1B -> 120u Stage 2 Meta-Risk League
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
+    --config python-rl/configs/stage1b_sparse_b24.toml
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
+    --config python-rl/configs/stage2_league_v2_b24.toml \
+    --render-dashboard python-rl/model_objects/league_d256_ca_b24/dashboard.html
   ```
 - **Canonical Track B2.1 Phase 2 Tabula Rasa Runbook (RTX 5090, `< 60°C` Thermal Guard):**
   ```bash

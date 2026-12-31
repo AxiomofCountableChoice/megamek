@@ -42,6 +42,11 @@ from training.behavioral_diversity import (
     RFFOccupancyModel,
     RandomHeteroGraphKernel,
 )
+from training.meta_utility import (
+    PURE_MINIMAX,
+    CaraRiskUtility,
+    ExploiterRiskMetaSampler,
+)
 from training.common import (
     compute_annealed_weight,
     enforce_gpu_thermal_guard,
@@ -1069,6 +1074,7 @@ class _RoleTracker:
     last_delta_z: Optional[torch.Tensor] = None
     last_div_h2: float = 0.0
     last_div_rff: float = 0.0
+    active_risk_util: CaraRiskUtility = field(default_factory=lambda: PURE_MINIMAX)
 
 
 class NashLeagueCoordinator:
@@ -1166,6 +1172,9 @@ class NashLeagueCoordinator:
         exploiter_div_rff_coef: float = 0.0,
         exploiter_div_anneal_frac: float = 0.65,
         div_buffer_size: int = 16384,
+        exploiter_meta_mode: str = "off",
+        exploiter_meta_gamma: float = 0.85,
+        exploiter_meta_ucb_beta: float = 1.5,
     ) -> None:
         self.board_paths = list(board_paths)
         self.mech_paths = list(mech_paths)
@@ -1247,6 +1256,11 @@ class NashLeagueCoordinator:
         self.exploiter_div_rff_coef = max(0.0, float(exploiter_div_rff_coef))
         self.exploiter_div_anneal_frac = max(0.0, min(1.0, float(exploiter_div_anneal_frac)))
         self.div_buffer_size = max(512, int(div_buffer_size))
+        self.exploiter_meta_mode = str(exploiter_meta_mode or "off").strip().lower()
+        self.exploiter_meta_gamma = float(exploiter_meta_gamma)
+        self.exploiter_meta_ucb_beta = float(exploiter_meta_ucb_beta)
+        self.meta_samplers: Dict[str, ExploiterRiskMetaSampler] = {}
+        self._resumed_meta_samplers: Dict[str, Dict[str, Any]] = {}
 
         self.graph_kernel: Optional[RandomHeteroGraphKernel] = None
         self.main_occ_buffer: Optional[OccupancyRingBuffer] = None
@@ -1441,6 +1455,35 @@ class NashLeagueCoordinator:
                 asymmetric_prob=self.asymmetric_prob,
                 center_control_weight=self.center_control_weight,
             )
+            # Initialize per-role outer-loop 1D CARA risk meta-sampler (strictly Exploiter-only!)
+            init_risk_util = PURE_MINIMAX
+            if role != "main" and self.exploiter_meta_mode != "off":
+                if role in self._resumed_meta_samplers:
+                    sampler = ExploiterRiskMetaSampler.from_dict(self._resumed_meta_samplers[role])
+                    sampler.mode = self.exploiter_meta_mode
+                    sampler.gamma_meta = self.exploiter_meta_gamma
+                    sampler.beta_ucb = self.exploiter_meta_ucb_beta
+                else:
+                    sampler = ExploiterRiskMetaSampler(
+                        role=role,
+                        mode=self.exploiter_meta_mode,
+                        gamma_meta=self.exploiter_meta_gamma,
+                        beta_ucb=self.exploiter_meta_ucb_beta,
+                        seed=self.seed + 7000 + r_idx * 137,
+                    )
+                self.meta_samplers[role] = sampler
+                if rmeta.get("active_risk_util"):
+                    init_risk_util = CaraRiskUtility.from_dict(rmeta["active_risk_util"])
+                else:
+                    init_risk_util = sampler.sample_next()
+                print(
+                    f"[NashLeague] Outer-loop CARA risk ({role}, mode={self.exploiter_meta_mode}): "
+                    f"gen={int(rmeta.get('gen_idx', 1))} -> {init_risk_util.label} "
+                    f"(eta={init_risk_util.eta:+.2f}, draw={init_risk_util.draw_payoff:+.3f}, "
+                    f"p*={init_risk_util.breach_threshold:.1%}, src={init_risk_util.source})",
+                    flush=True,
+                )
+
             worker = ImpalaActorWorker(
                 worker_id=r_idx,
                 role_name=role,
@@ -1451,6 +1494,7 @@ class NashLeagueCoordinator:
                 two_player=True,
                 opponent_selector=self._make_opponent_selector(role),
                 shaping_provider=self._make_shaping_provider(role),
+                draw_payoff_provider=self._make_draw_payoff_provider(role),
                 opp_agent_template=main_agent,
                 snapshot_cache=self.snapshot_cache,
                 device=device,
@@ -1470,6 +1514,7 @@ class NashLeagueCoordinator:
                 ),
                 peak_rolling_wr=float(rmeta.get("peak_rolling_wr", 0.0)),
                 div_synced_gen=int(rmeta.get("div_synced_gen", 0)),
+                active_risk_util=init_risk_util,
             )
 
         # Restore persisted RFF occupancy buffers & stationary Exploiter diversity snapshots if resuming
@@ -1618,6 +1663,17 @@ class NashLeagueCoordinator:
                 return self._role_shaping.get(role, (self.bv_weight_init, self.kill_weight_init))
         return _provide
 
+    def _make_draw_payoff_provider(self, role: str):
+        if role == "main" or self.exploiter_meta_mode == "off":
+            return None
+
+        def _provide() -> float:
+            with self._shaping_lock:
+                tr = self.trackers.get(role)
+                return float(tr.active_risk_util.draw_payoff) if tr is not None else 0.0
+
+        return _provide
+
     def _set_role_shaping(self, role: str, bv_w: float, kill_w: float) -> None:
         with self._shaping_lock:
             self._role_shaping[role] = (float(bv_w), float(kill_w))
@@ -1752,6 +1808,7 @@ class NashLeagueCoordinator:
                     "peak_rolling_wr": tr.peak_rolling_wr,
                     "rolling_scores": list(tr.rolling_scores),
                     "div_synced_gen": tr.div_synced_gen,
+                    "active_risk_util": tr.active_risk_util.to_dict(),
                 }
             state = {
                 "anchor_name": self.league.anchor_name,
@@ -1761,6 +1818,7 @@ class NashLeagueCoordinator:
                 "eval_payoff": self.eval_payoff.to_dict(),
                 "prev_pfsp_dist": {k: round(float(v), 5) for k, v in self._prev_pfsp_dist.items()},
                 "roles": merged_roles,
+                "meta_samplers": {r: s.to_dict() for r, s in self.meta_samplers.items()},
                 "members": [
                     {
                         "name": m.name,
@@ -1802,6 +1860,7 @@ class NashLeagueCoordinator:
         data = json.loads(path.read_text(encoding="utf-8"))
         self._main_snap_counter = int(data.get("main_snap_counter", 0))
         self._resumed_role_meta = dict(data.get("roles") or {})
+        self._resumed_meta_samplers = dict(data.get("meta_samplers") or {})
         self._prev_pfsp_dist = {str(k): float(v) for k, v in (data.get("prev_pfsp_dist") or {}).items()}
         self.league.payoff = PayoffMatrix.from_dict(data.get("payoff") or {})
         self.league.payoff.online_decay = self.online_payoff_decay
@@ -2163,6 +2222,9 @@ class NashLeagueCoordinator:
             for m in self.league.members:
                 if m.name in det_nash_w:
                     m.nash_weight = det_nash_w[m.name]
+                    if not m.is_rust_bot and m.kind != "main_snap":
+                        for sampler in self.meta_samplers.values():
+                            sampler.update_stationary_nash_bonus(m.name, m.nash_weight)
 
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
@@ -2469,6 +2531,19 @@ class NashLeagueCoordinator:
             nash_w, _ = self.league.payoff.compute_pool_nash(pool_names, iterations=2000)
             expl, hardest = self.league.payoff.main_exploitability("main", [m.name for m in self.league.members])
 
+        cur_util = tr.active_risk_util
+        meta_fitness = 0.0
+        sampler = self.meta_samplers.get(role)
+        if sampler is not None:
+            meta_fitness = sampler.record_generation_outcome(
+                gen_id=tr.gen_idx,
+                util=cur_util,
+                rolling_wr=rolling_wr,
+                pareto_excess=pareto_excess,
+                rejected=reject_dominated,
+                snap_name=None if reject_dominated else snap_name,
+            )
+
         event = {
             "event": "exploiter_rejected" if reject_dominated else "exploiter_graduation",
             "role": role,
@@ -2480,6 +2555,12 @@ class NashLeagueCoordinator:
             "rolling_wr": round(rolling_wr, 4),
             "peak_rolling_wr": round(tr.peak_rolling_wr, 4),
             "pareto_hull_excess": round(pareto_excess, 4),
+            "risk_eta": round(float(cur_util.eta), 4),
+            "risk_draw_payoff": round(float(cur_util.draw_payoff), 4),
+            "risk_breach_p": round(float(cur_util.breach_threshold), 4),
+            "risk_label": str(cur_util.label),
+            "risk_source": str(cur_util.source),
+            "meta_fitness": round(float(meta_fitness), 4),
             "threshold": thresh,
             "pool_size": len(self.league.members),
             "main_elo": round(self.league.main_elo, 1),
@@ -2489,10 +2570,15 @@ class NashLeagueCoordinator:
             "elapsed_s": round(time.perf_counter() - t_start, 1),
         }
         self._append_history_event(event)
+        risk_tag = (
+            f" | CARA {cur_util.label}(eta={cur_util.eta:+.2f}, p*={cur_util.breach_threshold:.1%}, fit={meta_fitness:.3f})"
+            if sampler is not None
+            else ""
+        )
         if reject_dominated:
             print(
                 f"  --- [{role.upper()} REJECTED (Pareto-dominated) g{tr.gen_idx:02d}] "
-                f"upd={tr.gen_updates} rollWR={rolling_wr:.1%} dCH+={pareto_excess:.3f} < 0.025 | "
+                f"upd={tr.gen_updates} rollWR={rolling_wr:.1%} dCH+={pareto_excess:.3f} < 0.025{risk_tag} | "
                 f"resetting cleanly (pool={len(self.league.members)}) ---",
                 flush=True,
             )
@@ -2501,7 +2587,7 @@ class NashLeagueCoordinator:
             print(
                 f"  *** [{role.upper()} GRADUATED -> {snap_name}] trigger={trigger} "
                 f"upd={tr.gen_updates} rollWR={rolling_wr:.1%} (peak={tr.peak_rolling_wr:.1%}) "
-                f"dCH+={pareto_excess:.3f} | pool={len(self.league.members)} MainElo={self.league.main_elo:.1f} ***",
+                f"dCH+={pareto_excess:.3f}{risk_tag} | pool={len(self.league.members)} MainElo={self.league.main_elo:.1f} ***",
                 flush=True,
             )
             # Record graduated Exploiter's final occupancy into LeagueOccupancyBuffer before reset
@@ -2517,6 +2603,16 @@ class NashLeagueCoordinator:
         tr.gen_start_main_upd = main_upd
         tr.rolling_scores.clear()
         tr.peak_rolling_wr = 0.0
+        if sampler is not None:
+            next_util = sampler.sample_next()
+            with self._shaping_lock:
+                tr.active_risk_util = next_util
+            print(
+                f"  [OuterLoop {role.upper()} -> Gen {tr.gen_idx:02d}] "
+                f"{next_util.label} (eta={next_util.eta:+.2f}, draw={next_util.draw_payoff:+.3f}, "
+                f"p*={next_util.breach_threshold:.1%}, src={next_util.source})",
+                flush=True,
+            )
         tr.engine.reset_weights(
             self.exploiter_prior_sd,
             lr=self.exploiter_lr,

@@ -39,6 +39,7 @@ class EnvConfig:
     preset: str = "combined_arms"
     map_size: str = "mixed"
     map_pool: str = "full_plus_random"
+    unit_pool: str = "core32"
     stitch_prob: float = 0.5
     team_size: int = 4
     team_sizes: Optional[str] = "2,3,4,5"
@@ -149,6 +150,9 @@ class LeagueConfig:
     exploiter_div_h2_coef: float = 0.0
     exploiter_div_rff_coef: float = 0.0
     exploiter_div_anneal_frac: float = 0.65
+    exploiter_meta_mode: str = "off"
+    exploiter_meta_gamma: float = 0.85
+    exploiter_meta_ucb_beta: float = 1.5
     online_payoff_decay: float = 0.98
     eval_every: int = 20
     eval_matches: int = 96
@@ -214,10 +218,12 @@ class TrainingConfig:
             f"gamma={self.vtrace.gamma} lam={self.vtrace.trace_lambda} "
             f"clips=({self.vtrace.clip_rho_threshold},{self.vtrace.clip_c_threshold}) | "
             f"lr={self.optim.lr} crit_mult={self.optim.critic_lr_mult} kl={self.vtrace.kl_coef} | "
-            f"maps={self.env.map_pool}/{self.env.map_size}(stitch={self.env.stitch_prob}) | "
+            f"maps={self.env.map_pool}/{self.env.map_size}(stitch={self.env.stitch_prob}) "
+            f"units={self.env.unit_pool} | "
             f"rnds={self.env.max_rounds}/{self.env.max_rounds_2sheet or max(self.env.max_rounds, 45)} "
             f"asym={self.env.asymmetric_prob:.2f} cc_w={self.env.center_control_weight:.2f} | "
-            f"div=({self.league.exploiter_div_h2_coef:.3f},{self.league.exploiter_div_rff_coef:.4f}) | "
+            f"div=({self.league.exploiter_div_h2_coef:.3f},{self.league.exploiter_div_rff_coef:.4f}) "
+            f"meta={self.league.exploiter_meta_mode}(g={self.league.exploiter_meta_gamma:.2f},b={self.league.exploiter_meta_ucb_beta:.1f}) | "
             f"max_gpu={self.thermal.max_gpu_temp}C"
         )
 

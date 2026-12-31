@@ -38,6 +38,7 @@ def load_league_artifacts(
 
     eval_events: List[Dict[str, Any]] = []
     grad_events: List[Dict[str, Any]] = []
+    exp_events: List[Dict[str, Any]] = []
     if hist_path.is_file():
         for line in hist_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
@@ -56,6 +57,9 @@ def load_league_artifacts(
                     eval_events.append(ev)
             elif kind == "exploiter_graduation":
                 grad_events.append(ev)
+                exp_events.append(ev)
+            elif kind == "exploiter_rejected":
+                exp_events.append(ev)
 
     gauntlet: Optional[Dict[str, Any]] = None
     if gauntlet_json is not None and gauntlet_json.is_file():
@@ -65,6 +69,7 @@ def load_league_artifacts(
         "state": state,
         "eval_events": eval_events,
         "grad_events": grad_events,
+        "exp_events": exp_events,
         "gauntlet": gauntlet,
     }
 
@@ -164,6 +169,14 @@ def build_dashboard_html(
         </div>
         <div id="chart-wr" class="w-full overflow-x-auto"></div>
       </div>
+
+      <div id="meta-risk-card" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 min-w-0 hidden">
+        <div>
+          <h2 class="text-sm font-semibold text-[var(--foreground)]">Outer-Loop 1D CARA Risk Meta-Trajectory (Exploiter-Only)</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">Non-stationary 1D RBF GP-UCB adapting draw contempt &eta; &in; [&minus;1.0, +3.5] (breach threshold p* = &sigma;(&minus;&eta;)) strictly on pure zero-sum Gamescape fitness</p>
+        </div>
+        <div id="meta-risk-table" class="w-full overflow-x-auto"></div>
+      </div>
     </section>
 
     <!-- Panel 2: Tactical Telemetry & EWMA Bias-Variance -->
@@ -246,6 +259,7 @@ def build_dashboard_html(
     );
     const detSeriesEvals = fullTournEvals.length ? fullTournEvals : evals;
     const grads = DATA.grad_events || [];
+    const expEvents = DATA.exp_events || grads;
     const gauntlet = DATA.gauntlet || null;
 
     let showOnlineElo = false;
@@ -539,9 +553,50 @@ def build_dashboard_html(
           grads.slice(-6).map(g => `
             <div class="flex items-center justify-between gap-2 text-[var(--muted-foreground)]">
               <span class="font-mono text-[var(--foreground)] truncate">${{esc(g.snapshot_name)}}</span>
-              <span class="shrink-0">u${{g.main_update}} &middot; ${{esc(g.trigger)}} &middot; WR ${{fmtPct(g.rolling_wr, 0)}}</span>
+              <span class="shrink-0">u${{g.main_update}} &middot; ${{esc(g.trigger)}} &middot; WR ${{fmtPct(g.rolling_wr, 0)}}${{g.risk_label ? ` &middot; &eta;=${{fmtNum(g.risk_eta, 1)}}` : ""}}</span>
             </div>
           `).join("");
+      }}
+
+      // Outer-Loop 1D CARA Risk Meta-Trajectory table (if meta-samplers or risk_eta events present)
+      const metaCard = document.getElementById("meta-risk-card");
+      const metaTbl = document.getElementById("meta-risk-table");
+      const riskRows = expEvents.filter(e => e.risk_eta !== undefined);
+      const hasMeta = (state.meta_samplers && Object.keys(state.meta_samplers).length > 0) || riskRows.length > 0;
+      if (metaCard && metaTbl && hasMeta) {{
+        metaCard.classList.remove("hidden");
+        const activeLines = Object.entries(state.roles || {{}})
+          .filter(([r, info]) => r !== "main" && info && info.active_risk_util)
+          .map(([r, info]) => {{
+            const u = info.active_risk_util;
+            return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--secondary)] text-xs font-mono">${{esc(r)}} g${{info.gen_idx}}: ${{esc(u.label)}} (&eta;=${{fmtNum(u.eta, 2)}}, p*=${{fmtPct(u.breach_threshold, 1)}}, ${{esc(u.source)}})</span>`;
+          }}).join(" ");
+        let h = activeLines ? `<div class="flex flex-wrap gap-2 mb-2">${{activeLines}}</div>` : "";
+        if (!riskRows.length) {{
+          h += `<div class="text-xs text-[var(--muted-foreground)]">Awaiting first Exploiter generation completion...</div>`;
+        }} else {{
+          h += `<table class="w-full text-xs border-collapse"><thead><tr class="border-b border-[var(--border)] text-left text-[var(--muted-foreground)]">
+            <th class="py-1.5 pr-3">Role / Gen</th><th class="py-1.5 pr-3">Label (Src)</th><th class="py-1.5 pr-3">&eta; / Draw</th>
+            <th class="py-1.5 pr-3">p*</th><th class="py-1.5 pr-3">rollWR</th><th class="py-1.5 pr-3">dCH+</th>
+            <th class="py-1.5 pr-3">Fit</th><th class="py-1.5">Outcome</th></tr></thead><tbody>`;
+          for (const e of riskRows) {{
+            const rej = e.event === "exploiter_rejected";
+            const badge = rej
+              ? `<span class="px-1.5 py-0.5 rounded text-[10px] bg-red-500/20 text-red-400">REJECTED</span>`
+              : `<span class="px-1.5 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-400">${{esc(e.snapshot_name || "GRAD")}}</span>`;
+            h += `<tr class="border-b border-[var(--border)]/50 font-mono">
+              <td class="py-1.5 pr-3">${{esc(e.role)}} g${{e.generation}} (u${{e.main_update}})</td>
+              <td class="py-1.5 pr-3">${{esc(e.risk_label || "")}} <span class="text-[var(--muted-foreground)]">(${{esc(e.risk_source || "")}})</span></td>
+              <td class="py-1.5 pr-3">${{fmtNum(e.risk_eta, 2)}} / ${{fmtNum(e.risk_draw_payoff, 2)}}</td>
+              <td class="py-1.5 pr-3">${{fmtPct(e.risk_breach_p, 1)}}</td>
+              <td class="py-1.5 pr-3">${{fmtPct(e.rolling_wr, 1)}}</td>
+              <td class="py-1.5 pr-3">${{fmtNum(e.pareto_hull_excess, 3)}}</td>
+              <td class="py-1.5 pr-3">${{fmtNum(e.meta_fitness, 3)}}</td>
+              <td class="py-1.5">${{badge}}</td></tr>`;
+          }}
+          h += `</tbody></table>`;
+        }}
+        metaTbl.innerHTML = h;
       }}
 
       // 3. Held-out Rust WR chart

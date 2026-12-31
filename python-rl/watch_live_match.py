@@ -82,7 +82,9 @@ def main() -> None:
         help="Path to trained MegaMekAgent checkpoint (.pt)",
     )
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
-    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "2sheet_heldout", "mixed"], default="1sheet", help="Board pool size (1sheet=16x17, 2sheet=32x17, 2sheet_heldout=unseen 32x17)")
+    parser.add_argument("--map-size", choices=["1sheet", "2sheet", "1sheet_heldout", "2sheet_heldout", "mixed", "mixed_heldout"], default="1sheet", help="Board pool size (1sheet=16x17, 2sheet=32x17, *_heldout=unseen)")
+    parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="full_corpus", help="Official map corpus pool")
+    parser.add_argument("--unit-pool", choices=["core32", "full_3025", "full_3025_heldout", "full_3025_all"], default="core32", help="Unit roster pool (core32, full_3025, or strictly unseen full_3025_heldout)")
     parser.add_argument("--mirror-rosters", action="store_true", help="Use identical forces on both sides")
     parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4, 5, 6], default=5)
     parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
@@ -165,7 +167,9 @@ def main() -> None:
         start_match=args.match_idx,
         use_deployment=args.use_deployment,
         map_size=args.map_size,
+        map_pool=args.map_pool,
         mirror_rosters=args.mirror_rosters,
+        unit_pool=args.unit_pool,
     )
     spec = sched[0]
     p1_names = [Path(p).stem for p in spec.p1_mechs]

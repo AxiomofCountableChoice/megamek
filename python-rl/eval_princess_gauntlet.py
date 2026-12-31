@@ -1147,6 +1147,7 @@ def main() -> None:
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
     parser.add_argument("--map-size", choices=["1sheet", "1sheet_heldout", "2sheet", "2sheet_heldout", "mixed", "mixed_heldout"], default="1sheet", help="Board pool size: 1sheet, 1sheet_heldout (60 unseen 16x17), 2sheet, 2sheet_heldout (12 unseen 32x17), mixed, or mixed_heldout (72 unseen)")
     parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="full_corpus", help="Map corpus pool for official/heldout evaluation (default: full_corpus -> 60 16x17 + 12 32x17 heldout)")
+    parser.add_argument("--unit-pool", choices=["core32", "full_3025", "full_3025_heldout", "full_3025_all"], default="core32", help="Unit roster pool (core32, full_3025, or strictly unseen full_3025_heldout)")
     parser.add_argument("--mirror-rosters", action="store_true", help="Pit identical forces (Team 1 == Team 2) in every match for zero-BV-skew pure skill measurement")
     parser.add_argument("--team-size", type=int, choices=[1, 2, 3, 4, 5, 6], default=4)
     parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
@@ -1225,6 +1226,7 @@ def main() -> None:
         map_size=args.map_size,
         map_pool=args.map_pool,
         mirror_rosters=args.mirror_rosters,
+        unit_pool=args.unit_pool,
     )
     if args.princess_suite == "hard4":
         prof_desc = "HARD(4)"
@@ -1237,7 +1239,7 @@ def main() -> None:
     print(
         f"=== Live MegaMek Princess Gauntlet ({args.team_size}v{args.team_size}, {args.matches} matches "
         f"[idx {args.start_match}..{args.start_match + args.matches - 1}], princess={prof_desc}, preset={args.preset}, "
-        f"map={args.map_size}, mirror={args.mirror_rosters}, workers={args.workers}, device={device}, det={deterministic}, beam={args.beam_width}, "
+        f"map={args.map_size}, units={args.unit_pool}, mirror={args.mirror_rosters}, workers={args.workers}, device={device}, det={deterministic}, beam={args.beam_width}, "
         f"max_rounds={args.max_rounds}, verify_parity={args.verify_parity}) ===",
         flush=True,
     )

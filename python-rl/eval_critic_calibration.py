@@ -237,6 +237,7 @@ def main() -> None:
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="combined_arms")
     parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout", "mixed_heldout"], default="mixed_heldout")
     parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="full_plus_random")
+    parser.add_argument("--unit-pool", choices=["core32", "full_3025", "full_3025_heldout", "full_3025_all"], default="core32")
     parser.add_argument("--stitch-prob", type=float, default=0.0)
     parser.add_argument("--matches", type=int, default=32, help="Matches per archetype profile")
     parser.add_argument("--team-size", type=int, default=5)
@@ -261,7 +262,7 @@ def main() -> None:
 
     device = resolve_device(args.device)
     board_paths, mech_paths = default_training_assets(
-        args.preset, map_size=args.map_size, map_pool=args.map_pool
+        args.preset, map_size=args.map_size, map_pool=args.map_pool, unit_pool=args.unit_pool
     )
     team_sizes = parse_team_sizes(args.team_sizes)
     agent, _ = load_checkpoint(args.ckpt, device)
@@ -270,7 +271,7 @@ def main() -> None:
     t0 = time.perf_counter()
     print(
         f"Critic Calibration | ckpt={args.ckpt.name} | device={device} | "
-        f"map={args.map_pool}/{args.map_size} ({len(board_paths)} boards) | "
+        f"units={args.unit_pool}({len(mech_paths)}) | map={args.map_pool}/{args.map_size} ({len(board_paths)} boards) | "
         f"team={team_sizes or args.team_size} | matches/profile={args.matches}",
         flush=True,
     )

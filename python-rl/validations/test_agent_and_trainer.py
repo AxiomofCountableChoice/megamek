@@ -3259,6 +3259,250 @@ def test_b23b_rl_only_diversity_mixture_excludes_anchors(fast_assets, tmp_path: 
             tr.backend.close()
 
 
+def test_b24_full_3025_unit_corpus_strict_chassis_disjoint_and_rust_rollout():
+    """
+    Verify Track B2.4 `discover_clean_unit_corpus()` and `default_training_assets(unit_pool=...)`:
+      - Discovers >= 320 clean armed IntroTech 3025/3039 units (`~271` train, `~55` heldout).
+      - Strictly 0% path overlap between train & heldout AND 0% Mek/Vehicle chassis-family
+        overlap between train (including all core32 chassis families) and heldout.
+      - Every unit in both splits passes `rust_sim.inspect_clean_unit` as clean & armed (`bv > 0`).
+      - Both `full_3025` and `full_3025_heldout` run multi-scale (`1,2,3,4,5`) + 6-archetype
+        asymmetric `VecBattleTechEnv` rollouts AND dynamic `build_match_schedule` cleanly!
+    """
+    import rust_sim  # type: ignore
+    from training.backends import build_match_schedule
+    from training.common import default_training_assets, discover_clean_unit_corpus
+
+    corpus = discover_clean_unit_corpus()
+    train_u = corpus["train"]
+    held_u = corpus["heldout"]
+    all_u = corpus["all"]
+    meta = corpus["meta"]
+
+    assert len(all_u) >= 320, f"Expected >= 320 clean armed 3025/3039 units, got {len(all_u)}"
+    assert len(train_u) >= 250, f"Expected >= 250 train units, got {len(train_u)}"
+    assert len(held_u) >= 45, f"Expected >= 45 heldout units, got {len(held_u)}"
+    assert set(train_u).isdisjoint(set(held_u)), "Train and heldout unit sets must be disjoint"
+
+    # Verify 0% Mek/Vehicle chassis-family overlap AND clean armed status
+    train_fams = set()
+    held_fams = set()
+    held_classes = set()
+    for p in train_u:
+        m = meta[p]
+        assert m["bv"] > 0 and m["num_weapons"] > 0
+        if m["class_tag"] != "infantry":
+            cat = "mek" if m["class_tag"] in ("biped_mek", "quad_mek") else m["class_tag"]
+            train_fams.add((cat, m["chassis"].strip().lower()))
+    for p in held_u:
+        m = meta[p]
+        assert m["bv"] > 0 and m["num_weapons"] > 0
+        held_classes.add(m["class_tag"])
+        if m["class_tag"] != "infantry":
+            cat = "mek" if m["class_tag"] in ("biped_mek", "quad_mek") else m["class_tag"]
+            held_fams.add((cat, m["chassis"].strip().lower()))
+
+    assert train_fams.isdisjoint(held_fams), f"Chassis leak: {train_fams & held_fams}"
+    assert {"biped_mek", "tracked_veh", "wheeled_veh", "hover_veh", "infantry"}.issubset(held_classes)
+
+    # Verify core32 units are strictly inside train
+    _, core32_u = default_training_assets("combined_arms", map_size="1sheet", unit_pool="core32")
+    train_resolved = {str(Path(p).resolve()) for p in train_u}
+    for cp in core32_u:
+        assert str(Path(cp).resolve()) in train_resolved
+
+    # Run Rust rollouts on both full_3025 and full_3025_heldout (including 1v1..5v5 + asymmetric)
+    boards, train_mechs = default_training_assets("combined_arms", map_size="1sheet", unit_pool="full_3025")
+    _, held_mechs = default_training_assets("combined_arms", map_size="1sheet", unit_pool="full_3025_heldout")
+    for label, ulist in (("full_3025", train_mechs), ("full_3025_heldout", held_mechs)):
+        vec = rust_sim.VecBattleTechEnv(
+            6, boards[:3], ulist, team_size=4, team_sizes=[1, 2, 3, 4, 5],
+            seed=2401, max_rounds=10, use_deployment=True, force_mix="combined_arms",
+            skill_diversity=True, paired_mirror=True, asymmetric_prob=0.5,
+        )
+        obs = vec.reset_all()
+        assert len(obs) == 6, f"Reset failed for {label}"
+        for _ in range(15):
+            paths = vec.bot_action_paths(0.05, "hard_tactical")
+            obs, _rews, _dones, _w = vec.step_batch(paths)
+            assert len(obs) == 6
+
+    # Verify dynamic build_match_schedule on full_3025_heldout
+    sched = build_match_schedule(
+        4, team_size=5, preset="combined_arms", map_size="2sheet_heldout",
+        map_pool="full_corpus", unit_pool="full_3025_heldout",
+    )
+    assert len(sched) == 4
+    held_resolved = {str(Path(p).resolve()) for p in held_u}
+    for spec in sched:
+        assert len(spec.p1_mechs) == 5 and len(spec.p2_mechs) == 5
+        assert all(str(Path(p).resolve()) in held_resolved for p in spec.p1_mechs + spec.p2_mechs)
+
+
+def test_b24_cara_risk_invariants_and_nonstationary_1d_gp_ucb():
+    """
+    Verify Track B2.4 100% domain-agnostic 1D CARA Risk Attitude & Non-Stationary 1D RBF GP-UCB:
+      - Exact identity: draw_payoff == -tanh(eta / 2) and breach_threshold == 1 / (1 + exp(eta)),
+        so 2*p* - 1 == draw_payoff identically for all eta in [-1.0, +3.5].
+      - PURE_MINIMAX reproduces exact (+1, 0, -1).
+      - 3-point warm-start spans (Breacher +3.5, PureMinimax 0.0, FortressCounter -0.8).
+      - Non-stationary 1D GP-UCB shifts posterior mean toward high-fitness Breacher, then
+        forgets stale outcomes (gamma_meta=0.85) and flips to FortressCounter when Main shifts!
+      - Retroactive stationary Nash bonus idempotently updates fitness and survives JSON round-trip.
+    """
+    import math
+    from training.meta_utility import (
+        PURE_MINIMAX,
+        CaraRiskUtility,
+        ExploiterRiskMetaSampler,
+    )
+
+    assert PURE_MINIMAX.terminal_payoff(True) == 1.0
+    assert PURE_MINIMAX.terminal_payoff(None) == 0.0
+    assert PURE_MINIMAX.terminal_payoff(False) == -1.0
+    assert abs(PURE_MINIMAX.breach_threshold - 0.5) < 1e-12
+
+    for eta in (-1.0, -0.8, 0.0, 1.5, 2.5, 3.5):
+        u = CaraRiskUtility(eta=eta)
+        assert abs(u.draw_payoff - (-math.tanh(0.5 * eta))) < 1e-12
+        assert abs((2.0 * u.breach_threshold - 1.0) - u.draw_payoff) < 1e-12
+        assert u.terminal_payoff(True) > u.terminal_payoff(None) > u.terminal_payoff(False)
+
+    sampler = ExploiterRiskMetaSampler(
+        role="main_exploiter", mode="gp_ucb", gamma_meta=0.85, beta_ucb=1.0,
+        minimax_anchor_prob=0.0, uniform_floor_prob=0.0, seed=42,
+    )
+    # 3-point warm-start
+    w1, w2, w3 = sampler.sample_next(), sampler.sample_next(), sampler.sample_next()
+    assert abs(w1.eta - 3.5) < 1e-6 and abs(w2.eta - 0.0) < 1e-6 and abs(w3.eta - (-0.8)) < 1e-6
+
+    # Phase A: Breacher crushes camping Main, others fail -> GP-UCB picks high eta (> 2.0)
+    sampler.record_generation_outcome(1, w1, rolling_wr=0.85, pareto_excess=0.10, rejected=False, snap_name="me_gen01")
+    sampler.record_generation_outcome(2, w2, rolling_wr=0.25, pareto_excess=0.00, rejected=True, snap_name=None)
+    sampler.record_generation_outcome(3, w3, rolling_wr=0.20, pareto_excess=0.00, rejected=True, snap_name=None)
+    w4 = sampler.sample_next()
+    assert w4.source == "gp_ucb" and w4.eta > 2.0, f"Expected GP-UCB to target high eta, got {w4}"
+
+    # Retroactive stationary Nash bonus updates me_gen01 idempotently
+    f_before = sampler.history[0]["fitness"]
+    assert sampler.update_stationary_nash_bonus("me_gen01", 0.40) is True
+    f_after = sampler.history[0]["fitness"]
+    assert f_after > f_before
+    assert sampler.update_stationary_nash_bonus("me_gen01", 0.40) is True
+    assert sampler.history[0]["fitness"] == f_after  # idempotent!
+
+    # Phase B (Non-Stationarity): Main adapts -> Breacher now fails, FortressCounter wins!
+    for g in range(4, 12):
+        sampler.record_generation_outcome(g, CaraRiskUtility(eta=3.5), rolling_wr=0.15, pareto_excess=0.0, rejected=True)
+        sampler.record_generation_outcome(g + 10, CaraRiskUtility(eta=-0.8), rolling_wr=0.88, pareto_excess=0.10, rejected=False)
+    mu_hi, _ = sampler.gp_posterior([3.5])
+    mu_lo, _ = sampler.gp_posterior([-0.8])
+    assert mu_lo[0] > mu_hi[0] + 0.25, f"Discounted GP failed to adapt: mu_lo={mu_lo[0]:.3f}, mu_hi={mu_hi[0]:.3f}"
+    w_next = sampler.sample_next()
+    assert w_next.eta < 0.0, f"Expected GP-UCB to shift to risk-averse eta < 0, got {w_next}"
+
+    # Full JSON persistence round-trip
+    restored = ExploiterRiskMetaSampler.from_dict(sampler.to_dict())
+    assert restored.mode == sampler.mode and len(restored.history) == len(sampler.history)
+    assert restored.history[0]["fitness"] == sampler.history[0]["fitness"]
+
+
+def test_b24_league_outer_loop_meta_risk_smoke_and_resume(fast_assets, tmp_path: Path):
+    """
+    End-to-end 3-role `NashLeagueCoordinator(..., exploiter_meta_mode='gp_ucb')` smoke test:
+      - Verifies `Main` worker has `draw_payoff_provider is None` (100% pure zero-sum).
+      - Verifies both Exploiters initialize at Gen-1 `Breacher (eta=+3.5)`, advance to Gen-2
+        `PureMinimax (eta=0.0)` upon graduation, log `risk_eta`/`meta_fitness` to
+        `league_history.jsonl`, persist `meta_samplers` in `league_state.json`, resume cleanly,
+        and render the HTML dashboard with the Outer-Loop CARA Risk trajectory table!
+    """
+    import copy
+    import json
+    from render_league_dashboard import render_league_dashboard
+    from training.league import NashLeagueCoordinator
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2420)
+    ag = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    lg_dir = tmp_path / "lg_b24"
+    dash_path = tmp_path / "b24_dash.html"
+
+    coord = NashLeagueCoordinator(
+        main_agent=ag,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        role_weights={"main": 1, "main_exploiter": 1, "league_exploiter": 1},
+        team_size=1,
+        num_envs=2,
+        unroll_length=2,
+        max_lag=0,
+        min_exploiter_updates=1,
+        max_exploiter_updates=1,
+        snapshot_every=2,
+        tournament_matches=0,
+        exploiter_meta_mode="gp_ucb",
+        exploiter_meta_gamma=0.85,
+        exploiter_meta_ucb_beta=1.5,
+        league_dir=lg_dir,
+        dashboard_path=dash_path,
+        max_gpu_temp=0,
+        seed=2420,
+    )
+    assert coord.trackers["main"].worker.draw_payoff_provider is None
+    assert coord.trackers["main_exploiter"].worker.draw_payoff_provider is not None
+    assert coord.trackers["league_exploiter"].worker.draw_payoff_provider is not None
+    assert abs(coord.trackers["main_exploiter"].active_risk_util.eta - 3.5) < 1e-6
+
+    coord.run(total_main_updates=2, eval_every=2, eval_matches=2)
+
+    state = json.loads((lg_dir / "league_state.json").read_text(encoding="utf-8"))
+    assert "meta_samplers" in state
+    assert "main_exploiter" in state["meta_samplers"] and "league_exploiter" in state["meta_samplers"]
+    assert len(state["meta_samplers"]["main_exploiter"]["history"]) >= 1
+    assert abs(state["meta_samplers"]["main_exploiter"]["history"][0]["eta"] - 3.5) < 1e-6
+
+    hist_lines = [
+        json.loads(line)
+        for line in (lg_dir / "league_history.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    exp_evts = [e for e in hist_lines if e.get("event") in ("exploiter_graduation", "exploiter_rejected")]
+    assert len(exp_evts) >= 2 and all("risk_eta" in e and "meta_fitness" in e for e in exp_evts)
+
+    # Render HTML dashboard and verify Outer-Loop CARA panel is embedded
+    render_league_dashboard(lg_dir, dash_path)
+    html_txt = dash_path.read_text(encoding="utf-8")
+    assert "Outer-Loop 1D CARA Risk Meta-Trajectory" in html_txt
+    assert "meta_samplers" in html_txt
+
+    # Resume a fresh coordinator from lg_dir and verify meta_samplers + active_risk_util restored
+    coord2 = NashLeagueCoordinator(
+        main_agent=copy.deepcopy(ag),
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main", "main_exploiter", "league_exploiter"),
+        team_size=1,
+        num_envs=2,
+        unroll_length=2,
+        max_lag=0,
+        exploiter_meta_mode="gp_ucb",
+        league_dir=lg_dir,
+        max_gpu_temp=0,
+        seed=2421,
+    )
+    try:
+        assert len(coord2.meta_samplers["main_exploiter"].history) == len(state["meta_samplers"]["main_exploiter"]["history"])
+        assert abs(coord2.trackers["main_exploiter"].active_risk_util.eta - state["roles"]["main_exploiter"]["active_risk_util"]["eta"]) < 1e-6
+    finally:
+        for tr in coord2.trackers.values():
+            tr.backend.close()
+
+
+
 
 
 

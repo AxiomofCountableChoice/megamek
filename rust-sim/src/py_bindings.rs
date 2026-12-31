@@ -563,9 +563,14 @@ impl VecBattleTechEnv {
             pool[rng.random_int(pool.len() as u32) as usize]
         };
 
+        let quad_pct: u32 = if mek_pool.len() <= 30 {
+            25
+        } else {
+            ((quad_pool.len() * 300) / mek_pool.len().max(1)).clamp(4, 25) as u32
+        };
         let draw_mek_balanced = |rng: &mut FastRng| -> usize {
             if !quad_pool.is_empty() && !biped_pool.is_empty() {
-                if rng.random_int(100) < 25 {
+                if rng.random_int(100) < quad_pct {
                     draw_from(&quad_pool, rng)
                 } else {
                     draw_from(&biped_pool, rng)
@@ -889,9 +894,14 @@ impl VecBattleTechEnv {
         let draw_from = |pool: &[usize], rng: &mut FastRng| -> usize {
             pool[rng.random_int(pool.len() as u32) as usize]
         };
+        let quad_pct_bal: u32 = if mek_pool.len() <= 30 {
+            25
+        } else {
+            ((quad_pool.len() * 300) / mek_pool.len().max(1)).clamp(4, 25) as u32
+        };
         let draw_mek_bal = |rng: &mut FastRng| -> usize {
             if !quad_pool.is_empty() && !biped_pool.is_empty() {
-                if rng.random_int(100) < 25 {
+                if rng.random_int(100) < quad_pct_bal {
                     draw_from(&quad_pool, rng)
                 } else {
                     draw_from(&biped_pool, rng)
@@ -3307,12 +3317,42 @@ fn inspect_clean_board(board_path: &str) -> PyResult<(u16, u16, bool)> {
     Ok((b.width, b.height, b.is_clean_v1))
 }
 
+#[pyfunction]
+fn inspect_clean_unit(unit_path: &str) -> PyResult<(String, String, i32, usize, bool)> {
+    let tpl = load_unit_template(unit_path).map_err(PyValueError::new_err)?;
+    let (class_tag, chassis, num_weapons) = match &tpl {
+        UnitTemplate::Mek(m) => (
+            if m.is_quad { "quad_mek" } else { "biped_mek" },
+            m.chassis.clone(),
+            m.weapons.len(),
+        ),
+        UnitTemplate::Vehicle(v) => {
+            let tag = match v.move_mode {
+                GroundMoveMode::Tracked => "tracked_veh",
+                GroundMoveMode::Wheeled => "wheeled_veh",
+                GroundMoveMode::Hover => "hover_veh",
+                _ => "other_veh",
+            };
+            (tag, v.chassis.clone(), v.weapons.len())
+        }
+        UnitTemplate::Infantry(inf) => (
+            "infantry",
+            inf.chassis.clone(),
+            if inf.is_supported { 1usize } else { 0usize },
+        ),
+    };
+    let bv = tpl.initial_bv();
+    let is_clean_armed = tpl.is_supported() && bv > 0 && num_weapons > 0;
+    Ok((class_tag.to_string(), chassis, bv, num_weapons, is_clean_armed))
+}
+
 #[pymodule]
 pub fn rust_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BattleTechEnv>()?;
     m.add_class::<VecBattleTechEnv>()?;
     m.add_function(wrap_pyfunction!(schema_version, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_clean_board, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_clean_unit, m)?)?;
     m.add_function(wrap_pyfunction!(parse_mtf_json, m)?)?;
     m.add_function(wrap_pyfunction!(parse_unit_json, m)?)?;
     m.add_function(wrap_pyfunction!(parse_board_json, m)?)?;

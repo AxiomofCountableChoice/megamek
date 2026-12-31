@@ -160,6 +160,95 @@ class BatchStepResult:
     from_psi_flags: Optional[List[bool]] = None
 
 
+def _build_dynamic_unit_pool_pairs(
+    mechs: Sequence[str],
+    team_size: int,
+    preset: str,
+    num_pairs: int = 12,
+    seed: int = 202624,
+) -> List[Tuple[List[str], List[str]]]:
+    """Deterministically sample BV2-balanced (`<= 6%`) Combined-Arms lance pairs from any clean unit pool."""
+    import random
+    import rust_sim  # type: ignore
+
+    rng = random.Random(seed + team_size * 97)
+    meks: List[Tuple[str, int]] = []
+    vehs: List[Tuple[str, int]] = []
+    infs: List[Tuple[str, int]] = []
+    all_u: List[Tuple[str, int]] = []
+    for p in mechs:
+        try:
+            ct, _ch, bv, _nw, clean = rust_sim.inspect_clean_unit(str(p))
+            if not clean:
+                continue
+        except Exception:
+            continue
+        item = (str(p), int(bv))
+        all_u.append(item)
+        if ct in ("biped_mek", "quad_mek"):
+            meks.append(item)
+        elif ct == "infantry":
+            infs.append(item)
+        else:
+            vehs.append(item)
+
+    if not all_u:
+        return [([mechs[0]] * team_size, [mechs[min(1, len(mechs) - 1)]] * team_size)]
+
+    def _slot_plan(pair_idx: int) -> Tuple[int, int, int]:
+        if preset != "combined_arms" or team_size <= 1 or not vehs:
+            return (team_size, 0, 0) if meks else (0, team_size, 0)
+        if team_size == 2:
+            return (1, 1, 0) if (pair_idx % 3 != 2) else (2, 0, 0)
+        if team_size == 3:
+            if infs and pair_idx % 2 == 0:
+                return (1, 1, 1)
+            return (2, 1, 0)
+        if team_size == 4:
+            if infs and pair_idx % 2 == 0:
+                return (2, 1, 1)
+            return (2, 2, 0)
+        if team_size == 5:
+            if infs and pair_idx % 3 != 2:
+                return (2, 2, 1)
+            return (3, 2, 0)
+        # 6v6
+        if infs:
+            return (3, 2, 1)
+        return (3, 3, 0)
+
+    def _draw_force(n_m: int, n_v: int, n_i: int) -> Tuple[List[str], int]:
+        chosen: List[Tuple[str, int]] = []
+        used: set[str] = set()
+        for cnt, pool in ((n_m, meks or all_u), (n_v, vehs or all_u), (n_i, infs or all_u)):
+            for _ in range(cnt):
+                cand = rng.choice(pool)
+                for _retry in range(8):
+                    if cand[0] not in used or len(pool) <= cnt:
+                        break
+                    cand = rng.choice(pool)
+                chosen.append(cand)
+                used.add(cand[0])
+        return [c[0] for c in chosen], sum(c[1] for c in chosen)
+
+    pairs: List[Tuple[List[str], List[str]]] = []
+    for k in range(max(4, num_pairs)):
+        n_m, n_v, n_i = _slot_plan(k)
+        a_team, bv_a = _draw_force(n_m, n_v, n_i)
+        best_b, best_rel = a_team, float("inf")
+        denom = max(bv_a, 1)
+        for _ in range(128):
+            b_cand, bv_b = _draw_force(n_m, n_v, n_i)
+            rel = abs(bv_b - bv_a) / denom
+            if rel < best_rel:
+                best_rel = rel
+                best_b = b_cand
+                if best_rel <= 0.05:
+                    break
+        pairs.append((a_team, best_b))
+    return pairs
+
+
 def build_match_schedule(
     num_matches: int,
     team_size: int,
@@ -174,13 +263,18 @@ def build_match_schedule(
     map_size: str = "1sheet",
     map_pool: str = "core10",
     mirror_rosters: bool = False,
+    unit_pool: str = "core32",
 ) -> List[MatchSpec]:
     """Build mirrored, BV-balanced official (`16x17` / `32x17`) board match schedules for `1v1..6v6` (pure-Mech or Combined Arms)."""
-    boards, mechs = default_training_assets(preset, map_size=map_size, map_pool=map_pool)
-    assert len(mechs) >= 2 * team_size, f"Preset '{preset}' needs >= {2 * team_size} units, has {len(mechs)}"
+    boards, mechs = default_training_assets(
+        preset, map_size=map_size, map_pool=map_pool, unit_pool=unit_pool
+    )
+    assert len(mechs) >= 2 * team_size, f"Preset '{preset}' (unit_pool='{unit_pool}') needs >= {2 * team_size} units, has {len(mechs)}"
 
     pairs: List[Tuple[List[str], List[str]]] = []
-    if preset == "combined_arms" and len(mechs) >= 32:
+    if str(unit_pool or "core32").lower() != "core32":
+        pairs = _build_dynamic_unit_pool_pairs(mechs, team_size, preset)
+    elif preset == "combined_arms" and len(mechs) >= 32:
         # Indices: 0..11 Biped, 12..13 Quad (Goliath, Scorpion), 14..25 Vehicles, 26..31 Infantry
         if team_size == 2:
             pairs = [

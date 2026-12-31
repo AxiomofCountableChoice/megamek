@@ -422,6 +422,7 @@ def main() -> None:
     parser.add_argument("--bot-profile", type=str, default="princess_varied")
     parser.add_argument("--map-size", type=str, default="mixed_heldout")
     parser.add_argument("--map-pool", type=str, default="full_corpus")
+    parser.add_argument("--unit-pool", choices=["core32", "full_3025", "full_3025_heldout", "full_3025_all"], default="core32")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--seed", type=int, default=202622)
     parser.add_argument("--out-json", type=Path, default=None)
@@ -430,11 +431,12 @@ def main() -> None:
     torch.set_float32_matmul_precision("high")
     device = resolve_device(args.device)
     board_paths, mech_paths = default_training_assets(
-        "combined_arms", map_size=args.map_size, map_pool=args.map_pool
+        "combined_arms", map_size=args.map_size, map_pool=args.map_pool, unit_pool=args.unit_pool
     )
     board_paths_32, _ = default_training_assets(
-        "combined_arms", map_size="2sheet_heldout", map_pool=args.map_pool
+        "combined_arms", map_size="2sheet_heldout", map_pool=args.map_pool, unit_pool=args.unit_pool
     )
+    print(f"Unit pool: {args.unit_pool} ({len(mech_paths)} units) | Maps: {args.map_pool}/{args.map_size} ({len(board_paths)} boards)", flush=True)
 
     base_res = None
     if args.baseline is not None:

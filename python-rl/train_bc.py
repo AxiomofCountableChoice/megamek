@@ -58,6 +58,7 @@ def main() -> None:
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
     parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout", "mixed_heldout"], default="1sheet", help="Board pool: 1sheet, 2sheet, mixed, or heldout")
     parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="core10", help="Official/procedural map corpus pool")
+    parser.add_argument("--unit-pool", choices=["core32", "full_3025", "full_3025_heldout", "full_3025_all"], default="core32", help="IntroTech 3025/3039 unit roster pool")
     parser.add_argument("--stitch-prob", type=float, default=0.0, help="Probability of on-the-fly horizontal 2-sheet stitching in Rust (mixed/2sheet)")
     parser.add_argument("--asymmetric-prob", type=float, default=0.0, help="Probability of sampling physics-derived 6-archetype asymmetric Combined-Arms matchups")
     parser.add_argument("--center-control-weight", type=float, default=0.0, help="Strictly-terminal zero-sum cumulative center-control tiebreak weight in [0, 1]")
@@ -141,7 +142,7 @@ def main() -> None:
     torch.set_float32_matmul_precision("high")
     device = resolve_device(args.device)
     board_paths, mech_paths = default_training_assets(
-        args.preset, map_size=args.map_size, map_pool=args.map_pool
+        args.preset, map_size=args.map_size, map_pool=args.map_pool, unit_pool=args.unit_pool
     )
     stages = parse_stages(args.hgt_stages)
     team_sizes = parse_team_sizes(args.team_sizes)
@@ -150,7 +151,7 @@ def main() -> None:
     if loaded_cfg is not None:
         print(loaded_cfg.summary_str(), flush=True)
     print(
-        f"train_bc | device={device} | source={args.source} | {ts_desc} | preset={args.preset} | "
+        f"train_bc | device={device} | source={args.source} | {ts_desc} | preset={args.preset} | units={args.unit_pool}({len(mech_paths)}) | "
         f"map={args.map_pool}/{args.map_size} ({len(board_paths)} boards, stitch={args.stitch_prob:.2f}) | "
         f"gamma={args.gamma} | bot={args.bot_profile} | d={args.hidden_dim} K={args.num_latent_queries} stages={stages}",
         flush=True,

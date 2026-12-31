@@ -1,0 +1,114 @@
+name = "stage2_league_v2_b24"
+description = "Track B2.4 Stage 2 AlphaStar League v2 on full_3025 (271 train units, team_sizes=1..5) with 100% Domain-Agnostic 1D CARA Risk Outer-Loop Non-Stationary GP-UCB (eta in [-1.0, +3.5], 3-point warm-start -> active GP-UCB g>=4) + RL-Pop H2 + Zero-Mean RFF + Exact FISTA Pareto dCH+ Gate (Main strictly pure +1/0/-1, cc_w=0.0)."
+
+[model]
+hidden_dim = 256
+num_latent_queries = 48
+hgt_stages = "4,2"
+num_heads = 4
+num_val_queries = 4
+use_move_unit_cross_attn = true
+
+[env]
+backend = "rust"
+preset = "combined_arms"
+map_size = "mixed"
+map_pool = "full_plus_random"
+unit_pool = "full_3025"
+stitch_prob = 0.5
+team_size = 4
+team_sizes = "1,2,3,4,5"
+max_rounds = 20
+max_rounds_2sheet = 26
+use_deployment = true
+force_mix = "combined_arms"
+skill_diversity = true
+paired_mirror_train = true
+bot_profile = "princess_varied"
+psi_prob = 0.0
+asymmetric_prob = 0.50
+center_control_weight = 0.0
+
+[vtrace]
+gamma = 1.0
+trace_lambda = 0.95
+clip_rho_threshold = 1.0
+clip_c_threshold = 1.0
+critic_coef = 1.0
+entropy_coef = 0.0002
+entropy_coef_final = 0.0001
+exploiter_entropy_coef = 0.0005
+kl_coef = 0.010
+exploiter_kl_coef = 0.0005
+ref_ema_alpha = 0.08
+exploiter_ref_ema_alpha = 0.20
+normalize_adv = true
+bv_init = 0.0
+bv_final = 0.0
+kill_init = 0.0
+kill_final = 0.0
+
+[batch]
+unroll_len = 32
+num_envs = 96
+chunks_per_update = 2
+envs_per_step = 2
+batch_size = 128
+accum_chunks = true
+max_lag = 1
+num_actors = 1
+
+[optim]
+lr = 1.0e-4
+exploiter_lr = 1.8e-4
+critic_lr_mult = 2.5
+max_grad_norm = 1.0
+weight_decay = 1.0e-4
+const_lr = false
+critic_warmup_updates = 0
+
+[league]
+stage = "league"
+league_updates = 120
+league_mode = "nash"
+league_roles = "main,main_exploiter,league_exploiter"
+role_weights = "main=3,main_exploiter=2,league_exploiter=2"
+mirror_prob = 0.15
+anchor_prob = 0.35
+exploiter_focus_prob = 0.15
+exploiter_mirror_prob = 0.15
+exploiter_pbrs_warmup_updates = 0
+exploiter_pbrs_bv = 0.0
+exploiter_pbrs_kill = 0.0
+use_archetype_anchors = true
+include_legacy_anchor = false
+snapshot_every = 12
+min_exploiter_updates = 14
+max_exploiter_updates = 24
+rolling_window = 64
+main_exploiter_threshold = 0.55
+league_exploiter_threshold = 0.60
+exploiter_div_h2_coef = 0.015
+exploiter_div_rff_coef = 0.003
+exploiter_div_anneal_frac = 0.65
+exploiter_meta_mode = "gp_ucb"
+exploiter_meta_gamma = 0.85
+exploiter_meta_ucb_beta = 1.5
+online_payoff_decay = 0.98
+eval_every = 20
+eval_matches = 96
+tournament_matches = 32
+crossplay_matches = 32
+tournament_top_k = 5
+eval_5v5 = true
+
+[paths]
+load = "python-rl/model_objects/rl_d256_ca_b24_stage1b_latest.pt"
+exploiter_prior = "python-rl/model_objects/rl_d256_ca_b24_stage1b_latest.pt"
+checkpoint = "python-rl/model_objects/rl_d256_ca_b24_nash.pt"
+league_dir = "python-rl/model_objects/league_d256_ca_b24"
+
+[thermal]
+max_gpu_temp = 54
+device = "auto"
+seed = 2406

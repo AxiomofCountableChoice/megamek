@@ -66,6 +66,7 @@ def main() -> None:
     parser.add_argument("--preset", choices=["fast", "standard", "extended", "combined_arms"], default="extended")
     parser.add_argument("--map-size", choices=["1sheet", "2sheet", "mixed", "1sheet_heldout", "2sheet_heldout", "mixed_heldout"], default="1sheet", help="Board pool: 1sheet, 2sheet, mixed, or heldout")
     parser.add_argument("--map-pool", choices=["core10", "full_corpus", "full_plus_random"], default="core10", help="Official/procedural map corpus pool")
+    parser.add_argument("--unit-pool", choices=["core32", "full_3025", "full_3025_heldout", "full_3025_all"], default="core32", help="IntroTech 3025/3039 unit roster pool")
     parser.add_argument("--stitch-prob", type=float, default=0.0, help="Probability of on-the-fly horizontal 2-sheet stitching in Rust")
     parser.add_argument("--asymmetric-prob", type=float, default=0.0, help="Probability of sampling physics-derived 6-archetype asymmetric Combined-Arms matchups (incl. 2v4..3v6)")
     parser.add_argument("--center-control-weight", type=float, default=0.0, help="Strictly-terminal zero-sum R_180-invariant cumulative center-control tiebreak payoff weight in [0, 1]")
@@ -258,6 +259,24 @@ def main() -> None:
         help="Fraction of max_exploiter_updates over which Exploiter diversity bonuses linearly anneal to 0.0",
     )
     parser.add_argument(
+        "--exploiter-meta-mode",
+        choices=["off", "gp_ucb", "discrete_ucb"],
+        default="off",
+        help="Outer-loop 1D CARA risk-attitude meta-controller mode for Stage 2 Exploiters (Main always pure +1/0/-1)",
+    )
+    parser.add_argument(
+        "--exploiter-meta-gamma",
+        type=float,
+        default=0.85,
+        help="Non-stationary forgetting factor gamma_meta in (0, 1] for outer-loop 1D CARA GP-UCB",
+    )
+    parser.add_argument(
+        "--exploiter-meta-ucb-beta",
+        type=float,
+        default=1.5,
+        help="Exploration coefficient beta_UCB for outer-loop 1D CARA GP-UCB",
+    )
+    parser.add_argument(
         "--online-payoff-decay",
         type=float,
         default=0.98,
@@ -324,7 +343,7 @@ def main() -> None:
     torch.set_float32_matmul_precision("high")
     device = resolve_device(args.device)
     board_paths, mech_paths = default_training_assets(
-        args.preset, map_size=args.map_size, map_pool=args.map_pool
+        args.preset, map_size=args.map_size, map_pool=args.map_pool, unit_pool=args.unit_pool
     )
     stages = parse_stages(args.hgt_stages)
     team_sizes = parse_team_sizes(args.team_sizes)
@@ -361,7 +380,7 @@ def main() -> None:
         print(loaded_cfg.summary_str(), flush=True)
     print(
         f"train_rl | device={device} | backend={args.backend} | max_lag={args.max_lag} | "
-        f"stage={args.stage} | {ts_desc} | preset={args.preset} | map={args.map_pool}/{args.map_size} "
+        f"stage={args.stage} | {ts_desc} | preset={args.preset} | units={args.unit_pool}({len(mech_paths)}) | map={args.map_pool}/{args.map_size} "
         f"({len(board_paths)} boards, stitch={args.stitch_prob:.2f}, asym={args.asymmetric_prob:.2f}, cc_w={args.center_control_weight:.2f}) | "
         f"skill_div={args.skill_diversity} | max_gpu={args.max_gpu_temp}C | bot={args.bot_profile} | "
         f"params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
@@ -555,6 +574,9 @@ def main() -> None:
             exploiter_div_h2_coef=args.exploiter_div_h2_coef,
             exploiter_div_rff_coef=args.exploiter_div_rff_coef,
             exploiter_div_anneal_frac=args.exploiter_div_anneal_frac,
+            exploiter_meta_mode=args.exploiter_meta_mode,
+            exploiter_meta_gamma=args.exploiter_meta_gamma,
+            exploiter_meta_ucb_beta=args.exploiter_meta_ucb_beta,
         )
         print(
             f"Stage 2 League complete: DetElo={res_l['det_main_elo']:.1f}±{1.96 * res_l['det_main_elo_se']:.1f} "
