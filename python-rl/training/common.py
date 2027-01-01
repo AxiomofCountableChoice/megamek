@@ -882,6 +882,8 @@ def evaluate_vs_rust_bot(
     skill_diversity: bool = False,
     paired_mirror: bool = True,
     stitch_prob: float = 0.0,
+    asymmetric_prob: float = 0.0,
+    freeform_bv_prob: float = 0.0,
 ) -> Dict[str, float]:
     """
     Evaluate `agent` against the native Rust tactical heuristic bot over `num_matches`
@@ -906,6 +908,8 @@ def evaluate_vs_rust_bot(
         skill_diversity=bool(skill_diversity),
         paired_mirror=bool(paired_mirror),
         stitch_prob=float(stitch_prob),
+        asymmetric_prob=float(asymmetric_prob),
+        freeform_bv_prob=float(freeform_bv_prob),
     )
     vec.set_bot_profile(bot_profile)
     vec.set_shaping_weights(0.0, 0.0)

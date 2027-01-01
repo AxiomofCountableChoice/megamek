@@ -29,7 +29,8 @@ use crate::combat::{
 use crate::heat::resolve_heat_phase;
 use crate::los::calculate_los;
 use crate::matchup::{
-    sample_asymmetric_lances_with_skills, AsymmetricArchetype, UnitArchetypePools,
+    sample_asymmetric_lances_with_skills, sample_freeform_bv2_lances, AsymmetricArchetype,
+    UnitArchetypePools,
 };
 use crate::movement::{
     compute_deployment_options, compute_legal_moves, compute_legal_moves_for_mode,
@@ -364,6 +365,12 @@ struct EnvWorker {
     cur_from_psi: bool,
     /// Whether the most recently completed episode on the last step originated from `psi_pool`
     last_done_from_psi: bool,
+    /// Deterministic level-setup seed for the currently active episode (`0` if PSI snapshot)
+    cur_pair_seed: u64,
+    /// Deterministic level-setup seed of the most recently completed episode (`0` if none/PSI)
+    last_done_pair_seed: u64,
+    /// Optional PLR-scheduled level-setup seed consumed on the next episode reset
+    next_reset_pair_seed: Option<u64>,
     /// In-memory mid-game PSI snapshot ring buffer `(cur_board, GameState)`
     psi_pool: Vec<(Arc<(Board, String, CachedBoardGraph)>, GameState)>,
     psi_cursor: usize,
@@ -393,6 +400,7 @@ pub struct VecBattleTechEnv {
     stitch_prob: f32,
     asymmetric_prob: f32,
     asymmetric_archetype: Option<AsymmetricArchetype>,
+    freeform_bv_prob: f32,
     base_seed: u64,
     workers: Vec<EnvWorker>,
 }
@@ -417,6 +425,7 @@ struct ResetCfg<'a> {
     stitch_prob: f32,
     asymmetric_prob: f32,
     asymmetric_archetype: Option<AsymmetricArchetype>,
+    freeform_bv_prob: f32,
     base_seed: u64,
 }
 
@@ -997,17 +1006,104 @@ impl VecBattleTechEnv {
     }
 
     #[inline]
-    fn pair_setup_rng(base_seed: u64, worker_idx: usize, ep_gen: usize) -> FastRng {
-        let pair_id = (worker_idx / 2) as u64;
+    fn derive_pair_seed(base_seed: u64, worker_idx: usize, ep_gen: usize, paired_mirror: bool) -> u64 {
+        let slot_id = if paired_mirror {
+            (worker_idx / 2) as u64
+        } else {
+            worker_idx as u64
+        };
         let s = base_seed
-            .wrapping_add(pair_id.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add(slot_id.wrapping_mul(0x9E37_79B9_7F4A_7C15))
             .wrapping_add((ep_gen as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
             ^ 0x94D0_49BB_1331_11EB;
-        FastRng::from_seed(s)
+        if s == 0 { 1 } else { s }
+    }
+
+    /// Deterministically generate `(board, team0, team1, sk0, sk1, bot_personality)` strictly
+    /// from `pair_seed` so any PLR replay of `pair_seed` on any worker recreates the exact level.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn sample_level_from_seed(
+        pair_seed: u64,
+        boards: &[Arc<(Board, String, CachedBoardGraph)>],
+        mechs: &[Arc<(UnitTemplate, String, f32)>],
+        archetype_pools: &UnitArchetypePools,
+        team_sizes: &[usize],
+        bot_profile: BotProfile,
+        force_mix: &str,
+        skill_diversity: bool,
+        stitch_prob: f32,
+        asymmetric_prob: f32,
+        asymmetric_archetype: Option<AsymmetricArchetype>,
+        freeform_bv_prob: f32,
+    ) -> (
+        Arc<(Board, String, CachedBoardGraph)>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<(u8, u8)>,
+        Vec<(u8, u8)>,
+        PrincessPersonality,
+    ) {
+        let mut setup_rng = FastRng::from_seed(pair_seed);
+        let bot_pers = bot_profile.personality(&mut setup_rng);
+        let ts = team_sizes[setup_rng.random_int(team_sizes.len() as u32) as usize];
+
+        if asymmetric_archetype.is_none() && freeform_bv_prob > 0.0 {
+            let u_ff = setup_rng.random_int(10_000) as f32 / 10_000.0;
+            if u_ff < freeform_bv_prob {
+                // Free-Form BV2 mode: pick 1-sheet vs 2-sheet/stitched cleanly, then independently draw n0, n1 in 1..=6
+                let board_ts_hint = 3 + (setup_rng.random_int(2) as usize);
+                let b = Self::pick_or_stitch_board(boards, board_ts_hint, stitch_prob, &mut setup_rng);
+                let is_2sheet = b.0.width > 20 || b.0.height > 20;
+                let (t0_i, t1_i, s0, s1) =
+                    sample_freeform_bv2_lances(mechs, is_2sheet, skill_diversity, &mut setup_rng);
+                return (b, t0_i, t1_i, s0, s1, bot_pers);
+            }
+            // Complementary (1 - freeform_bv_prob) exact-mirror Combined-Arms duels for crisp pure-skill credit assignment
+            let b = Self::pick_or_stitch_board(boards, ts, stitch_prob, &mut setup_rng);
+            let (t0_i, _t1_i, s0, _s1) = Self::sample_balanced_lances_with_skills(
+                mechs,
+                ts,
+                force_mix,
+                skill_diversity,
+                &mut setup_rng,
+            );
+            return (b, t0_i.clone(), t0_i, s0.clone(), s0, bot_pers);
+        }
+
+        let use_asym = asymmetric_archetype.is_some()
+            || (asymmetric_prob > 0.0
+                && (setup_rng.random_int(10_000) as f32 / 10_000.0) < asymmetric_prob);
+
+        let (b_arc, t0_idx, t1_idx, sk0, sk1) = if use_asym {
+            let (t0_i, t1_i, s0, s1, _arch) = sample_asymmetric_lances_with_skills(
+                mechs,
+                archetype_pools,
+                ts,
+                skill_diversity,
+                asymmetric_archetype,
+                &mut setup_rng,
+            );
+            let max_ts = t0_i.len().max(t1_i.len());
+            let b = Self::pick_or_stitch_board(boards, max_ts, stitch_prob, &mut setup_rng);
+            (b, t0_i, t1_i, s0, s1)
+        } else {
+            let b = Self::pick_or_stitch_board(boards, ts, stitch_prob, &mut setup_rng);
+            let (t0_i, t1_i, s0, s1) = Self::sample_balanced_lances_with_skills(
+                mechs,
+                ts,
+                force_mix,
+                skill_diversity,
+                &mut setup_rng,
+            );
+            (b, t0_i, t1_i, s0, s1)
+        };
+        (b_arc, t0_idx, t1_idx, sk0, sk1, bot_pers)
     }
 
     fn reset_worker(worker: &mut EnvWorker, cfg: &ResetCfg<'_>) {
-        let use_psi = !cfg.paired_mirror
+        let scheduled_seed = worker.next_reset_pair_seed.take();
+        let use_psi = scheduled_seed.is_none()
+            && !cfg.paired_mirror
             && cfg.psi_prob > 0.0
             && !worker.psi_pool.is_empty()
             && (worker.rng.random_int(10_000) as f32 / 10_000.0) < cfg.psi_prob;
@@ -1019,6 +1115,7 @@ impl VecBattleTechEnv {
             worker.cur_board = Arc::clone(b_arc);
             worker.state = snap.clone();
             worker.cur_from_psi = true;
+            worker.cur_pair_seed = 0;
             worker.state.bv_weight = cfg.bv_weight;
             worker.state.kill_weight = cfg.kill_weight;
             worker.state.shaping_gamma = cfg.shaping_gamma;
@@ -1034,54 +1131,33 @@ impl VecBattleTechEnv {
             return;
         }
 
-        let mut pair_rng_opt = if cfg.paired_mirror {
-            Some(Self::pair_setup_rng(
+        let pair_seed = match scheduled_seed {
+            Some(s) => s.max(1),
+            None => Self::derive_pair_seed(
                 cfg.base_seed,
                 worker.worker_idx,
                 worker.episodes_completed,
-            ))
-        } else {
-            None
+                cfg.paired_mirror,
+            ),
         };
-        let setup_rng: &mut FastRng = pair_rng_opt.as_mut().unwrap_or(&mut worker.rng);
-
-        worker.bot_personality = cfg.bot_profile.personality(setup_rng);
-
+        worker.cur_pair_seed = pair_seed;
         worker.cur_from_psi = false;
-        let ts = if cfg.paired_mirror {
-            cfg.team_sizes[(worker.worker_idx / 2 + worker.episodes_completed) % cfg.team_sizes.len()]
-        } else {
-            cfg.team_sizes[setup_rng.random_int(cfg.team_sizes.len() as u32) as usize]
-        };
 
-        let use_asym = cfg.asymmetric_archetype.is_some()
-            || (cfg.asymmetric_prob > 0.0
-                && (setup_rng.random_int(10_000) as f32 / 10_000.0) < cfg.asymmetric_prob);
-
-        let (b_arc, t0_idx, t1_idx, sk0, sk1) = if use_asym {
-            let (t0_i, t1_i, s0, s1, _arch) = sample_asymmetric_lances_with_skills(
-                cfg.mechs,
-                cfg.archetype_pools,
-                ts,
-                cfg.skill_diversity,
-                cfg.asymmetric_archetype,
-                setup_rng,
-            );
-            let max_ts = t0_i.len().max(t1_i.len());
-            let b = Self::pick_or_stitch_board(cfg.boards, max_ts, cfg.stitch_prob, setup_rng);
-            (b, t0_i, t1_i, s0, s1)
-        } else {
-            // Exact legacy B2.1 draw order so asymmetric_prob == 0.0 is bit-for-bit unchanged
-            let b = Self::pick_or_stitch_board(cfg.boards, ts, cfg.stitch_prob, setup_rng);
-            let (t0_i, t1_i, s0, s1) = Self::sample_balanced_lances_with_skills(
-                cfg.mechs,
-                ts,
-                cfg.force_mix,
-                cfg.skill_diversity,
-                setup_rng,
-            );
-            (b, t0_i, t1_i, s0, s1)
-        };
+        let (b_arc, t0_idx, t1_idx, sk0, sk1, bot_pers) = Self::sample_level_from_seed(
+            pair_seed,
+            cfg.boards,
+            cfg.mechs,
+            cfg.archetype_pools,
+            cfg.team_sizes,
+            cfg.bot_profile,
+            cfg.force_mix,
+            cfg.skill_diversity,
+            cfg.stitch_prob,
+            cfg.asymmetric_prob,
+            cfg.asymmetric_archetype,
+            cfg.freeform_bv_prob,
+        );
+        worker.bot_personality = bot_pers;
 
         worker.cur_board = b_arc;
         worker.team0_indices = t0_idx.clone();
@@ -1192,7 +1268,7 @@ impl VecBattleTechEnv {
 #[pymethods]
 impl VecBattleTechEnv {
     #[new]
-    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false, paired_mirror=false, stitch_prob=0.0, asymmetric_prob=0.0, asymmetric_archetype=None, center_control_weight=0.0, max_rounds_2sheet=None))]
+    #[pyo3(signature = (num_envs, board_paths, mech_paths, team_size=2, seed=42, max_rounds=30, team_sizes=None, use_deployment=false, force_mix="uniform", skill_diversity=false, paired_mirror=false, stitch_prob=0.0, asymmetric_prob=0.0, asymmetric_archetype=None, center_control_weight=0.0, max_rounds_2sheet=None, freeform_bv_prob=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         num_envs: usize,
@@ -1211,6 +1287,7 @@ impl VecBattleTechEnv {
         asymmetric_archetype: Option<&str>,
         center_control_weight: f32,
         max_rounds_2sheet: Option<u16>,
+        freeform_bv_prob: f32,
     ) -> PyResult<Self> {
         if num_envs == 0 || mech_paths.is_empty() {
             return Err(PyValueError::new_err(
@@ -1233,6 +1310,7 @@ impl VecBattleTechEnv {
             _ => None,
         };
         let asym_p = asymmetric_prob.clamp(0.0, 1.0);
+        let ff_p = freeform_bv_prob.clamp(0.0, 1.0);
         let cc_w = center_control_weight.clamp(0.0, 1.0);
 
         let mut boards = Vec::new();
@@ -1275,43 +1353,21 @@ impl VecBattleTechEnv {
                 let mut rng = FastRng::from_seed(
                     seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 );
-                let mut pair_rng_opt = if paired_mirror {
-                    Some(Self::pair_setup_rng(seed, i, 0))
-                } else {
-                    None
-                };
-                let setup_rng: &mut FastRng = pair_rng_opt.as_mut().unwrap_or(&mut rng);
-                let ts = if paired_mirror {
-                    resolved_sizes[(i / 2) % resolved_sizes.len()]
-                } else {
-                    resolved_sizes[i % resolved_sizes.len()]
-                };
-                let use_asym = parsed_arch.is_some()
-                    || (asym_p > 0.0
-                        && (setup_rng.random_int(10_000) as f32 / 10_000.0) < asym_p);
-                let (b_arc, t0_idx, t1_idx, sk0, sk1) = if use_asym {
-                    let (t0_i, t1_i, s0, s1, _arch) = sample_asymmetric_lances_with_skills(
-                        &mechs,
-                        &archetype_pools,
-                        ts,
-                        skill_diversity,
-                        parsed_arch,
-                        setup_rng,
-                    );
-                    let max_ts = t0_i.len().max(t1_i.len());
-                    let b = Self::pick_or_stitch_board(&boards, max_ts, stitch_p, setup_rng);
-                    (b, t0_i, t1_i, s0, s1)
-                } else {
-                    let b = Self::pick_or_stitch_board(&boards, ts, stitch_p, setup_rng);
-                    let (t0_i, t1_i, s0, s1) = Self::sample_balanced_lances_with_skills(
-                        &mechs,
-                        ts,
-                        &fm_owned,
-                        skill_diversity,
-                        setup_rng,
-                    );
-                    (b, t0_i, t1_i, s0, s1)
-                };
+                let pair_seed = Self::derive_pair_seed(seed, i, 0, paired_mirror);
+                let (b_arc, t0_idx, t1_idx, sk0, sk1, bot_pers) = Self::sample_level_from_seed(
+                    pair_seed,
+                    &boards,
+                    &mechs,
+                    &archetype_pools,
+                    &resolved_sizes,
+                    BotProfile::Princess,
+                    &fm_owned,
+                    skill_diversity,
+                    stitch_p,
+                    asym_p,
+                    parsed_arch,
+                    ff_p,
+                );
                 let t0: Vec<(UnitTemplate, String)> = t0_idx
                     .iter()
                     .map(|&m| (mechs[m].0.clone(), mechs[m].1.clone()))
@@ -1354,10 +1410,13 @@ impl VecBattleTechEnv {
                     cur_graph,
                     cur_tree,
                     episodes_completed: 0,
-                    bot_personality: PrincessPersonality::default_balanced(),
+                    bot_personality: bot_pers,
                     last_policy_phi: 0.0,
                     cur_from_psi: false,
                     last_done_from_psi: false,
+                    cur_pair_seed: pair_seed,
+                    last_done_pair_seed: 0,
+                    next_reset_pair_seed: None,
                     psi_pool: Vec::new(),
                     psi_cursor: 0,
                 }
@@ -1386,6 +1445,7 @@ impl VecBattleTechEnv {
             stitch_prob: stitch_p,
             asymmetric_prob: asym_p,
             asymmetric_archetype: parsed_arch,
+            freeform_bv_prob: ff_p,
             base_seed: seed,
             workers,
         })
@@ -1401,6 +1461,32 @@ impl VecBattleTechEnv {
 
     fn set_asymmetric_prob(&mut self, prob: f32) {
         self.asymmetric_prob = prob.clamp(0.0, 1.0);
+    }
+
+    fn set_freeform_bv_prob(&mut self, prob: f32) {
+        self.freeform_bv_prob = prob.clamp(0.0, 1.0);
+    }
+
+    fn current_pair_seeds(&self) -> Vec<u64> {
+        self.workers.iter().map(|w| w.cur_pair_seed).collect()
+    }
+
+    fn last_done_pair_seeds(&self) -> Vec<u64> {
+        self.workers.iter().map(|w| w.last_done_pair_seed).collect()
+    }
+
+    fn set_next_reset_pair_seeds(&mut self, seeds: Vec<Option<u64>>) -> PyResult<()> {
+        if seeds.len() != self.workers.len() {
+            return Err(PyValueError::new_err(format!(
+                "Expected {} next_reset_pair_seeds, got {}",
+                self.workers.len(),
+                seeds.len()
+            )));
+        }
+        for (w, s) in self.workers.iter_mut().zip(seeds.into_iter()) {
+            w.next_reset_pair_seed = s.filter(|&v| v != 0);
+        }
+        Ok(())
     }
 
     fn worker_team_counts(&self) -> Vec<(usize, usize)> {
@@ -1523,11 +1609,13 @@ impl VecBattleTechEnv {
             stitch_prob: self.stitch_prob,
             asymmetric_prob: self.asymmetric_prob,
             asymmetric_archetype: self.asymmetric_archetype,
+            freeform_bv_prob: self.freeform_bv_prob,
             base_seed: self.base_seed,
         };
         py.allow_threads(|| {
             self.workers.par_iter_mut().for_each(|w| {
                 w.last_done_from_psi = false;
+                w.last_done_pair_seed = 0;
                 Self::reset_worker(w, &cfg);
                 w.last_policy_phi = w.state.shaping_potential();
             });
@@ -1617,6 +1705,7 @@ impl VecBattleTechEnv {
             stitch_prob: self.stitch_prob,
             asymmetric_prob: self.asymmetric_prob,
             asymmetric_archetype: self.asymmetric_archetype,
+            freeform_bv_prob: self.freeform_bv_prob,
             base_seed: self.base_seed,
         };
         let bot_profile = self.bot_profile;
@@ -1628,6 +1717,7 @@ impl VecBattleTechEnv {
                 .map(|(w, &pside)| {
                     let sign = if pside == 0 { 1.0f32 } else { -1.0f32 };
                     w.last_done_from_psi = false;
+                    w.last_done_pair_seed = 0;
                     loop {
                         Self::reset_worker(w, &cfg);
                         Self::advance_bot_turns(w, pside, bot_temperature, bot_profile)?;
@@ -1697,6 +1787,7 @@ impl VecBattleTechEnv {
             stitch_prob: self.stitch_prob,
             asymmetric_prob: self.asymmetric_prob,
             asymmetric_archetype: self.asymmetric_archetype,
+            freeform_bv_prob: self.freeform_bv_prob,
             base_seed: self.base_seed,
         };
         let shaping_gamma = self.shaping_gamma;
@@ -1746,6 +1837,7 @@ impl VecBattleTechEnv {
 
                     if done {
                         w.last_done_from_psi = w.cur_from_psi;
+                        w.last_done_pair_seed = w.cur_pair_seed;
                         w.episodes_completed += 1;
                         loop {
                             Self::reset_worker(w, &cfg);
@@ -1762,6 +1854,7 @@ impl VecBattleTechEnv {
                         }
                     } else {
                         w.last_done_from_psi = false;
+                        w.last_done_pair_seed = 0;
                         w.last_policy_phi = phi_next;
                     }
                     Ok((total_r, done, winner))
@@ -1827,6 +1920,7 @@ impl VecBattleTechEnv {
             stitch_prob: self.stitch_prob,
             asymmetric_prob: self.asymmetric_prob,
             asymmetric_archetype: self.asymmetric_archetype,
+            freeform_bv_prob: self.freeform_bv_prob,
             base_seed: self.base_seed,
         };
         let psi_max_pool = self.psi_max_pool;
@@ -1839,17 +1933,20 @@ impl VecBattleTechEnv {
                     if path.is_empty() {
                         // Clean no-op freeze for already-completed trajectories in multi-agent unrolls
                         w.last_done_from_psi = false;
+                        w.last_done_pair_seed = 0;
                         return Ok(([0.0, 0.0], false, None));
                     }
                     let action = w.cur_tree.decode_path(path)?;
                     let out = w.state.apply_macro_action(action, &mut w.rng)?;
                     if out.done {
                         w.last_done_from_psi = w.cur_from_psi;
+                        w.last_done_pair_seed = w.cur_pair_seed;
                         w.episodes_completed += 1;
                         Self::reset_worker(w, &cfg);
                         w.last_policy_phi = w.state.shaping_potential();
                     } else {
                         w.last_done_from_psi = false;
+                        w.last_done_pair_seed = 0;
                         Self::maybe_store_psi(w, psi_max_pool);
                         let (g, t) = build_graph_and_action_tree(
                             &w.state,
@@ -1909,6 +2006,7 @@ impl VecBattleTechEnv {
             stitch_prob: self.stitch_prob,
             asymmetric_prob: self.asymmetric_prob,
             asymmetric_archetype: self.asymmetric_archetype,
+            freeform_bv_prob: self.freeform_bv_prob,
             base_seed: self.base_seed,
         };
         let total_eps: usize = py.allow_threads(|| {
@@ -1969,6 +2067,7 @@ impl VecBattleTechEnv {
             stitch_prob: self.stitch_prob,
             asymmetric_prob: self.asymmetric_prob,
             asymmetric_archetype: self.asymmetric_archetype,
+            freeform_bv_prob: self.freeform_bv_prob,
             base_seed: self.base_seed,
         };
         let bot_profile = self.bot_profile;

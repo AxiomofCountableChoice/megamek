@@ -69,6 +69,7 @@ def main() -> None:
     parser.add_argument("--unit-pool", choices=["core32", "full_3025", "full_3025_heldout", "full_3025_all"], default="core32", help="IntroTech 3025/3039 unit roster pool")
     parser.add_argument("--stitch-prob", type=float, default=0.0, help="Probability of on-the-fly horizontal 2-sheet stitching in Rust")
     parser.add_argument("--asymmetric-prob", type=float, default=0.0, help="Probability of sampling physics-derived 6-archetype asymmetric Combined-Arms matchups (incl. 2v4..3v6)")
+    parser.add_argument("--freeform-bv-prob", type=float, default=0.0, help="Probability of sampling completely free-form independent n0,n1 in {1..6} BV2-balanced battles (complement is exact mirror)")
     parser.add_argument("--center-control-weight", type=float, default=0.0, help="Strictly-terminal zero-sum R_180-invariant cumulative center-control tiebreak payoff weight in [0, 1]")
     parser.add_argument("--use-deployment", action="store_true", default=False, help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--no-use-deployment", dest="use_deployment", action="store_false")
@@ -108,6 +109,8 @@ def main() -> None:
     parser.add_argument("--envs-per-step", type=int, default=8)
     parser.add_argument("--accum-chunks", action="store_true", default=True)
     parser.add_argument("--no-accum-chunks", dest="accum_chunks", action="store_false")
+    parser.add_argument("--grad-checkpoint", action="store_true", default=False, help="Enable activation checkpointing across ResidualHGTLayer blocks to cut backward VRAM by ~50%%")
+    parser.add_argument("--no-grad-checkpoint", dest="grad_checkpoint", action="store_false")
     parser.add_argument(
         "--chunks-per-update",
         type=int,
@@ -181,6 +184,7 @@ def main() -> None:
         choices=[
             "princess",
             "hard_tactical",
+            "caspar",
             "princess_varied",
             "aggressive_swarm",
             "ruthless_flanker",
@@ -277,6 +281,24 @@ def main() -> None:
         help="Exploration coefficient beta_UCB for outer-loop 1D CARA GP-UCB",
     )
     parser.add_argument(
+        "--plr-replay-prob",
+        type=float,
+        default=0.0,
+        help="Zero-transition Prioritized Level Replay (PLR) replay probability in [0, 1] (0.0=disabled, 0.50=50/50 fresh/replay)",
+    )
+    parser.add_argument(
+        "--plr-capacity",
+        type=int,
+        default=2048,
+        help="Max stored deterministic pair_seed levels in PLRLevelStore (~32 bytes/level)",
+    )
+    parser.add_argument(
+        "--plr-staleness-coef",
+        type=float,
+        default=0.25,
+        help="PLR staleness mixture weight rho in P = (1 - rho)*P_S + rho*P_C",
+    )
+    parser.add_argument(
         "--online-payoff-decay",
         type=float,
         default=0.98,
@@ -366,7 +388,9 @@ def main() -> None:
             num_heads=args.num_heads,
             num_val_queries=args.num_val_queries,
             use_move_unit_cross_attn=bool(args.use_move_unit_cross_attn),
+            grad_checkpoint=bool(args.grad_checkpoint),
         ).to(device)
+    agent.set_grad_checkpoint(bool(args.grad_checkpoint))
 
     exploiter_prior_sd = None
     if args.exploiter_prior is not None and args.exploiter_prior.is_file():
@@ -381,7 +405,8 @@ def main() -> None:
     print(
         f"train_rl | device={device} | backend={args.backend} | max_lag={args.max_lag} | "
         f"stage={args.stage} | {ts_desc} | preset={args.preset} | units={args.unit_pool}({len(mech_paths)}) | map={args.map_pool}/{args.map_size} "
-        f"({len(board_paths)} boards, stitch={args.stitch_prob:.2f}, asym={args.asymmetric_prob:.2f}, cc_w={args.center_control_weight:.2f}) | "
+        f"({len(board_paths)} boards, stitch={args.stitch_prob:.2f}, asym={args.asymmetric_prob:.2f}, ff={args.freeform_bv_prob:.2f}, cc_w={args.center_control_weight:.2f}) | "
+        f"plr={args.plr_replay_prob:.2f} gckpt={args.grad_checkpoint} | "
         f"skill_div={args.skill_diversity} | max_gpu={args.max_gpu_temp}C | bot={args.bot_profile} | "
         f"params={n_params/1e6:.2f}M (d={agent.hidden_dim}, K={agent.encoder.num_latent_queries}) | "
         f"gamma={args.gamma} lam={args.trace_lambda} clips=({args.clip_rho_threshold},{args.clip_c_threshold}) | "
@@ -469,7 +494,11 @@ def main() -> None:
             paired_mirror_train=args.paired_mirror_train,
             stitch_prob=args.stitch_prob,
             asymmetric_prob=args.asymmetric_prob,
+            freeform_bv_prob=args.freeform_bv_prob,
             center_control_weight=args.center_control_weight,
+            plr_replay_prob=args.plr_replay_prob,
+            plr_capacity=args.plr_capacity,
+            plr_staleness_coef=args.plr_staleness_coef,
             exploiter_div_h2_coef=args.exploiter_div_h2_coef,
             exploiter_div_rff_coef=args.exploiter_div_rff_coef,
             exploiter_div_anneal_frac=args.exploiter_div_anneal_frac,
@@ -570,7 +599,11 @@ def main() -> None:
             paired_mirror_train=args.paired_mirror_train,
             stitch_prob=args.stitch_prob,
             asymmetric_prob=args.asymmetric_prob,
+            freeform_bv_prob=args.freeform_bv_prob,
             center_control_weight=args.center_control_weight,
+            plr_replay_prob=args.plr_replay_prob,
+            plr_capacity=args.plr_capacity,
+            plr_staleness_coef=args.plr_staleness_coef,
             exploiter_div_h2_coef=args.exploiter_div_h2_coef,
             exploiter_div_rff_coef=args.exploiter_div_rff_coef,
             exploiter_div_anneal_frac=args.exploiter_div_anneal_frac,

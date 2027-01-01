@@ -33,6 +33,7 @@ from training.impala_engine import (
     ImpalaEngine,
 )
 from training.league import EloLeague, LeagueMember, NashLeagueCoordinator
+from training.plr import PLRLevelStore
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -106,7 +107,11 @@ def train_stage1_vs_bot(
     paired_mirror_train: bool = False,
     stitch_prob: float = 0.0,
     asymmetric_prob: float = 0.0,
+    freeform_bv_prob: float = 0.0,
     center_control_weight: float = 0.0,
+    plr_replay_prob: float = 0.0,
+    plr_capacity: int = 2048,
+    plr_staleness_coef: float = 0.25,
     exploiter_div_h2_coef: float = 0.0,
     exploiter_div_rff_coef: float = 0.0,
     exploiter_div_anneal_frac: float = 0.65,
@@ -165,6 +170,16 @@ def train_stage1_vs_bot(
             return cur_shaping[0], cur_shaping[1]
 
     n_actors = 1 if max_lag <= 0 else max(1, int(num_actors))
+    plr_store: Optional[PLRLevelStore] = (
+        PLRLevelStore(
+            capacity=int(plr_capacity),
+            replay_prob=float(plr_replay_prob),
+            staleness_coef=float(plr_staleness_coef),
+            seed=int(seed) + 2501,
+        )
+        if float(plr_replay_prob) > 0.0 and backend_kind == "rust"
+        else None
+    )
     backends: List[BatchedEnvBackend] = []
     workers: List[ImpalaActorWorker] = []
     for a_idx in range(n_actors):
@@ -211,6 +226,7 @@ def train_stage1_vs_bot(
                 paired_mirror=paired_mirror_train,
                 stitch_prob=stitch_prob,
                 asymmetric_prob=asymmetric_prob,
+                freeform_bv_prob=freeform_bv_prob,
                 center_control_weight=center_control_weight,
             )
         backends.append(be)
@@ -225,6 +241,8 @@ def train_stage1_vs_bot(
                 two_player=False,
                 shaping_provider=_get_shaping,
                 device=device,
+                plr_store=plr_store,
+                paired_mirror=paired_mirror_train,
             )
         )
 
@@ -273,6 +291,9 @@ def train_stage1_vs_bot(
                 entropy_coef=cur_ent_c,
                 in_critic_warmup=in_critic_warmup,
             )
+            if plr_store is not None:
+                for ch_seeds, ch_pvls in res.get("chunk_pvl_records") or []:
+                    plr_store.update_pair_scores(ch_seeds, ch_pvls)
 
             if not in_critic_warmup:
                 scheduler.step()
@@ -345,12 +366,14 @@ def train_stage1_vs_bot(
                     deterministic=True,
                     bot_profile=bot_profile,
                     seed=7777 + upd,
-                    max_rounds=max(max_rounds, 30),
+                    max_rounds=max(max_rounds, 30) if max_rounds >= 15 else max_rounds,
                     use_deployment=use_deployment,
                     force_mix=force_mix,
                     skill_diversity=skill_diversity,
                     paired_mirror=True,
                     stitch_prob=stitch_prob,
+                    asymmetric_prob=asymmetric_prob,
+                    freeform_bv_prob=freeform_bv_prob,
                 )
                 metrics["eval_win_rate"] = ev["win_rate"]
                 metrics["eval_score_rate"] = ev["score_rate"]
@@ -367,7 +390,7 @@ def train_stage1_vs_bot(
                         deterministic=True,
                         bot_profile="princess",
                         seed=14444 + upd,
-                        max_rounds=max(max_rounds, 30),
+                        max_rounds=max(max_rounds, 30) if max_rounds >= 15 else max_rounds,
                         use_deployment=use_deployment,
                         force_mix=force_mix,
                         skill_diversity=skill_diversity,
@@ -388,7 +411,7 @@ def train_stage1_vs_bot(
                         deterministic=True,
                         bot_profile="hard_tactical",
                         seed=15555 + upd,
-                        max_rounds=max(max_rounds, 30),
+                        max_rounds=max(max_rounds, 30) if max_rounds >= 15 else max_rounds,
                         use_deployment=use_deployment,
                         force_mix=force_mix,
                         skill_diversity=skill_diversity,
@@ -518,7 +541,11 @@ def train_stage2_league(
     paired_mirror_train: bool = False,
     stitch_prob: float = 0.0,
     asymmetric_prob: float = 0.0,
+    freeform_bv_prob: float = 0.0,
     center_control_weight: float = 0.0,
+    plr_replay_prob: float = 0.0,
+    plr_capacity: int = 2048,
+    plr_staleness_coef: float = 0.25,
     exploiter_div_h2_coef: float = 0.0,
     exploiter_div_rff_coef: float = 0.0,
     exploiter_div_anneal_frac: float = 0.65,
@@ -611,7 +638,11 @@ def train_stage2_league(
         paired_mirror_train=paired_mirror_train,
         stitch_prob=stitch_prob,
         asymmetric_prob=asymmetric_prob,
+        freeform_bv_prob=freeform_bv_prob,
         center_control_weight=center_control_weight,
+        plr_replay_prob=plr_replay_prob,
+        plr_capacity=plr_capacity,
+        plr_staleness_coef=plr_staleness_coef,
         weight_decay=weight_decay,
         exploiter_div_h2_coef=exploiter_div_h2_coef,
         exploiter_div_rff_coef=exploiter_div_rff_coef,

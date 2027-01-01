@@ -52,6 +52,9 @@ pub enum BotProfile {
     RuthlessFlanker,
     /// Long-range cover/elevation standoff specialist mirroring MegaMek's `CAUTIOUS_SNIPER`.
     CautiousSniper,
+    /// Upstream MegaMek 0.51.02.4 CASPAR Mutual-Support doctrine (`SupportEnvelope`,
+    /// `FormationGeometry`, `MutualSupportDeployment`, `MutualSupportPathRanker`).
+    CasparMutualSupport,
     /// Per-episode varied Princess personalities mirroring MegaMek's BehaviorSettings presets
     /// across all archetypes + mild continuous jitter.
     PrincessVaried,
@@ -67,11 +70,13 @@ impl BotProfile {
             "aggressive_swarm" | "swarm" | "berserk" | "aggressive" => Ok(Self::AggressiveSwarm),
             "ruthless_flanker" | "ruthless" | "flanker" => Ok(Self::RuthlessFlanker),
             "cautious_sniper" | "sniper" | "cautious" => Ok(Self::CautiousSniper),
+            "caspar" | "mutual_support" | "caspar_mutual_support" => Ok(Self::CasparMutualSupport),
             "princess_varied" | "varied" | "princess-varied" => Ok(Self::PrincessVaried),
             "legacy" | "v1" | "phase3" => Ok(Self::Legacy),
             other => Err(format!(
                 "Unknown bot profile '{other}'; expected 'princess', 'hard_tactical', \
-                 'aggressive_swarm', 'ruthless_flanker', 'cautious_sniper', 'princess_varied', or 'legacy'"
+                 'aggressive_swarm', 'ruthless_flanker', 'cautious_sniper', 'caspar', \
+                 'princess_varied', or 'legacy'"
             )),
         }
     }
@@ -83,6 +88,7 @@ impl BotProfile {
             Self::AggressiveSwarm => "aggressive_swarm",
             Self::RuthlessFlanker => "ruthless_flanker",
             Self::CautiousSniper => "cautious_sniper",
+            Self::CasparMutualSupport => "caspar",
             Self::PrincessVaried => "princess_varied",
             Self::Legacy => "legacy",
         }
@@ -100,6 +106,7 @@ impl BotProfile {
             Self::AggressiveSwarm => PrincessPersonality::aggressive_swarm(),
             Self::RuthlessFlanker => PrincessPersonality::ruthless(),
             Self::CautiousSniper => PrincessPersonality::cautious_sniper(),
+            Self::CasparMutualSupport => PrincessPersonality::caspar_mutual_support(),
             Self::PrincessVaried => PrincessPersonality::sample_varied(rng),
             Self::Princess | Self::Legacy => PrincessPersonality::default_balanced(),
         }
@@ -133,6 +140,10 @@ pub struct PrincessPersonality {
     /// active kiting when enemies close inside preferred range, and `UtilityPathRanker`
     /// open-exposure / LOS-breaking fallback penalty.
     pub sniper_standoff: bool,
+    /// Upstream MegaMek 0.51.02.4 CASPAR Mutual-Support doctrine (`MutualSupportDeployment` +
+    /// `MutualSupportPathRanker`: supporting-range cohesion band, set-friend bounding overwatch
+    /// cover bonus, and uniform turns-at-own-speed closing tempo to `SupportEnvelope.peak_range`).
+    pub mutual_support: bool,
 }
 
 impl Default for PrincessPersonality {
@@ -159,6 +170,7 @@ impl PrincessPersonality {
             favor_tmm_bonus: 0.0,
             anti_crowding_level: 0.0,
             sniper_standoff: false,
+            mutual_support: false,
         }
     }
 
@@ -180,6 +192,7 @@ impl PrincessPersonality {
             favor_tmm_bonus: 4.0,
             anti_crowding_level: 4.5,
             sniper_standoff: false,
+            mutual_support: false,
         }
     }
 
@@ -200,6 +213,7 @@ impl PrincessPersonality {
             favor_tmm_bonus: 0.0,
             anti_crowding_level: 0.0,
             sniper_standoff: false,
+            mutual_support: false,
         }
     }
 
@@ -222,6 +236,7 @@ impl PrincessPersonality {
             favor_tmm_bonus: 2.6,
             anti_crowding_level: 6.0,
             sniper_standoff: true,
+            mutual_support: false,
         }
     }
 
@@ -242,6 +257,7 @@ impl PrincessPersonality {
             favor_tmm_bonus: 1.5,
             anti_crowding_level: 2.0,
             sniper_standoff: false,
+            mutual_support: false,
         }
     }
 
@@ -262,6 +278,7 @@ impl PrincessPersonality {
             favor_tmm_bonus: 3.5,
             anti_crowding_level: 3.0,
             sniper_standoff: false,
+            mutual_support: false,
         }
     }
 
@@ -283,6 +300,7 @@ impl PrincessPersonality {
             favor_tmm_bonus: 2.8,
             anti_crowding_level: 1.5,
             sniper_standoff: false,
+            mutual_support: false,
         }
     }
 
@@ -305,21 +323,47 @@ impl PrincessPersonality {
             favor_tmm_bonus: 3.1,
             anti_crowding_level: 2.0,
             sniper_standoff: false,
+            mutual_support: false,
         }
     }
 
-    /// Sample across authentic Princess archetypes spanning the full tactical triangle
-    /// (Rushers <-> Mobile Balanced <-> Ridge-Holding Kiting Snipers):
-    /// `2/16 DEFAULT`, `4/16 HARD_TACTICAL`, `3/16 AGGRESSIVE_SWARM`, `2/16 RUTHLESS`,
-    /// `3/16 CAUTIOUS_SNIPER`, `1/16 PIRATE`, `1/16 COHESIVE_LANCE` + mild ±15% continuous jitter.
+    /// Upstream MegaMek 0.51.02.4 CASPAR Mutual-Support doctrine:
+    /// formation-radius supporting cohesion, bounding-overwatch set-friend cover,
+    /// uniform closing tempo (turns at own MP to `SupportEnvelope.peak_range`),
+    /// and cohesive Mutual-Support deployment.
+    pub const fn caspar_mutual_support() -> Self {
+        Self {
+            tmm_weight: 1.75,
+            cover_weight: 1.35,
+            fall_shame: 11.5,
+            herd_weight: 1.25,
+            anti_crowd_weight: 1.40,
+            bravery_scale: 1.70,
+            self_pres_scale: 1.25,
+            aggression_scale: 1.00,
+            range_bias: 0.0,
+            focus_fire_mult: 1.55,
+            heat_tolerance: 0.95,
+            favor_tmm_bonus: 2.8,
+            anti_crowding_level: 2.0,
+            sniper_standoff: false,
+            mutual_support: true,
+        }
+    }
+
+    /// Sample across authentic Princess + CASPAR archetypes spanning the full tactical space
+    /// (Rushers <-> Mobile Balanced <-> CASPAR Mutual Support <-> Ridge-Holding Kiting Snipers):
+    /// `2/18 DEFAULT`, `3/18 HARD_TACTICAL`, `3/18 CASPAR`, `3/18 AGGRESSIVE_SWARM`,
+    /// `2/18 RUTHLESS`, `3/18 CAUTIOUS_SNIPER`, `1/18 PIRATE`, `1/18 COHESIVE_LANCE` + ±15% jitter.
     pub fn sample_varied(rng: &mut impl RngSource) -> Self {
-        let base = match rng.random_int(16) {
+        let base = match rng.random_int(18) {
             0..=1 => Self::default_balanced(),
-            2..=5 => Self::hard_tactical(),
-            6..=8 => Self::aggressive_swarm(),
-            9..=10 => Self::ruthless(),
-            11..=13 => Self::cautious_sniper(),
-            14 => Self::pirate(),
+            2..=4 => Self::hard_tactical(),
+            5..=7 => Self::caspar_mutual_support(),
+            8..=10 => Self::aggressive_swarm(),
+            11..=12 => Self::ruthless(),
+            13..=15 => Self::cautious_sniper(),
+            16 => Self::pirate(),
             _ => Self::cohesive_lance(),
         };
         let mut jitter = || 0.85 + 0.30 * (rng.random_int(10_000) as f32 / 10_000.0);
@@ -347,6 +391,7 @@ impl PrincessPersonality {
                 0.0
             },
             sniper_standoff: base.sniper_standoff,
+            mutual_support: base.mutual_support,
         }
     }
 }
@@ -562,6 +607,108 @@ fn sniper_standoff_range(u: &Unit) -> f32 {
     }
 }
 
+/// Upstream MegaMek CASPAR `SupportEnvelope::of(unit)`:
+/// Evaluates expected forward-arc weapon damage across integer ranges `1..=24` using
+/// `gunnery + range_mod(r)` to derive `(peak_range, effective_range)`, where `effective_range`
+/// is the farthest range `>= peak_range` retaining at least `50%` of `peak_dmg`.
+pub fn support_envelope(u: &Unit) -> (u16, u16) {
+    let mut dmg_by_r = [0.0f32; 25];
+    let mut peak_dmg = 0.0f32;
+    let mut peak_r = 1u16;
+
+    for r in 1..=24u16 {
+        let mut sum = 0.0f32;
+        for (wi, wm) in u.weapons.iter().enumerate() {
+            if wm.rear_mounted || !u.weapon_ready(wi) {
+                continue;
+            }
+            if let Some(iw) = wm.infantry_weapon {
+                if let Some(rmod) =
+                    crate::types::infantry_range_mod(r as u32, iw.spec().infantry_range)
+                {
+                    let tn = u.gunnery as i32 + rmod;
+                    if tn <= 12 {
+                        let sh = u.infantry_shooting_strength();
+                        let edmg = cluster_hits(sh, 7) as f32 * u.infantry_damage_per_trooper as f32;
+                        sum += prob_2d6_gte(tn) * edmg;
+                    }
+                }
+                continue;
+            }
+            let spec = wm.kind.spec();
+            if r > spec.long_range as u16 {
+                continue;
+            }
+            let r_mod = if r <= spec.short_range as u16 {
+                if spec.min_range > 0 && r <= spec.min_range as u16 {
+                    (spec.min_range as u16 - r + 1) as i32
+                } else {
+                    0
+                }
+            } else if r <= spec.med_range as u16 {
+                2
+            } else {
+                4
+            };
+            let tn = u.gunnery as i32 + r_mod;
+            if tn <= 12 {
+                sum += prob_2d6_gte(tn) * expected_weapon_damage(wm.kind);
+            }
+        }
+        dmg_by_r[r as usize] = sum;
+        if sum > peak_dmg + 1e-5 {
+            peak_dmg = sum;
+            peak_r = r;
+        }
+    }
+
+    if peak_dmg <= 1e-5 {
+        return (1, 1);
+    }
+    let half_peak = 0.5 * peak_dmg;
+    let mut eff_r = peak_r;
+    for r in peak_r..=24u16 {
+        if dmg_by_r[r as usize] >= half_peak {
+            eff_r = r;
+        }
+    }
+    (peak_r, eff_r)
+}
+
+/// Upstream MegaMek CASPAR `FormationGeometry::formationRadius`:
+/// `max(2, round(mean(effective_range) / 2.0))` so the formation diameter matches the force's
+/// average mutually-supporting weapon reach.
+pub fn caspar_formation_radius(allies: &[&Unit]) -> f32 {
+    if allies.is_empty() {
+        return 4.0;
+    }
+    let sum_eff: f32 = allies.iter().map(|a| support_envelope(a).1 as f32).sum();
+    ((sum_eff / (allies.len() as f32)) * 0.5).round().max(2.0)
+}
+
+/// Weighted formation centroid for CASPAR `MutualSupportPathRanker`: severely wounded allies
+/// (`< 35%` armor) contribute `0.25` weight so the healthy formation doesn't stall behind a cripple.
+fn caspar_weighted_ally_centroid(allies: &[&Unit]) -> Option<Coords> {
+    if allies.is_empty() {
+        return None;
+    }
+    let mut wx = 0.0f32;
+    let mut wy = 0.0f32;
+    let mut w_tot = 0.0f32;
+    for a in allies {
+        let arm_ratio = a.total_armor() as f32 / a.max_total_armor().max(1) as f32;
+        let w = if arm_ratio < 0.35 { 0.25 } else { 1.0 };
+        wx += w * (a.pos.x as f32);
+        wy += w * (a.pos.y as f32);
+        w_tot += w;
+    }
+    if w_tot <= 1e-6 {
+        None
+    } else {
+        Some(Coords::new((wx / w_tot).round() as i16, (wy / w_tot).round() as i16))
+    }
+}
+
 /// Estimated unmoved enemy raw weapon damage at hypothetical `range` (for `evaluateUnmovedEnemy`).
 #[inline]
 fn estimate_enemy_damage_at_range(enemy: &Unit, range: u16, target_tmm: f32, cover_mod: i32) -> f32 {
@@ -730,6 +877,52 @@ fn choose_deployment_path_princess(
 
     let ui = tree.source_unit_idx[best_su] as usize;
     let u = &state.units[ui];
+
+    // Upstream CASPAR MutualSupportDeployment: keep the deploying force inside its shared
+    // formation radius around the centroid of already-deployed allies (or the deployment-zone
+    // centroid for the first unit) while avoiding adjacent crowding, breaking in-band ties by
+    // terrain cover, elevation, and facing.
+    let (ms_anchor, ms_form_r) = if p.mutual_support {
+        let all_friendly: Vec<&Unit> = state
+            .units
+            .iter()
+            .filter(|a| a.player == me && a.is_alive())
+            .collect();
+        let form_r = caspar_formation_radius(&all_friendly);
+        let anchor = if !deployed_allies.is_empty() {
+            let sx: f32 = deployed_allies.iter().map(|a| a.pos.x as f32).sum();
+            let sy: f32 = deployed_allies.iter().map(|a| a.pos.y as f32).sum();
+            Coords::new(
+                (sx / deployed_allies.len() as f32).round() as i16,
+                (sy / deployed_allies.len() as f32).round() as i16,
+            )
+        } else {
+            let mut cx = 0.0f32;
+            let mut cy = 0.0f32;
+            let mut cnt = 0usize;
+            for &mh_idx in &tree.valid_children(tree.next_parent[best_su], 0) {
+                if tree.action_type[mh_idx] != SubActionType::MoveHex as u8 {
+                    continue;
+                }
+                if let Some(&mp_idx) = tree.valid_children(tree.next_parent[mh_idx], 0).first() {
+                    if let ActionPayload::MovePath { dest, .. } = tree.payloads[mp_idx] {
+                        cx += dest.x as f32;
+                        cy += dest.y as f32;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                Coords::new((cx / cnt as f32).round() as i16, (cy / cnt as f32).round() as i16)
+            } else {
+                center
+            }
+        };
+        (Some(anchor), form_r)
+    } else {
+        (None, 0.0)
+    };
+
     let mut cands: Vec<(f32, Vec<usize>)> = Vec::new();
 
     for &mh_idx in &tree.valid_children(tree.next_parent[best_su], 0) {
@@ -813,7 +1006,21 @@ fn choose_deployment_path_princess(
             }
 
             // Anti-crowding & formation cohesion against already deployed allies
-            if !deployed_allies.is_empty() {
+            if let Some(anchor) = ms_anchor {
+                // Lexicographic MutualSupportDeployment: stay within `ms_form_r` of anchor and
+                // >= 2 hexes from deployed allies, breaking in-band ties purely by terrain/facing.
+                let out_of_support = (coords_distance(dest, anchor) as f32 - ms_form_r).max(0.0);
+                let crowding = if !deployed_allies.is_empty() {
+                    let min_d = deployed_allies
+                        .iter()
+                        .map(|a| coords_distance(dest, a.pos) as f32)
+                        .fold(f32::INFINITY, f32::min);
+                    (2.0 - min_d).max(0.0)
+                } else {
+                    0.0
+                };
+                s -= 40.0 * out_of_support + 15.0 * crowding;
+            } else if !deployed_allies.is_empty() {
                 let mut min_d = f32::INFINITY;
                 for a in &deployed_allies {
                     let d = coords_distance(dest, a.pos) as f32;
@@ -978,6 +1185,11 @@ fn choose_movement_path_princess(
     let h_i16 = state.board.height as i16;
     let board_center = Coords::new(w_i16 / 2, h_i16 / 2);
     let mid_ridge_radius = ((w_i16.max(h_i16) as f32) * 0.28).max(4.0);
+    let ms_form_r = if p.mutual_support {
+        caspar_formation_radius(&allies_all)
+    } else {
+        0.0
+    };
     let mut shortlisted: Vec<MoveLeaf> = Vec::new();
 
     for &su_idx in &active_unit_nodes {
@@ -990,6 +1202,8 @@ fn choose_movement_path_princess(
         let max_wpn_r = max_ready_weapon_range(u);
         let opt_range = if p.sniper_standoff {
             sniper_standoff_range(u)
+        } else if p.mutual_support {
+            support_envelope(u).0 as f32
         } else {
             (optimal_engagement_range(u) + p.range_bias).clamp(1.0, 16.0)
         };
@@ -1002,6 +1216,11 @@ fn choose_movement_path_princess(
         let arm_ratio = u.total_armor() as f32 / u.max_total_armor().max(1) as f32;
         let wounded = (1.0 - arm_ratio).clamp(0.0, 1.0);
         let other_allies: Vec<&Unit> = allies_all.iter().copied().filter(|a| a.id != u.id).collect();
+        let ms_centroid = if p.mutual_support {
+            caspar_weighted_ally_centroid(&other_allies)
+        } else {
+            None
+        };
 
         // Precompute whether each enemy has an already-moved easier ally to shoot (Princess `initUnitTurn`)
         let mut unit_leaves: Vec<MoveLeaf> = Vec::new();
@@ -1078,7 +1297,7 @@ fn choose_movement_path_princess(
                 let edge_y = dest.y.min(h_i16 - 1 - dest.y) as f32;
                 score += 0.35 * edge_x.min(3.0) + 0.35 * edge_y.min(3.0);
 
-                // Princess Herding + Anti-Crowding (2v2+ lance cohesion)
+                // Princess Herding vs. CASPAR Mutual-Support Cohesion + Anti-Crowding
                 if !other_allies.is_empty() {
                     let mut min_ally_d = f32::INFINITY;
                     let mut sum_ally_d = 0.0f32;
@@ -1087,12 +1306,27 @@ fn choose_movement_path_princess(
                         min_ally_d = min_ally_d.min(da);
                         sum_ally_d += da;
                     }
-                    let avg_ally_d = sum_ally_d / other_allies.len() as f32;
-                    if avg_ally_d > 6.5 {
-                        // Don't split the lance and get defeated in detail
-                        score -= 0.55 * p.herd_weight * (avg_ally_d - 6.5);
-                    } else if (2.0..=6.0).contains(&avg_ally_d) {
-                        score += 0.75 * p.herd_weight;
+                    if p.mutual_support {
+                        // CASPAR supporting-range cohesion: zero penalty inside `ms_form_r` of
+                        // weighted ally centroid; beyond `ms_form_r`, bounded penalty capped at
+                        // `0.8 * max_turn_advance` so cohesion never paralyzes closing.
+                        if let Some(cent) = ms_centroid {
+                            let d_form = coords_distance(dest, cent) as f32;
+                            if d_form > ms_form_r {
+                                let hexes_out = d_form - ms_form_r;
+                                let max_adv = 6.0 * p.aggression_scale;
+                                let cap = 0.80 * max_adv;
+                                score -= (1.35 * p.herd_weight * hexes_out).min(cap);
+                            }
+                        }
+                    } else {
+                        let avg_ally_d = sum_ally_d / other_allies.len() as f32;
+                        if avg_ally_d > 6.5 {
+                            // Don't split the lance and get defeated in detail
+                            score -= 0.55 * p.herd_weight * (avg_ally_d - 6.5);
+                        } else if (2.0..=6.0).contains(&avg_ally_d) {
+                            score += 0.75 * p.herd_weight;
+                        }
                     }
                     if min_ally_d <= 1.0 {
                         // Anti-crowding: leave maneuvering lanes open
@@ -1320,6 +1554,8 @@ fn choose_movement_path_princess(
         let max_wpn_r = max_ready_weapon_range(orig_u);
         let opt_range = if p.sniper_standoff {
             sniper_standoff_range(orig_u)
+        } else if p.mutual_support {
+            support_envelope(orig_u).0 as f32
         } else {
             (optimal_engagement_range(orig_u) + p.range_bias).clamp(1.0, 16.0)
         };
@@ -1579,15 +1815,59 @@ fn choose_movement_path_princess(
             }
         }
 
-        // Multi-turn range closing pressure (`hyperAggression`): push brawlers forward when outside
-        // preferred bracket & lacking a strong firing solution this turn, without forcing snipers
-        // out of mid-board woods/ridge perches!
+        // Upstream CASPAR MutualSupportPathRanker:
+        // 1) Set-friend bounding-overwatch cover bonus: within threat contact range (`<= 18`),
+        //    reward advancing under the LOS & effective_range envelope of up to 2 already-moved allies.
+        // 2) Uniform closing tempo: scale remaining gap to `SupportEnvelope.peak_range` by
+        //    `turns_to_close = gap / own_speed` (`TEMPO_REFERENCE_MP = 6.0`) so slow heavy anvils
+        //    and fast flankers commit together instead of piecemeal.
+        let mut mutual_support_bonus = 0.0f32;
+        if p.mutual_support && min_enemy_d_dest <= 18.0 {
+            let mut covering_friends = 0u32;
+            for a in &allies_all {
+                if a.id == orig_u.id || !a.has_moved_phase {
+                    continue;
+                }
+                let (_, eff_r) = support_envelope(a);
+                let d_ally = coords_distance(sim_u.pos, a.pos);
+                if d_ally >= 2 && d_ally <= eff_r {
+                    let ally_los = calculate_los(
+                        &state.board,
+                        a.pos,
+                        a.elevation,
+                        a.height() == 0,
+                        sim_u.pos,
+                        sim_u.elevation,
+                        sim_u.height() == 0,
+                    );
+                    if ally_los.can_see {
+                        covering_friends += 1;
+                        if covering_friends >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            mutual_support_bonus = 2.4 * (covering_friends as f32);
+        }
+
+        // Multi-turn range closing pressure (`hyperAggression` vs. CASPAR uniform closing tempo)
         let range_excess = (leaf.d_focus - opt_range).max(0.0);
         let aggression_pen = if p.sniper_standoff {
             let d_ctr = coords_distance(sim_u.pos, board_center) as f32;
             // Only nudge sniper gently toward mid-board if still parked far behind the ridge & zero LOS
             if best_offense < 1.0 && d_ctr > mid_ridge_radius {
                 p.aggression_scale * (d_ctr - mid_ridge_radius)
+            } else {
+                0.0
+            }
+        } else if p.mutual_support {
+            if range_excess > 1.0 {
+                let own_speed = (orig_u.effective_run_mp().max(orig_u.effective_jump_mp()).max(1)) as f32;
+                let turns_to_close = range_excess / own_speed;
+                let damp = if best_offense >= 8.0 { 0.35 } else { 1.0 };
+                // TEMPO_REFERENCE_MP = 6.0 matches upstream `MutualSupportPathRanker`
+                p.aggression_scale * 6.0 * damp * turns_to_close
             } else {
                 0.0
             }
@@ -1600,7 +1880,7 @@ fn choose_movement_path_princess(
 
         let final_score =
             0.42 * leaf.coarse_score + bravery_mod + movement_mod - crowding_pen + exposure_adj
-                - aggression_pen;
+                + mutual_support_bonus - aggression_pen;
         refined.push((final_score, leaf.path.to_vec()));
     }
 
@@ -3054,5 +3334,111 @@ mod tests {
             "Expected CautiousSniper to kite/back away from Hunchback at d={init_d}, moved to {:?} (d={final_d})",
             dest_b
         );
+    }
+
+    #[test]
+    fn test_b25_caspar_mutual_support_cohesion_tempo_and_deployment() {
+        let base = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mm-data/data/mekfiles/meks/3039u/"
+        );
+        let aws_p = format!("{base}Awesome AWS-8Q.mtf");
+        let hbk_p = format!("{base}Hunchback HBK-4G.mtf");
+        let wvr_p = format!("{base}Wolverine WVR-6R.mtf");
+        if !std::path::Path::new(&aws_p).exists()
+            || !std::path::Path::new(&hbk_p).exists()
+            || !std::path::Path::new(&wvr_p).exists()
+        {
+            return;
+        }
+        assert_eq!(BotProfile::parse_str("caspar").unwrap(), BotProfile::CasparMutualSupport);
+        assert_eq!(BotProfile::CasparMutualSupport.as_str(), "caspar");
+
+        let aws = MechTemplate::from_file(&aws_p).unwrap();
+        let hbk = MechTemplate::from_file(&hbk_p).unwrap();
+        let wvr = MechTemplate::from_file(&wvr_p).unwrap();
+
+        // 1. SupportEnvelope: Awesome (3x PPC long range) must have much wider effective_range than Hunchback (AC/20 + ML)
+        let board = Board::new_clear(32, 17);
+        let u_aws = Unit::from_template(1, 0, 1, &aws, aws_p.clone(), Coords::new(2, 8), Facing::new(1), Some(&board));
+        let u_hbk = Unit::from_template(2, 0, 1, &hbk, hbk_p.clone(), Coords::new(2, 10), Facing::new(1), Some(&board));
+        let u_wvr = Unit::from_template(3, 0, 1, &wvr, wvr_p.clone(), Coords::new(2, 6), Facing::new(1), Some(&board));
+        let (aws_pk, aws_eff) = support_envelope(&u_aws);
+        let (hbk_pk, hbk_eff) = support_envelope(&u_hbk);
+        assert!(
+            aws_eff > hbk_eff && aws_eff >= 12 && hbk_pk <= 6,
+            "Unexpected SupportEnvelope: AWS=({aws_pk},{aws_eff}) vs HBK=({hbk_pk},{hbk_eff})"
+        );
+        let form_r = caspar_formation_radius(&[&u_aws, &u_hbk, &u_wvr]);
+        assert!((2.0..=12.0).contains(&form_r), "Formation radius out of bounds: {form_r}");
+
+        // 2. MutualSupportDeployment: 2nd unit deploys inside formation_radius of 1st deployed ally (>= 2 hexes away, not crowded)
+        let cached = CachedBoardGraph::from_board(&board);
+        let mut rng = FastRng::from_seed(2501);
+        let mut dep_u1 = u_aws.clone();
+        dep_u1.deployed = true;
+        dep_u1.pos = Coords::new(1, 4);
+        let mut dep_u2 = u_wvr.clone();
+        dep_u2.deployed = false;
+        let mut dep_e1 = Unit::from_template(4, 1, 2, &hbk, hbk_p.clone(), Coords::new(30, 8), Facing::new(4), Some(&board));
+        dep_e1.deployed = true;
+        let mut st_dep = GameState::new(
+            board.clone(),
+            "caspar_dep".to_string(),
+            vec![dep_u1, dep_u2, dep_e1],
+            15,
+            false,
+            &mut rng,
+        );
+        st_dep.phase = Phase::Deployment;
+        st_dep.active_player = 0;
+        let (_, tree_dep) = build_graph_and_action_tree(&st_dep, &cached, 0);
+        let p_dep = choose_bot_action_path_with_profile(&st_dep, &tree_dep, &mut rng, 0.0, BotProfile::CasparMutualSupport);
+        let act_dep = tree_dep.decode_path(&p_dep).unwrap();
+        let dep_dest = match act_dep {
+            crate::state::MacroAction::Deploy { dest, .. } => dest,
+            other => panic!("Expected Deploy action, got {:?}", other),
+        };
+        let d_ally = coords_distance(dep_dest, Coords::new(1, 4)) as f32;
+        assert!(
+            d_ally >= 2.0 && d_ally <= form_r + 1.0,
+            "Expected CASPAR MutualSupportDeployment within [2, {form_r}] of ally (1,4), deployed at {:?} (d={d_ally})",
+            dep_dest
+        );
+
+        // 3. Multi-round skirmish smoke check: CasparMutualSupport completes legal turns cleanly
+        let team = vec![
+            (crate::blk::UnitTemplate::Mek(aws), aws_p),
+            (crate::blk::UnitTemplate::Mek(wvr), wvr_p),
+        ];
+        let mut st_sk = GameState::new_combined_skirmish(
+            board.clone(),
+            "caspar_sk".to_string(),
+            &team,
+            &team,
+            6,
+            false,
+            true,
+            &mut rng,
+        );
+        let mut steps = 0usize;
+        while !st_sk.done && steps < 120 {
+            let (_, tr) = build_graph_and_action_tree(&st_sk, &cached, st_sk.active_player);
+            let p = choose_bot_action_path_with_profile(
+                &st_sk,
+                &tr,
+                &mut rng,
+                0.0,
+                if st_sk.active_player == 0 {
+                    BotProfile::CasparMutualSupport
+                } else {
+                    BotProfile::HardTactical
+                },
+            );
+            let act = tr.decode_path(&p).unwrap();
+            st_sk.apply_macro_action(act, &mut rng).unwrap();
+            steps += 1;
+        }
+        assert!(steps > 10, "Expected CASPAR skirmish to execute >10 legal turns, got {steps}");
     }
 }

@@ -284,6 +284,7 @@ public class PrincessOfflineTrainer {
                 Princess p2Bot;
                 if ("caspar".equals(botEngine)) {
                     p2Bot = new megamek.client.bot.caspar.Caspar(targetP2Name, "localhost", resolver.port);
+                    p2Bot.startPrecognition();
                 } else {
                     // Pass listenPort = 0 so P2 Princess does not stall 30s waiting on an unused BC socket
                     p2Bot = new RLDataCollectionPrincess(targetP2Name, "localhost", resolver.port, 0);

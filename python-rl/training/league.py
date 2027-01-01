@@ -47,6 +47,7 @@ from training.meta_utility import (
     CaraRiskUtility,
     ExploiterRiskMetaSampler,
 )
+from training.plr import PLRLevelStore
 from training.common import (
     compute_annealed_weight,
     enforce_gpu_thermal_guard,
@@ -712,6 +713,8 @@ def evaluate_head_to_head_rust(
     skill_diversity: bool = False,
     paired_mirror: bool = True,
     stitch_prob: float = 0.0,
+    asymmetric_prob: float = 0.0,
+    freeform_bv_prob: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Deterministic (`temp=0.0`), 50/50 mirrored head-to-head evaluation in `rust-sim` of
@@ -760,6 +763,8 @@ def evaluate_head_to_head_rust(
                 skill_diversity=skill_diversity,
                 paired_mirror=paired_mirror,
                 stitch_prob=stitch_prob,
+                asymmetric_prob=asymmetric_prob,
+                freeform_bv_prob=freeform_bv_prob,
             )
             obs_list = be.reset()
             while completed < num_matches:
@@ -817,6 +822,8 @@ def evaluate_head_to_head_rust(
                 skill_diversity=skill_diversity,
                 paired_mirror=paired_mirror,
                 stitch_prob=stitch_prob,
+                asymmetric_prob=asymmetric_prob,
+                freeform_bv_prob=freeform_bv_prob,
             )
             sides = [i % 2 for i in range(num_envs)]
             obs_list = be.reset()
@@ -912,6 +919,7 @@ class EloLeague:
             self._add_anchor("rust_hard_tactical_bot", "hard_tactical", initial_elo=1220.0)
         if use_archetype_anchors:
             for a_prof, a_name, a_elo in (
+                ("caspar", "rust_caspar_bot", 1215.0),
                 ("aggressive_swarm", "rust_aggressive_swarm_bot", 1200.0),
                 ("ruthless_flanker", "rust_ruthless_flanker_bot", 1210.0),
                 ("cautious_sniper", "rust_cautious_sniper_bot", 1190.0),
@@ -1166,7 +1174,11 @@ class NashLeagueCoordinator:
         paired_mirror_train: bool = False,
         stitch_prob: float = 0.0,
         asymmetric_prob: float = 0.0,
+        freeform_bv_prob: float = 0.0,
         center_control_weight: float = 0.0,
+        plr_replay_prob: float = 0.0,
+        plr_capacity: int = 2048,
+        plr_staleness_coef: float = 0.25,
         weight_decay: float = 1e-4,
         exploiter_div_h2_coef: float = 0.0,
         exploiter_div_rff_coef: float = 0.0,
@@ -1246,12 +1258,28 @@ class NashLeagueCoordinator:
         self.paired_mirror_train = bool(paired_mirror_train)
         self.stitch_prob = float(stitch_prob)
         self.asymmetric_prob = float(asymmetric_prob)
+        self.freeform_bv_prob = float(freeform_bv_prob)
         self.center_control_weight = float(center_control_weight)
+        self.plr_replay_prob = max(0.0, min(1.0, float(plr_replay_prob)))
+        self.plr_capacity = max(16, int(plr_capacity))
+        self.plr_staleness_coef = max(0.0, min(1.0, float(plr_staleness_coef)))
+        self.plr_store: Optional[PLRLevelStore] = (
+            PLRLevelStore(
+                capacity=self.plr_capacity,
+                replay_prob=self.plr_replay_prob,
+                staleness_coef=self.plr_staleness_coef,
+                seed=int(seed) + 2501,
+            )
+            if self.plr_replay_prob > 0.0
+            else None
+        )
+        self._resumed_plr_store: Optional[Dict[str, Any]] = None
         self.seed = int(seed)
         self.max_rounds = int(max_rounds)
         self.max_rounds_2sheet = None if max_rounds_2sheet is None else int(max_rounds_2sheet)
         # Keep deterministic CRN tournament / anchor evaluations strictly at standard 30/45 rules
-        self.eval_max_rounds = max(int(max_rounds), 30)
+        # for real training runs (`max_rounds >= 15`), while honoring explicit tiny `max_rounds` in smoke tests.
+        self.eval_max_rounds = max(int(max_rounds), 30) if int(max_rounds) >= 15 else int(max_rounds)
         self.exploiter_div_h2_coef = max(0.0, float(exploiter_div_h2_coef))
         self.exploiter_div_rff_coef = max(0.0, float(exploiter_div_rff_coef))
         self.exploiter_div_anneal_frac = max(0.0, min(1.0, float(exploiter_div_anneal_frac)))
@@ -1344,6 +1372,16 @@ class NashLeagueCoordinator:
         self._eval_scratch_agent: Optional[MegaMekAgent] = None
         if self.league_dir is not None and (self.league_dir / "league_state.json").is_file():
             self._load_league_state()
+        if self.plr_store is not None and self._resumed_plr_store is not None:
+            self.plr_store = PLRLevelStore.from_dict(self._resumed_plr_store)
+            self.plr_store.capacity = self.plr_capacity
+            self.plr_store.replay_prob = self.plr_replay_prob
+            self.plr_store.staleness_coef = self.plr_staleness_coef
+            print(
+                f"[NashLeague] Resumed PLRLevelStore ({len(self.plr_store)} levels, "
+                f"replay_prob={self.plr_replay_prob:.2f})",
+                flush=True,
+            )
         for r_name, r_meta in self._resumed_role_meta.items():
             if r_name not in self.roles:
                 self._non_active_role_steps += int(r_meta.get("total_env_steps", 0))
@@ -1453,6 +1491,7 @@ class NashLeagueCoordinator:
                 paired_mirror=self.paired_mirror_train,
                 stitch_prob=self.stitch_prob,
                 asymmetric_prob=self.asymmetric_prob,
+                freeform_bv_prob=self.freeform_bv_prob,
                 center_control_weight=self.center_control_weight,
             )
             # Initialize per-role outer-loop 1D CARA risk meta-sampler (strictly Exploiter-only!)
@@ -1499,6 +1538,8 @@ class NashLeagueCoordinator:
                 snapshot_cache=self.snapshot_cache,
                 device=device,
                 graph_kernel=self.graph_kernel,
+                plr_store=self.plr_store,
+                paired_mirror=self.paired_mirror_train,
             )
             self.trackers[role] = _RoleTracker(
                 role=role,
@@ -1819,6 +1860,7 @@ class NashLeagueCoordinator:
                 "prev_pfsp_dist": {k: round(float(v), 5) for k, v in self._prev_pfsp_dist.items()},
                 "roles": merged_roles,
                 "meta_samplers": {r: s.to_dict() for r, s in self.meta_samplers.items()},
+                "plr_store": None if self.plr_store is None else self.plr_store.to_dict(),
                 "members": [
                     {
                         "name": m.name,
@@ -1861,6 +1903,7 @@ class NashLeagueCoordinator:
         self._main_snap_counter = int(data.get("main_snap_counter", 0))
         self._resumed_role_meta = dict(data.get("roles") or {})
         self._resumed_meta_samplers = dict(data.get("meta_samplers") or {})
+        self._resumed_plr_store = data.get("plr_store")
         self._prev_pfsp_dist = {str(k): float(v) for k, v in (data.get("prev_pfsp_dist") or {}).items()}
         self.league.payoff = PayoffMatrix.from_dict(data.get("payoff") or {})
         self.league.payoff.online_decay = self.online_payoff_decay
@@ -2007,6 +2050,8 @@ class NashLeagueCoordinator:
                     skill_diversity=self.skill_diversity,
                     paired_mirror=True,
                     stitch_prob=self.stitch_prob,
+                    asymmetric_prob=self.asymmetric_prob,
+                    freeform_bv_prob=self.freeform_bv_prob,
                 )
                 self.eval_payoff.set_pair_counts("main", opp.name, h2h["wins"], h2h["losses"], h2h["draws"])
                 det_tac.add_inplace(h2h["tactical"])
@@ -2048,6 +2093,8 @@ class NashLeagueCoordinator:
                         skill_diversity=self.skill_diversity,
                         paired_mirror=True,
                         stitch_prob=self.stitch_prob,
+                        asymmetric_prob=self.asymmetric_prob,
+                        freeform_bv_prob=self.freeform_bv_prob,
                     )
                     self.eval_payoff.set_pair_counts(
                         opp.name,
@@ -2102,6 +2149,8 @@ class NashLeagueCoordinator:
                             skill_diversity=self.skill_diversity,
                             paired_mirror=True,
                             stitch_prob=self.stitch_prob,
+                            asymmetric_prob=self.asymmetric_prob,
+                            freeform_bv_prob=self.freeform_bv_prob,
                         )
                         self.eval_payoff.set_pair_counts(
                             snap.name, anc.name, cp_h2h["wins"], cp_h2h["losses"], cp_h2h["draws"]
@@ -2144,6 +2193,8 @@ class NashLeagueCoordinator:
                             skill_diversity=self.skill_diversity,
                             paired_mirror=True,
                             stitch_prob=self.stitch_prob,
+                            asymmetric_prob=self.asymmetric_prob,
+                            freeform_bv_prob=self.freeform_bv_prob,
                         )
                         self.eval_payoff.set_pair_counts(
                             snap_a.name, snap_b.name, cp_h2h["wins"], cp_h2h["losses"], cp_h2h["draws"]
@@ -2291,6 +2342,8 @@ class NashLeagueCoordinator:
                 skill_diversity=self.skill_diversity,
                 paired_mirror=True,
                 stitch_prob=self.stitch_prob,
+                asymmetric_prob=self.asymmetric_prob,
+                freeform_bv_prob=self.freeform_bv_prob,
             )
             ev4_wr = -1.0
             ev5_wr = -1.0
@@ -2755,6 +2808,9 @@ class NashLeagueCoordinator:
                     div_rff_coef=cur_div_rff,
                 )
                 self._record_chunk_outcomes(role, res["outcomes"])
+                if self.plr_store is not None:
+                    for ch_seeds, ch_pvls in res.get("chunk_pvl_records") or []:
+                        self.plr_store.update_pair_scores(ch_seeds, ch_pvls)
 
                 # Passively stream full-graph Delta_z occupancy into FIFO ring buffers
                 if self.exploiter_div_rff_coef > 0.0:
@@ -2848,11 +2904,24 @@ class NashLeagueCoordinator:
                     "learn_ms": float(res["learn_ms"]),
                     "roll_win_rate": float(res["roll_win_rate"]),
                 }
+                if self.plr_store is not None:
+                    plr_s = self.plr_store.stats()
+                    metrics["plr_size"] = plr_s["plr_size"]
+                    metrics["plr_replay_frac"] = plr_s["plr_replay_frac"]
+                    metrics["plr_mean_pvl"] = plr_s["plr_mean_pvl"]
+                else:
+                    metrics["plr_size"] = 0.0
+                    metrics["plr_replay_frac"] = 0.0
+                    metrics["plr_mean_pvl"] = 0.0
 
                 if self.writer is not None:
                     self.writer.add_scalar("League/MainElo", main_elo, cum_main_upd)
                     self.writer.add_scalar("League/NashExploitability", nash_expl, cum_main_upd)
                     self.writer.add_scalar("League/PoolSize", pool_size, cum_main_upd)
+                    if self.plr_store is not None:
+                        self.writer.add_scalar("PLR/PoolSize", metrics["plr_size"], cum_main_upd)
+                        self.writer.add_scalar("PLR/ReplayFrac", metrics["plr_replay_frac"], cum_main_upd)
+                        self.writer.add_scalar("PLR/MeanPVL", metrics["plr_mean_pvl"], cum_main_upd)
                     self.writer.add_scalar("VTrace/Rho_Mean", metrics["rho_mean"], cum_main_upd)
                     self.writer.add_scalar("VTrace/Rho_P10", metrics["rho_p10"], cum_main_upd)
                     self.writer.add_scalar("VTrace/PolicyLag", metrics["policy_lag"], cum_main_upd)
@@ -2887,10 +2956,15 @@ class NashLeagueCoordinator:
                         )
                         exp_info += f" LExp(g{le.gen_idx},u{le.gen_updates})={le_wr:.0%}{div_s}"
                     kl_s = f" KL={metrics['kl_ref']:.4f}" if self.kl_coef > 0.0 else ""
+                    plr_s_str = (
+                        f" PLR={int(metrics['plr_size'])}(rep={metrics['plr_replay_frac']:.0%},pvl={metrics['plr_mean_pvl']:.3f})"
+                        if self.plr_store is not None
+                        else ""
+                    )
                     print(
                         f"[NashLeague upd {main_upd:4d}/{total_main_updates}] steps={tot_steps_all:7d} ({sps:5.0f} sps) "
                         f"MainElo={main_elo:6.1f} expl={nash_expl:+.2f}({hardest_opp}) | "
-                        f"H={metrics['entropy']:.2f}{kl_s} hold={metrics['hold_fire_rate']:.1%} wpn={metrics['wpn_per_fire']:.2f} "
+                        f"H={metrics['entropy']:.2f}{kl_s}{plr_s_str} hold={metrics['hold_fire_rate']:.1%} wpn={metrics['wpn_per_fire']:.2f} "
                         f"cov={metrics['cover_rate']:.0%} foc={metrics['focus_fire_rate']:.0%} tmm={metrics['mean_tmm']:.2f} "
                         f"rho={metrics['rho_mean']:.3f}(p10={metrics['rho_p10']:.3f},lag={int(metrics['policy_lag'])}) "
                         f"||w||={metrics['weight_norm']:.1f}{exp_info}",
@@ -2937,6 +3011,8 @@ class NashLeagueCoordinator:
                         skill_diversity=self.skill_diversity,
                         paired_mirror=True,
                         stitch_prob=self.stitch_prob,
+                        asymmetric_prob=self.asymmetric_prob,
+                        freeform_bv_prob=self.freeform_bv_prob,
                     )
                     metrics["eval_win_rate"] = ev["win_rate"]
                     metrics["eval_score_rate"] = ev["score_rate"]
@@ -3094,6 +3170,9 @@ class NashLeagueCoordinator:
                             "roll_mean_tmm": round(metrics["mean_tmm"], 3),
                             "rho_p10": round(metrics["rho_p10"], 4),
                             "pool_size": pool_size,
+                            "plr_size": int(metrics["plr_size"]),
+                            "plr_replay_frac": round(float(metrics["plr_replay_frac"]), 4),
+                            "plr_mean_pvl": round(float(metrics["plr_mean_pvl"]), 5),
                             "elapsed_s": round(elapsed, 1),
                         }
                     )

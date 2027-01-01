@@ -150,6 +150,7 @@ class RolloutChunk:
     weapons_fired: int = 0
     tactical: TacticalTelemetry = field(default_factory=TacticalTelemetry)
     delta_z: Optional[torch.Tensor] = None  # (T, N, d_emb) full-graph R_180-sym Round-0 displacement (CPU)
+    pair_seeds: List[int] = field(default_factory=list)  # [N] dominant deterministic pair_seed per env (0 if PSI)
 
 
 # ---------------------------------------------------------------------------
@@ -182,8 +183,12 @@ class ModelReplicaSync:
         self.device = device
         self.use_amp = device.type == "cuda"
         self.actor_agent: MegaMekAgent = copy.deepcopy(learner_agent).to(device)
+        if hasattr(self.actor_agent, "set_grad_checkpoint"):
+            self.actor_agent.set_grad_checkpoint(False)
         self.actor_agent.eval()
         self._staging_agent: MegaMekAgent = copy.deepcopy(learner_agent).to(device)
+        if hasattr(self._staging_agent, "set_grad_checkpoint"):
+            self._staging_agent.set_grad_checkpoint(False)
         self._staging_agent.eval()
         for p in self.actor_agent.parameters():
             p.requires_grad_(False)
@@ -509,6 +514,8 @@ class SnapshotGPUCache:
 
     def _new_slot(self) -> MegaMekAgent:
         m = MegaMekAgent(**self._template_kwargs).to(self.device)
+        if hasattr(m, "set_grad_checkpoint"):
+            m.set_grad_checkpoint(False)
         m.eval()
         for p in m.parameters():
             p.requires_grad_(False)
@@ -601,6 +608,8 @@ class ImpalaActorWorker:
         snapshot_cache: Optional[SnapshotGPUCache] = None,
         device: Optional[torch.device] = None,
         graph_kernel: Optional[Any] = None,
+        plr_store: Optional[Any] = None,
+        paired_mirror: bool = False,
     ) -> None:
         self.worker_id = int(worker_id)
         self.role_name = str(role_name)
@@ -614,6 +623,8 @@ class ImpalaActorWorker:
         self.draw_payoff_provider = draw_payoff_provider
         self.device = device if device is not None else replica.device
         self.pin_memory = self.device.type == "cuda"
+        self.plr_store: Optional[Any] = plr_store
+        self.paired_mirror: bool = bool(paired_mirror)
 
         self._stop_event: Optional[threading.Event] = None
         self._obs_list: Optional[List[Any]] = None
@@ -624,6 +635,10 @@ class ImpalaActorWorker:
         self._env_ep_steps: List[int] = [0] * backend.num_envs
         self._pending_pre_step_rew: List[float] = [0.0] * backend.num_envs
         self._aborted_outcomes: List[EpisodeOutcome] = []
+        # Pair-synchronized PLR next-reset seed schedule (ensures (2k, 2k+1) share exact replayed seed)
+        self._env_ep_gen: List[int] = [0] * backend.num_envs
+        self._pair_gen_seeds: Dict[Tuple[int, int], Optional[int]] = {}
+        self._armed_next_seeds: List[Optional[int]] = [None] * backend.num_envs
         self.graph_kernel: Optional[Any] = graph_kernel
         self._env_psi0: List[Optional[torch.Tensor]] = [None] * backend.num_envs
         self.max_guard_mult: int = 48  # G_max = 48*T + 64 = 1600 at T=32 (>4x legal 6v1 ceiling)
@@ -636,14 +651,43 @@ class ImpalaActorWorker:
                 shared_lock=replica._lock,
             )
 
+    def _arm_plr_next_seeds(self, env_indices: Optional[Sequence[int]] = None) -> None:
+        """Pre-arm deterministic pair-synchronized PLR replay seeds for upcoming auto-resets."""
+        if self.plr_store is None or not hasattr(self.backend, "set_next_reset_pair_seeds"):
+            return
+        targets = range(self.backend.num_envs) if env_indices is None else env_indices
+        for i in targets:
+            next_g = self._env_ep_gen[i] + 1
+            if self.paired_mirror:
+                key = (i // 2, next_g)
+                if key in self._pair_gen_seeds:
+                    seed_opt = self._pair_gen_seeds.pop(key)
+                else:
+                    seed_opt = self.plr_store.sample_pair_seed()
+                    self._pair_gen_seeds[key] = seed_opt
+            else:
+                seed_opt = self.plr_store.sample_pair_seed()
+            self._armed_next_seeds[i] = seed_opt
+        # Prune any leaked stale keys if an env diverged by >32 generations
+        if len(self._pair_gen_seeds) > max(256, self.backend.num_envs * 8):
+            min_g = min(self._env_ep_gen)
+            self._pair_gen_seeds = {
+                k: v for k, v in self._pair_gen_seeds.items() if k[1] >= min_g
+            }
+        self.backend.set_next_reset_pair_seeds(self._armed_next_seeds)
+
     def reset_backend(self) -> None:
         self._obs_list = self.backend.reset()
         self._env_ep_steps = [0] * self.backend.num_envs
         self._pending_pre_step_rew = [0.0] * self.backend.num_envs
         self._env_psi0 = [None] * self.backend.num_envs
+        self._env_ep_gen = [0] * self.backend.num_envs
+        self._pair_gen_seeds.clear()
+        self._armed_next_seeds = [None] * self.backend.num_envs
         self._aborted_outcomes.clear()
         if self.two_player and self.opponent_selector is not None:
             self._env_opponents = [self.opponent_selector() for _ in range(self.backend.num_envs)]
+        self._arm_plr_next_seeds()
 
     @torch.no_grad()
     def _compute_chunk_delta_z(
@@ -728,12 +772,19 @@ class ImpalaActorWorker:
         traj_dones: List[torch.Tensor] = []
         outcomes: List[EpisodeOutcome] = []
         tac_tot = TacticalTelemetry()
+        has_seed_api = hasattr(self.backend, "current_pair_seeds")
+        cur_seeds: List[int] = self.backend.current_pair_seeds() if has_seed_api else [0] * num_envs
+        env_seed_counts: List[Dict[int, int]] = [{} for _ in range(num_envs)]
 
         for _t_idx in range(T):
             if self._stop_event is not None and self._stop_event.is_set():
                 self._obs_list = obs_list
                 self._aborted_outcomes.extend(outcomes)
                 return None
+            for i in range(num_envs):
+                s_i = int(cur_seeds[i])
+                if s_i != 0:
+                    env_seed_counts[i][s_i] = env_seed_counts[i].get(s_i, 0) + 1
             paths, mu_lps_cpu, vp_cpu, step_lps, _step_ver = self.replica.act_batch_obs(
                 obs_list,
                 collate_fn=self.backend.collate_obs,
@@ -744,8 +795,16 @@ class ImpalaActorWorker:
             tac_tot.add_inplace(extract_tactical_telemetry(obs_list, paths))
 
             step_res = self.backend.step(paths)
+            done_indices: List[int] = []
             for i in range(num_envs):
                 self._env_ep_steps[i] += 1
+                if bool(step_res.dones[i]):
+                    done_indices.append(i)
+                    self._env_ep_gen[i] += 1
+            if done_indices:
+                if has_seed_api:
+                    cur_seeds = self.backend.current_pair_seeds()
+                self._arm_plr_next_seeds(done_indices)
             for oc in step_res.outcomes:
                 oc.policy_steps = int(self._env_ep_steps[oc.env_idx])
                 self._env_ep_steps[oc.env_idx] = 0
@@ -763,6 +822,10 @@ class ImpalaActorWorker:
         # `learn_from_chunk` evaluates `boot_obs` directly under `learner_agent` (omega_k),
         # avoiding stale rollout-time V(g_T) mismatch and saving one GPU encoder pass per chunk.
         v_boot_cpu = torch.zeros(num_envs, dtype=torch.float32)
+        dom_pair_seeds = [
+            max(cnts.items(), key=lambda kv: kv[1])[0] if cnts else 0
+            for cnts in env_seed_counts
+        ]
 
         return RolloutChunk(
             worker_id=self.worker_id,
@@ -786,6 +849,7 @@ class ImpalaActorWorker:
             hold_fire_turns=tac_tot.hold_fire_turns,
             weapons_fired=tac_tot.weapons_fired,
             tactical=tac_tot,
+            pair_seeds=dom_pair_seeds,
         )
 
     def _collect_two_player(self, chunk_version: int) -> Optional[RolloutChunk]:
@@ -819,6 +883,9 @@ class ImpalaActorWorker:
         frozen: List[bool] = [False for _ in range(num_envs)]
         outcomes: List[EpisodeOutcome] = []
         tac_tot = TacticalTelemetry()
+        has_seed_api = hasattr(self.backend, "current_pair_seeds")
+        cur_seeds: List[int] = self.backend.current_pair_seeds() if has_seed_api else [0] * num_envs
+        env_seed_counts: List[Dict[int, int]] = [{} for _ in range(num_envs)]
 
         max_guard = T * int(self.max_guard_mult) + 64
 
@@ -920,6 +987,7 @@ class ImpalaActorWorker:
             dones_np = step_res.dones
             winners = step_res.winners
             from_psi_flags = step_res.from_psi_flags or [False] * num_envs
+            done_indices_tp: List[int] = []
 
             for i in range(num_envs):
                 if frozen[i]:
@@ -937,6 +1005,9 @@ class ImpalaActorWorker:
                 ):
                     r_main += float(self.draw_payoff_provider())
                 if players[i] == ms:
+                    s_i = int(cur_seeds[i])
+                    if s_i != 0:
+                        env_seed_counts[i][s_i] = env_seed_counts[i].get(s_i, 0) + 1
                     self._env_ep_steps[i] += 1
                     r_total = r_main + self._pending_pre_step_rew[i]
                     self._pending_pre_step_rew[i] = 0.0
@@ -982,8 +1053,14 @@ class ImpalaActorWorker:
                     )
                     self._env_ep_steps[i] = 0
                     self._pending_pre_step_rew[i] = 0.0
+                    self._env_ep_gen[i] += 1
+                    done_indices_tp.append(i)
                     # Draw a fresh episode-bound opponent ONLY for the new reset episode
                     self._env_opponents[i] = self.opponent_selector()
+            if done_indices_tp:
+                if has_seed_api:
+                    cur_seeds = self.backend.current_pair_seeds()
+                self._arm_plr_next_seeds(done_indices_tp)
             obs_list = next_obs
 
         self._obs_list = obs_list
@@ -1035,6 +1112,10 @@ class ImpalaActorWorker:
         dom_opp = max(opp_mix.items(), key=lambda kv: kv[1])[0] if opp_mix else "mixed"
         opp_summary = dom_opp if len(opp_mix) == 1 else f"mix({len(opp_mix)}:{dom_opp})"
         delta_z_cpu = self._compute_chunk_delta_z(obs_tn, paths_tn, done_tn)
+        dom_pair_seeds = [
+            max(cnts.items(), key=lambda kv: kv[1])[0] if cnts else 0
+            for cnts in env_seed_counts
+        ]
 
         return RolloutChunk(
             worker_id=self.worker_id,
@@ -1060,6 +1141,7 @@ class ImpalaActorWorker:
             weapons_fired=tac_tot.weapons_fired,
             tactical=tac_tot,
             delta_z=delta_z_cpu,
+            pair_seeds=dom_pair_seeds,
         )
 
     @torch.no_grad()
@@ -1451,6 +1533,8 @@ class ImpalaEngine:
         self.ref_agent: Optional[MegaMekAgent] = None
         if self.kl_coef > 0.0:
             self.ref_agent = copy.deepcopy(self.learner_agent).to(device)
+            if hasattr(self.ref_agent, "set_grad_checkpoint"):
+                self.ref_agent.set_grad_checkpoint(False)
             self.ref_agent.eval()
             for p in self.ref_agent.parameters():
                 p.requires_grad_(False)
@@ -1461,6 +1545,8 @@ class ImpalaEngine:
         self.div_ref_weights: List[float] = []
         if self.div_h2_coef > 0.0:
             ref0 = copy.deepcopy(self.learner_agent).to(device)
+            if hasattr(ref0, "set_grad_checkpoint"):
+                ref0.set_grad_checkpoint(False)
             ref0.eval()
             for p in ref0.parameters():
                 p.requires_grad_(False)
@@ -1494,6 +1580,8 @@ class ImpalaEngine:
             k = len(norm_mix)
             while len(self.div_ref_agents) < k:
                 m_copy = copy.deepcopy(self.learner_agent).to(self.device)
+                if hasattr(m_copy, "set_grad_checkpoint"):
+                    m_copy.set_grad_checkpoint(False)
                 m_copy.eval()
                 for p in m_copy.parameters():
                     p.requires_grad_(False)
@@ -1740,6 +1828,7 @@ class ImpalaEngine:
         grad_norm = 0.0
         weight_sum = 0.0
         slices_done = 0
+        chunk_pvl_records: List[Tuple[List[int], List[float]]] = []
 
         for item in prepared:
             ch = item["chunk"]
@@ -1749,6 +1838,7 @@ class ImpalaEngine:
             rew_tn = item["rew_tn"]
             done_tn = item["done_tn"]
             v_boot_preds = item["v_boot_preds"]
+            chunk_pvl = [0.0] * N
 
             chunk_n = N if (self.envs_per_step <= 0 or self.envs_per_step >= N) else self.envs_per_step
             env_order = list(range(N))
@@ -1899,10 +1989,23 @@ class ImpalaEngine:
                     weight_sum += slice_weight
                     slices_done += 1
 
+                    # Zero-cost per-env Positive Value Loss (PVL = mean_t max(0, v_t - V_omega(g_t))) for PLR
+                    pvl_slice = (
+                        torch.clamp(vt["v_targets"].detach() - v_preds_tn.detach(), min=0.0)
+                        .mean(dim=0)
+                        .cpu()
+                        .tolist()
+                    )
+                    for loc_j, eid in enumerate(e_ids):
+                        chunk_pvl[eid] = float(pvl_slice[loc_j])
+
                 # Intra-update thermal guardrail outside GPU lock so large-batch M_eff >= 6,144
                 # updates keep GPU core & GDDR7 memory strictly < 60C throughout backward accumulation.
                 if self.max_gpu_temp > 0 and (slices_done % 12 == 0):
                     enforce_gpu_thermal_guard(max_core_temp_c=self.max_gpu_temp)
+
+            if ch.pair_seeds and len(ch.pair_seeds) == N:
+                chunk_pvl_records.append((list(ch.pair_seeds), chunk_pvl))
 
         if self.accum_chunks:
             with self.replica._lock:
@@ -1979,4 +2082,7 @@ class ImpalaEngine:
             "outcomes": all_outcomes,
             "opponent_name": fresh_chunks[-1].opponent_name,
             "opponent_mix": opp_mix_agg,
+            "chunk_pvl_records": chunk_pvl_records,
+            "per_env_pvl": chunk_pvl_records[-1][1] if chunk_pvl_records else [],
+            "pair_seeds": chunk_pvl_records[-1][0] if chunk_pvl_records else [],
         }

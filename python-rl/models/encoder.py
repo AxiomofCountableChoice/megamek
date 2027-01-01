@@ -2,6 +2,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as _ckpt
 from torch_geometric.utils import to_dense_batch
 
 # Canonical 28 bidirectional HGT edge types matching schema/state_schema.json
@@ -475,6 +476,7 @@ class MegaMekHGTEncoder(nn.Module):
         num_process_layers: int = 2,
         schema_version: str = "1.0",
         relation_degree_norm: bool = True,
+        grad_checkpoint: bool = False,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -483,6 +485,7 @@ class MegaMekHGTEncoder(nn.Module):
         self.num_heads = num_heads
         self.schema_version = schema_version
         self.relation_degree_norm = bool(relation_degree_norm)
+        self.grad_checkpoint = bool(grad_checkpoint)
 
         if feature_dims is None:
             feature_dims = dict(DEFAULT_FEATURE_DIMS)
@@ -634,14 +637,34 @@ class MegaMekHGTEncoder(nn.Module):
         # 2. Multi-stage Residual HGT interleaved with Full-Board Perceiver Read-Process-Write
         # Fuse all 6 hexAdj_0..5 edge lists ONCE per forward pass instead of 6x per HGT layer!
         fused_hex_adj = ResidualHGTLayer.fuse_hex_adj_edges(edge_index_dict)
+        use_ckpt = bool(self.grad_checkpoint and self.training and torch.is_grad_enabled())
         for stage_idx, stage_layers in enumerate(self.hgt_stage_modules):
             for layer in stage_layers:
-                x_dict = layer(
-                    x_dict,
-                    edge_index_dict,
-                    edge_attr_dict,
-                    fused_hex_adj=fused_hex_adj,
-                )
+                if use_ckpt:
+                    def _run_hgt(h_hex, h_unit, h_weap, _layer=layer):
+                        out = _layer(
+                            {"hex": h_hex, "unit": h_unit, "weapon": h_weap},
+                            edge_index_dict,
+                            edge_attr_dict,
+                            fused_hex_adj=fused_hex_adj,
+                        )
+                        return out["hex"], out["unit"], out["weapon"]
+
+                    o_hex, o_unit, o_weap = _ckpt.checkpoint(
+                        _run_hgt,
+                        x_dict["hex"],
+                        x_dict["unit"],
+                        x_dict["weapon"],
+                        use_reentrant=False,
+                    )
+                    x_dict = {"hex": o_hex, "unit": o_unit, "weapon": o_weap}
+                else:
+                    x_dict = layer(
+                        x_dict,
+                        edge_index_dict,
+                        edge_attr_dict,
+                        fused_hex_adj=fused_hex_adj,
+                    )
             if stage_idx < len(self.interstitial_perceivers):
                 _, x_dict = self.interstitial_perceivers[stage_idx](
                     x_dict, self.node_type_emb, batch_vecs, batch_size

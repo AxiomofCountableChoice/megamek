@@ -68,6 +68,7 @@ class MegaMekAgent(nn.Module):
         schema_version: str = "1.0",
         relation_degree_norm: bool = True,
         use_move_unit_cross_attn: bool = True,
+        grad_checkpoint: bool = False,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -87,6 +88,7 @@ class MegaMekAgent(nn.Module):
             num_process_layers=num_process_layers,
             schema_version=schema_version,
             relation_degree_norm=relation_degree_norm,
+            grad_checkpoint=grad_checkpoint,
         )
 
         # 1. Single Attention-Pooled Scalar Critic over shared Perceiver memory M_t
@@ -104,6 +106,10 @@ class MegaMekAgent(nn.Module):
             num_decoder_layers=num_decoder_layers,
             use_move_unit_cross_attn=use_move_unit_cross_attn,
         )
+
+    def set_grad_checkpoint(self, enabled: bool) -> None:
+        """Toggle per-HGT-layer gradient checkpointing without altering weights or inference."""
+        self.encoder.grad_checkpoint = bool(enabled)
 
     def compute_values(self, memory: torch.Tensor) -> torch.Tensor:
         """Evaluate scalar Critic head over shared latent memory `M_t: (B, K+1, d)` -> `(B, 1)`."""

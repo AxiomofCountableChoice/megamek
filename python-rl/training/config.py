@@ -52,6 +52,7 @@ class EnvConfig:
     bot_profile: str = "princess_varied"
     psi_prob: Optional[float] = None
     asymmetric_prob: float = 0.0
+    freeform_bv_prob: float = 0.0
     center_control_weight: float = 0.0
 
 
@@ -89,6 +90,7 @@ class BatchConfig:
     envs_per_step: int = 4
     batch_size: int = 128
     accum_chunks: bool = True
+    grad_checkpoint: bool = False
     max_lag: int = 1
     num_actors: int = 1
 
@@ -153,6 +155,9 @@ class LeagueConfig:
     exploiter_meta_mode: str = "off"
     exploiter_meta_gamma: float = 0.85
     exploiter_meta_ucb_beta: float = 1.5
+    plr_replay_prob: float = 0.0
+    plr_capacity: int = 2048
+    plr_staleness_coef: float = 0.25
     online_payoff_decay: float = 0.98
     eval_every: int = 20
     eval_matches: int = 96
@@ -221,7 +226,8 @@ class TrainingConfig:
             f"maps={self.env.map_pool}/{self.env.map_size}(stitch={self.env.stitch_prob}) "
             f"units={self.env.unit_pool} | "
             f"rnds={self.env.max_rounds}/{self.env.max_rounds_2sheet or max(self.env.max_rounds, 45)} "
-            f"asym={self.env.asymmetric_prob:.2f} cc_w={self.env.center_control_weight:.2f} | "
+            f"asym={self.env.asymmetric_prob:.2f} ff={self.env.freeform_bv_prob:.2f} cc_w={self.env.center_control_weight:.2f} | "
+            f"plr={self.league.plr_replay_prob:.2f}(cap={self.league.plr_capacity},stale={self.league.plr_staleness_coef:.2f}) gckpt={self.batch.grad_checkpoint} | "
             f"div=({self.league.exploiter_div_h2_coef:.3f},{self.league.exploiter_div_rff_coef:.4f}) "
             f"meta={self.league.exploiter_meta_mode}(g={self.league.exploiter_meta_gamma:.2f},b={self.league.exploiter_meta_ucb_beta:.1f}) | "
             f"max_gpu={self.thermal.max_gpu_temp}C"

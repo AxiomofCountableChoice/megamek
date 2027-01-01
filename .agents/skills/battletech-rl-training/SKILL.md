@@ -69,6 +69,23 @@ This workspace skill encodes the empirically verified engineering practices and 
     --config python-rl/configs/stage2_league_v2_b24.toml \
     --render-dashboard python-rl/model_objects/league_d256_ca_b24/dashboard.html
   ```
+- **Track B2.5 (Stage 2A) Upstream `0.51.02.4` CASPAR Mutual-Support, Free-Form BV2 & Zero-Transition PLR (`configs/stage*_b25.toml`, `eval_fixed_ladder.py`):**
+  - **Upstream MegaMek `0.51.02.4` + Live `--bot-engine caspar`:** Pins Total Warfare (`OptionsConstants.RULES_TW`), mirrors TW p. 102 Depth-1 water partial cover `+1` in `rust-sim/src/combat.rs`, starts `Caspar`'s `Precognition` thread in `PrincessOfflineTrainer.java` (`32–85s` per 5v5 `32×17` match, `0` bridge errors), and restores `level="error"` on bot loggers in `log4j2.xml`. Pre-B2.5 baseline (`rl_d256_ca_b24_best.pt` vs. live CASPAR `hard4` on unseen `32×17`): **`87.5%` (`7–1`, `5.70×` BV)** on `core32`, **`62.5%` (`10–6`, `1.44×` BV, `HARD_UTILITY=1/4`)** on strictly unseen 51-chassis `full_3025_heldout`!
+  - **6th Rust Anchor (`rust_caspar_bot`), Free-Form BV2 (`freeform_bv_prob = 0.80`), & Zero-Transition PLR (`plr_replay_prob = 0.50`):** Ports upstream `SupportEnvelope`, `FormationGeometry`, `MutualSupportDeployment`, and `MutualSupportPathRanker` into `rust-sim/src/bot.rs` (`BotProfile::CasparMutualSupport`); adds `sample_freeform_bv2_lances` (`80%` independent `n0, n1 in {1..6}` within `<= 5%` skill-adjusted BV2 + `20%` exact mirror); and wires thread-safe `PLRLevelStore` (`training/plr.py`, ~32 B/level, pair-synchronized replay seeds, zero-cost antithetic pair-averaged PVL scoring directly from V-Trace targets).
+  - **Verified RTX 5090 `unroll_len = 64` Thermal & Throughput Geometry (`M_eff = 6,144`):** Benchmarked on `full_3025` + `full_plus_random` + `freeform_bv_prob=0.80` (`collate_rust_obs_batch` pre-allocated optimization: **`5.69 ms` vs. `52.75 ms` PyG, `9.3×` faster**):
+    - **`unroll_len = 64, chunks_per_update = 1, envs_per_step = 1, grad_checkpoint = false`** beat EVERY other arm on BOTH speed and thermals: **`129.3 SPS` sync (`47.5s/upd`), `13.06 GiB` VRAM, `52°C` peak (`145W`, `0` thermal pauses)** — matching the exact `64` graphs/slice footprint of B2.4 while **doubling V-Trace horizon `32 → 64`**! (By contrast, `grad_checkpoint = true` added `+35W` HGT recompute heat [`177–179W`], triggering `4–5` ThermalGuard pauses and dropping to `99–110 SPS`; `grad_checkpoint` remains available and exact-gradient-verified for larger future models in Track B2.6.)
+  ```bash
+  # Permanent Cross-Generational Fixed Benchmark Ladder (BT GLM + Nash across 6 Rust anchors)
+  python-rl/venv/bin/python3 python-rl/eval_fixed_ladder.py \
+    --unit-pools core32,full_3025_heldout --asymmetric-prob 0.50 --matches 16
+
+  # Track B2.5 Phase 2 Warm-Start from B2.4 Best: 60u Free-Form+PLR Stage 1B -> 120u Stage 2 League
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
+    --config python-rl/configs/stage1b_sparse_b25.toml
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python-rl/venv/bin/python3 python-rl/train_rl.py \
+    --config python-rl/configs/stage2_league_v2_b25.toml \
+    --render-dashboard python-rl/model_objects/league_d256_ca_b25/dashboard.html
+  ```
 - **Canonical Track B2.1 Phase 2 Tabula Rasa Runbook (RTX 5090, `< 60°C` Thermal Guard):**
   ```bash
   # (Optional, already generated) Refresh procedural MegaMek map bank (300 clean maps in ~1.3s CPU)

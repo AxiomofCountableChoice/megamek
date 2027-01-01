@@ -2102,10 +2102,22 @@ def test_b19_large_batch_microbatch_infer_and_multi_chunk_accum(fast_assets):
                     f"Grad {n1} diverged between multi-chunk and merged 2N chunk: "
                     f"max_diff={(p1.grad - p2.grad).abs().max().item()}"
                 )
-            assert torch.allclose(p1, p2, atol=5e-4), (
-                f"Param {n1} diverged between multi-chunk and merged 2N chunk: "
-                f"max_diff={(p1 - p2).abs().max().item()}"
-            )
+                # Step-1 AdamW `g / (|g| + 1e-8)` is discontinuous at |g| ~ 1e-8; assert strict 1e-4
+                # parity on all active entries (|g| > 1e-5) and < 1e-5 mean diff across the whole tensor.
+                diff_p = (p1 - p2).abs()
+                active = p1.grad.abs() > 1e-5
+                if bool(active.any()):
+                    assert float(diff_p[active].max().item()) < 1e-4, (
+                        f"Active param {n1} diverged: max_diff={diff_p[active].max().item()}"
+                    )
+                assert float(diff_p.mean().item()) < 1e-5, (
+                    f"Mean param {n1} diverged: mean_diff={diff_p.mean().item()}"
+                )
+            else:
+                assert torch.allclose(p1, p2, atol=1e-5), (
+                    f"Param {n1} diverged between multi-chunk and merged 2N chunk: "
+                    f"max_diff={(p1 - p2).abs().max().item()}"
+                )
     finally:
         be.close()
 
@@ -3500,6 +3512,262 @@ def test_b24_league_outer_loop_meta_risk_smoke_and_resume(fast_assets, tmp_path:
     finally:
         for tr in coord2.trackers.values():
             tr.backend.close()
+
+
+def test_b25_freeform_bv2_balance_and_deterministic_pair_seed_replay():
+    """
+    Verify Track B2.5 Free-Form BV2 sampler & deterministic `pair_seed` replay in `rust_sim`:
+      1. `freeform_bv_prob=0.80` produces diverse unit counts in `{1..6}` including uneven battles
+         (`n0 != n1`) and paired-mirror symmetry `(2k == 2k+1)`.
+      2. Re-injecting any recorded `pair_seed` via `set_next_reset_pair_seeds` deterministically
+         reproduces the exact same `(team0, team1)` rosters on any worker index.
+    """
+    from training.common import default_training_assets
+
+    boards, mechs = default_training_assets("combined_arms", map_size="mixed", unit_pool="core32")
+    vec = rust_sim.VecBattleTechEnv(
+        24,
+        boards[:4],
+        mechs,
+        team_size=4,
+        seed=25001,
+        max_rounds=20,
+        team_sizes=[2, 3, 4, 5],
+        use_deployment=True,
+        force_mix="combined_arms",
+        skill_diversity=True,
+        paired_mirror=True,
+        stitch_prob=0.5,
+        freeform_bv_prob=0.80,
+    )
+    seeds0 = vec.current_pair_seeds()
+    rosters0 = vec.worker_rosters()
+    counts0 = vec.worker_team_counts()
+    assert len(seeds0) == 24 and all(s != 0 for s in seeds0)
+    # Paired mirror invariant: every (2k, 2k+1) pair shares exact seed & rosters
+    for k in range(0, 24, 2):
+        assert seeds0[k] == seeds0[k + 1], f"Pair {k} seeds diverged: {seeds0[k]} vs {seeds0[k+1]}"
+        assert rosters0[k] == rosters0[k + 1], f"Pair {k} rosters diverged!"
+
+    # Across 2 resets (48 pair slots), verify uneven unit counts & 1..6 range appear naturally
+    all_counts = list(counts0)
+    vec.reset_all()
+    all_counts.extend(vec.worker_team_counts())
+    assert all(1 <= n0 <= 6 and 1 <= n1 <= 6 for n0, n1 in all_counts)
+    assert any(n0 != n1 for n0, n1 in all_counts), f"Expected uneven Free-Form battles, got {all_counts[:12]}"
+
+    # Deterministic PLR replay check: replay `seeds0[0]` onto worker 10 and `seeds0[2]` onto worker 11
+    replay_req = [None] * 24
+    replay_req[10] = seeds0[0]
+    replay_req[11] = seeds0[2]
+    vec.set_next_reset_pair_seeds(replay_req)
+    vec.reset_all()
+    seeds_rep = vec.current_pair_seeds()
+    rosters_rep = vec.worker_rosters()
+    assert seeds_rep[10] == seeds0[0] and rosters_rep[10] == rosters0[0]
+    assert seeds_rep[11] == seeds0[2] and rosters_rep[11] == rosters0[2]
+
+
+def test_b25_plr_pair_averaged_pvl_priority_staleness_and_resume():
+    """Verify Zero-Transition `PLRLevelStore`: antithetic pair averaging, rank priority, staleness, eviction, JSON resume."""
+    from training.plr import PLRLevelStore
+
+    store = PLRLevelStore(
+        capacity=16,
+        replay_prob=1.0,
+        score_temp=0.30,
+        staleness_coef=0.0,
+        ewma_alpha=1.0,
+        min_fill=2,
+        seed=2502,
+    )
+    # Pair-averaged PVL: two opposite sides sharing seed 101 with 0.90 and 0.10 -> exact 0.50
+    store.update_pair_scores([101, 101, 202, 202, 0], [0.90, 0.10, 0.02, 0.02, 9.99], step=1)
+    assert 0 not in store.levels and len(store) == 2
+    assert abs(store.levels[101]["score"] - 0.50) < 1e-6
+    assert abs(store.levels[202]["score"] - 0.02) < 1e-6
+
+    # Rank-based score priority strongly favors higher-PVL seed 101 over seed 202
+    draws = [store.sample_pair_seed(step=2) for _ in range(400)]
+    c101 = sum(1 for d in draws if d == 101)
+    assert c101 > 320, f"Expected rank-prioritized PLR to strongly favor high-PVL seed 101, got {c101}/400"
+
+    # Staleness mixture revives an old low-PVL seed when step advances far ahead
+    store.staleness_coef = 0.50
+    store.levels[101]["last_seen"] = 1000
+    store.levels[202]["last_seen"] = 1
+    draws_stale = [store.sample_pair_seed(step=1000) for _ in range(400)]
+    # Reset last_seen inside loop isn't needed for first check: at least some draws hit 202
+    assert any(d == 202 for d in draws_stale), "Staleness component must revive unvisited old levels"
+
+    # Capacity eviction drops lowest-score level while keeping highest-PVL seed 101
+    for s_i in range(300, 322):
+        store.update_pair_scores([s_i], [0.05 + 0.01 * (s_i - 300)], step=1010 + s_i)
+    assert len(store) == 16
+    assert 101 in store.levels and 202 not in store.levels
+
+    # 50/50 fresh vs replay ratio
+    store.replay_prob = 0.50
+    mix_draws = [store.sample_pair_seed(step=1500) for _ in range(400)]
+    n_none = sum(1 for d in mix_draws if d is None)
+    assert 150 <= n_none <= 250, f"Expected ~50% fresh (None) draws, got {n_none}/400"
+
+    # Exact JSON round-trip
+    restored = PLRLevelStore.from_dict(store.to_dict())
+    assert len(restored) == len(store)
+    assert restored.step_counter == store.step_counter
+    assert abs(restored.levels[101]["score"] - store.levels[101]["score"]) < 1e-5
+
+
+def test_b25_grad_checkpoint_exact_grad_parity_and_fast_collation(fast_assets):
+    """
+    Verify Track B2.5 Throughput & Memory Optimizations:
+      1. `MegaMekAgent(grad_checkpoint=True)` matches `grad_checkpoint=False` in `state_dict`
+         keys, forward outputs, AND every single parameter gradient (`atol=1e-5`).
+      2. Optimized pre-allocated `collate_rust_obs_batch` matches `Batch.from_data_list`
+         bit-for-bit across all node features, all 28 edge indices, all 3 edge_attrs, and `y_sequence`.
+    """
+    import copy
+    from torch_geometric.data import Batch
+
+    boards, mechs = fast_assets
+    vec = rust_sim.VecBattleTechEnv(4, boards, mechs, team_size=2, seed=2503, max_rounds=10)
+    obs_list = list(vec.reset_all())
+    paths = vec.bot_action_paths(0.0, "princess")
+    # Advance one step so we also have mixed phases / edges
+    obs2, _, _, _ = vec.step_batch(paths)
+    paths2 = vec.bot_action_paths(0.0, "princess")
+    mix_obs = obs_list + list(obs2)
+    mix_paths = paths + paths2
+
+    # 1. Exact bit-for-bit parity between optimized collate_rust_obs_batch and Batch.from_data_list
+    fast_b = collate_rust_obs_batch(mix_obs, y_sequences=mix_paths, device=torch.device("cpu"))
+    ref_b = Batch.from_data_list(
+        [obs_to_heterodata(o, y_sequence=y, device=None) for o, y in zip(mix_obs, mix_paths)]
+    )
+    assert torch.equal(fast_b.global_context, ref_b.global_context)
+    assert torch.equal(fast_b.y_sequence, ref_b.y_sequence)
+    for nt in ("hex", "unit", "weapon", "action"):
+        assert torch.equal(fast_b[nt].x, ref_b[nt].x), f"Mismatch in {nt}.x"
+        assert torch.equal(fast_b[nt].batch, ref_b[nt].batch), f"Mismatch in {nt}.batch"
+        assert torch.equal(fast_b[nt].ptr, ref_b[nt].ptr), f"Mismatch in {nt}.ptr"
+    for et in ref_b.edge_types:
+        assert torch.equal(fast_b[et].edge_index, ref_b[et].edge_index), f"Mismatch in edge_index {et}"
+        if "edge_attr" in ref_b[et]:
+            assert torch.equal(fast_b[et].edge_attr, ref_b[et].edge_attr), f"Mismatch in edge_attr {et}"
+
+    # 2. Exact forward & backward gradient parity between grad_checkpoint=False and grad_checkpoint=True
+    cpu = torch.device("cpu")
+    torch.manual_seed(2504)
+    ag_std = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(2, 1), grad_checkpoint=False).to(cpu)
+    ag_ckpt = copy.deepcopy(ag_std)
+    ag_ckpt.set_grad_checkpoint(True)
+    assert list(ag_std.state_dict().keys()) == list(ag_ckpt.state_dict().keys())
+
+    ag_std.train()
+    ag_ckpt.train()
+    lp0, ent0, vp0, _, _ = ag_std.evaluate_actions(fast_b)
+    loss0 = -(lp0.mean() + 0.01 * ent0.mean()) + vp0.pow(2).mean()
+    loss0.backward()
+
+    lp1, ent1, vp1, _, _ = ag_ckpt.evaluate_actions(fast_b)
+    loss1 = -(lp1.mean() + 0.01 * ent1.mean()) + vp1.pow(2).mean()
+    loss1.backward()
+
+    assert torch.allclose(lp0, lp1, atol=1e-5), f"Log-prob drift: {(lp0 - lp1).abs().max().item()}"
+    assert torch.allclose(vp0, vp1, atol=1e-5), f"Value drift: {(vp0 - vp1).abs().max().item()}"
+    for (n0, p0), (n1, p1) in zip(ag_std.named_parameters(), ag_ckpt.named_parameters()):
+        assert n0 == n1
+        if p0.grad is None:
+            assert p1.grad is None
+        else:
+            assert p1.grad is not None
+            assert torch.allclose(p0.grad, p1.grad, atol=1e-5), (
+                f"Grad drift on {n0}: max={(p0.grad - p1.grad).abs().max().item():.3e}"
+            )
+
+
+def test_b25_caspar_anchor_and_plr_league_smoke(fast_assets, tmp_path: Path):
+    """Verify 6th `rust_caspar_bot` anchor, Free-Form BV2, PLRLevelStore PVL updates, JSON persistence & resume."""
+    import copy
+    import json
+    from training.league import EloLeague, NashLeagueCoordinator
+
+    # 1. All 6 Rust tactical anchors registered cleanly when use_archetype_anchors=True
+    el = EloLeague(bot_profile="princess_varied", use_archetype_anchors=True)
+    anc_names = {a.name for a in el.anchors()}
+    assert "rust_caspar_bot" in anc_names, f"Missing rust_caspar_bot in {anc_names}"
+    assert len(anc_names) == 6, f"Expected 6 Rust tactical anchors, got {len(anc_names)}: {anc_names}"
+
+    # 2. End-to-end NashLeagueCoordinator smoke with freeform_bv_prob=0.80 + PLR + grad_checkpoint
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2505)
+    ag = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1), grad_checkpoint=True).to(cpu)
+    lg_dir = tmp_path / "lg_b25"
+
+    coord = NashLeagueCoordinator(
+        main_agent=ag,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main", "main_exploiter"),
+        role_weights={"main": 1, "main_exploiter": 1},
+        team_size=1,
+        num_envs=4,
+        unroll_length=3,
+        envs_per_step=2,
+        max_lag=0,
+        min_exploiter_updates=2,
+        max_exploiter_updates=4,
+        snapshot_every=2,
+        tournament_matches=0,
+        paired_mirror_train=True,
+        freeform_bv_prob=0.80,
+        plr_replay_prob=0.50,
+        plr_capacity=64,
+        plr_staleness_coef=0.25,
+        league_dir=lg_dir,
+        max_gpu_temp=0,
+        seed=2505,
+    )
+    assert coord.plr_store is not None
+    # Verify inference replicas disabled grad_checkpoint while learner retains it
+    assert coord.trackers["main"].engine.learner_agent.encoder.grad_checkpoint is True
+    assert coord.trackers["main"].engine.replica.actor_agent.encoder.grad_checkpoint is False
+
+    res = coord.run(total_main_updates=2, eval_every=2, eval_matches=2)
+    assert len(coord.plr_store) > 0, "Expected PLRLevelStore to populate from PVL scores"
+    assert res["history"][-1]["plr_size"] > 0
+
+    state = json.loads((lg_dir / "league_state.json").read_text(encoding="utf-8"))
+    assert state.get("plr_store") is not None
+    assert len(state["plr_store"]["levels"]) == len(coord.plr_store)
+
+    # Resume and verify PLRLevelStore restores cleanly
+    coord2 = NashLeagueCoordinator(
+        main_agent=copy.deepcopy(ag),
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main",),
+        team_size=1,
+        num_envs=4,
+        unroll_length=3,
+        max_lag=0,
+        plr_replay_prob=0.50,
+        plr_capacity=64,
+        league_dir=lg_dir,
+        max_gpu_temp=0,
+        seed=2506,
+    )
+    try:
+        assert coord2.plr_store is not None
+        assert len(coord2.plr_store) == len(coord.plr_store)
+    finally:
+        for tr in coord2.trackers.values():
+            tr.backend.close()
+
 
 
 

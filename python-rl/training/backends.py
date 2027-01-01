@@ -482,6 +482,7 @@ class RustSimBackend:
         stitch_prob: float = 0.0,
         asymmetric_prob: float = 0.0,
         asymmetric_archetype: Optional[str] = None,
+        freeform_bv_prob: float = 0.0,
         center_control_weight: float = 0.0,
     ) -> None:
         import rust_sim  # type: ignore
@@ -513,6 +514,7 @@ class RustSimBackend:
             max_rounds_2sheet=(
                 None if max_rounds_2sheet is None else int(max_rounds_2sheet)
             ),
+            freeform_bv_prob=float(freeform_bv_prob),
         )
         self.gamma = float(gamma)
         self.vec.set_bot_profile(bot_profile)
@@ -540,6 +542,20 @@ class RustSimBackend:
 
     def set_asymmetric_prob(self, prob: float) -> None:
         self.vec.set_asymmetric_prob(float(prob))
+
+    def set_freeform_bv_prob(self, prob: float) -> None:
+        self.vec.set_freeform_bv_prob(float(prob))
+
+    def current_pair_seeds(self) -> List[int]:
+        return [int(s) for s in self.vec.current_pair_seeds()]
+
+    def last_done_pair_seeds(self) -> List[int]:
+        return [int(s) for s in self.vec.last_done_pair_seeds()]
+
+    def set_next_reset_pair_seeds(self, seeds: Sequence[Optional[int]]) -> None:
+        self.vec.set_next_reset_pair_seeds(
+            [None if s is None else int(s) for s in seeds]
+        )
 
     def set_psi(self, psi_prob: float, max_pool: int = 64) -> None:
         self.vec.set_psi(float(psi_prob), int(max_pool))

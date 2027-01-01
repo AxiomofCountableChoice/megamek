@@ -18,6 +18,16 @@ EDGE_KEY_TO_TUPLE = {f"{s}__{r}__{d}": (s, r, d) for (s, r, d) in DEFAULT_METADA
 EDGE_TUPLES = list(DEFAULT_METADATA[1])
 EDGE_KEYS = [f"{s}__{r}__{d}" for (s, r, d) in EDGE_TUPLES]
 EDGE_ATTR_KEYS = {f"{s}__{r}__{d}": ((s, r, d), dim) for (s, r, d), dim in DEFAULT_EDGE_ATTR_DIMS.items()}
+_EDGE_SPECS = tuple(
+    (
+        f"{s}__{r}__{d}",
+        (s, r, d),
+        s,
+        d,
+        int(DEFAULT_EDGE_ATTR_DIMS.get((s, r, d), 0)),
+    )
+    for (s, r, d) in EDGE_TUPLES
+)
 
 
 def obs_to_heterodata(
@@ -111,132 +121,156 @@ def collate_rust_obs_batch(
 
     batch = HeteroData()
 
-    # 1. Node feature concatenation + ptr / batch vectors
-    node_counts = {"hex": [], "unit": [], "weapon": [], "action": []}
-    for obs in obs_list:
-        node_counts["hex"].append(obs["hex_x"].shape[0])
-        node_counts["unit"].append(obs["unit_x"].shape[0])
-        node_counts["weapon"].append(obs["weapon_x"].shape[0])
-        node_counts["action"].append(obs["action_x"].shape[0])
+    # 1. Node feature pre-allocated contiguous buffers + ptr / batch vectors
+    hex_counts = np.empty(n, dtype=np.int64)
+    unit_counts = np.empty(n, dtype=np.int64)
+    weap_counts = np.empty(n, dtype=np.int64)
+    act_counts = np.empty(n, dtype=np.int64)
+    for i, obs in enumerate(obs_list):
+        hex_counts[i] = obs["hex_x"].shape[0]
+        unit_counts[i] = obs["unit_x"].shape[0]
+        weap_counts[i] = obs["weapon_x"].shape[0]
+        act_counts[i] = obs["action_x"].shape[0]
 
     ptrs: Dict[str, np.ndarray] = {}
-    for nt, counts in node_counts.items():
+    ar_n = np.arange(n, dtype=np.int64)
+    for nt, counts in (
+        ("hex", hex_counts),
+        ("unit", unit_counts),
+        ("weapon", weap_counts),
+        ("action", act_counts),
+    ):
         ptr = np.zeros(n + 1, dtype=np.int64)
         np.cumsum(counts, out=ptr[1:])
         ptrs[nt] = ptr
         batch[nt].ptr = torch.from_numpy(ptr)
-        batch[nt].batch = torch.from_numpy(
-            np.repeat(np.arange(n, dtype=np.int64), counts)
-        )
+        batch[nt].batch = torch.from_numpy(np.repeat(ar_n, counts))
 
-    batch["hex"].x = torch.from_numpy(
-        np.concatenate([obs["hex_x"] for obs in obs_list], axis=0).astype(np.float32, copy=False)
-    )
-    batch["unit"].x = torch.from_numpy(
-        np.concatenate([obs["unit_x"] for obs in obs_list], axis=0).astype(np.float32, copy=False)
-    )
-    batch["weapon"].x = torch.from_numpy(
-        np.concatenate([obs["weapon_x"] for obs in obs_list], axis=0).astype(np.float32, copy=False)
-    )
-    batch.global_context = torch.from_numpy(
-        np.stack([obs["global_context"] for obs in obs_list], axis=0).astype(np.float32, copy=False)
-    )
+    hex_ptr = ptrs["hex"]
+    unit_ptr = ptrs["unit"]
+    weap_ptr = ptrs["weapon"]
+    act_ptr = ptrs["action"]
+    tot_h = int(hex_ptr[-1])
+    tot_u = int(unit_ptr[-1])
+    tot_w = int(weap_ptr[-1])
+    total_a = int(act_ptr[-1])
 
-    # 2. Offset & concatenate all 28 bidirectional HGT edges (+ SE(2) edge_attr where present)
-    for key, (src_t, rel, dst_t) in zip(EDGE_KEYS, EDGE_TUPLES):
+    hex_dim = int(obs_list[0]["hex_x"].shape[1])
+    unit_dim = int(obs_list[0]["unit_x"].shape[1])
+    weap_dim = int(obs_list[0]["weapon_x"].shape[1])
+    gctx_dim = int(obs_list[0]["global_context"].shape[0])
+
+    hex_x_out = np.empty((tot_h, hex_dim), dtype=np.float32)
+    unit_x_out = np.empty((tot_u, unit_dim), dtype=np.float32)
+    weap_x_out = np.empty((tot_w, weap_dim), dtype=np.float32)
+    gctx_out = np.empty((n, gctx_dim), dtype=np.float32)
+    for i, obs in enumerate(obs_list):
+        if hex_ptr[i + 1] > hex_ptr[i]:
+            hex_x_out[hex_ptr[i] : hex_ptr[i + 1]] = obs["hex_x"]
+        if unit_ptr[i + 1] > unit_ptr[i]:
+            unit_x_out[unit_ptr[i] : unit_ptr[i + 1]] = obs["unit_x"]
+        if weap_ptr[i + 1] > weap_ptr[i]:
+            weap_x_out[weap_ptr[i] : weap_ptr[i + 1]] = obs["weapon_x"]
+        gctx_out[i] = obs["global_context"]
+
+    batch["hex"].x = torch.from_numpy(hex_x_out)
+    batch["unit"].x = torch.from_numpy(unit_x_out)
+    batch["weapon"].x = torch.from_numpy(weap_x_out)
+    batch.global_context = torch.from_numpy(gctx_out)
+
+    # 2. Pre-allocated zero-temp-alloc offset fills for all 28 bidirectional HGT edges (+ SE(2) edge_attr)
+    obs_edges = [obs["edges"] for obs in obs_list]
+    obs_edge_attrs = [obs.get("edge_attr") for obs in obs_list]
+    for key, etuple, src_t, dst_t, attr_dim in _EDGE_SPECS:
         src_ptr = ptrs[src_t]
         dst_ptr = ptrs[dst_t]
-        src_parts = []
-        dst_parts = []
-        has_attr = key in EDGE_ATTR_KEYS
-        attr_parts = [] if has_attr else None
-        for i, obs in enumerate(obs_list):
-            arr = obs["edges"].get(key)
+        total_e = 0
+        arrs: List[Optional[np.ndarray]] = [None] * n
+        for i in range(n):
+            arr = obs_edges[i].get(key)
             if arr is not None and arr.shape[1] > 0:
-                src_parts.append(arr[0] + src_ptr[i])
-                dst_parts.append(arr[1] + dst_ptr[i])
-                if has_attr:
-                    ea_map = obs.get("edge_attr") or {}
-                    ea = ea_map.get(key)
-                    if ea is not None and ea.shape[0] == arr.shape[1]:
-                        attr_parts.append(ea)
-                    else:
-                        attr_parts.append(np.zeros((arr.shape[1], EDGE_ATTR_KEYS[key][1]), dtype=np.float32))
-        if src_parts:
-            ei = np.stack(
-                [np.concatenate(src_parts, axis=0), np.concatenate(dst_parts, axis=0)],
-                axis=0,
-            ).astype(np.int64, copy=False)
-            batch[(src_t, rel, dst_t)].edge_index = torch.from_numpy(ei)
-            if has_attr:
-                batch[(src_t, rel, dst_t)].edge_attr = torch.from_numpy(
-                    np.concatenate(attr_parts, axis=0).astype(np.float32, copy=False)
-                )
-        else:
-            batch[(src_t, rel, dst_t)].edge_index = torch.empty((2, 0), dtype=torch.long)
-            if has_attr:
-                batch[(src_t, rel, dst_t)].edge_attr = torch.empty(
-                    (0, EDGE_ATTR_KEYS[key][1]), dtype=torch.float32
-                )
+                arrs[i] = arr
+                total_e += int(arr.shape[1])
 
-    # 3. Concatenate ActionTree tensors (indices remain graph-local; actor adds ptr[batch])
-    total_a = int(ptrs["action"][-1])
+        if total_e > 0:
+            ei = np.empty((2, total_e), dtype=np.int64)
+            ei0, ei1 = ei[0], ei[1]
+            ea_out = np.empty((total_e, attr_dim), dtype=np.float32) if attr_dim > 0 else None
+            cur = 0
+            for i in range(n):
+                arr = arrs[i]
+                if arr is None:
+                    continue
+                m = int(arr.shape[1])
+                nxt = cur + m
+                s_off = int(src_ptr[i])
+                d_off = int(dst_ptr[i])
+                if s_off == 0:
+                    ei0[cur:nxt] = arr[0]
+                else:
+                    np.add(arr[0], s_off, out=ei0[cur:nxt])
+                if d_off == 0:
+                    ei1[cur:nxt] = arr[1]
+                else:
+                    np.add(arr[1], d_off, out=ei1[cur:nxt])
+                if ea_out is not None:
+                    ea_map = obs_edge_attrs[i]
+                    ea = ea_map.get(key) if ea_map is not None else None
+                    if ea is not None and ea.shape[0] == m:
+                        ea_out[cur:nxt] = ea
+                    else:
+                        ea_out[cur:nxt] = 0.0
+                cur = nxt
+            batch[etuple].edge_index = torch.from_numpy(ei)
+            if ea_out is not None:
+                batch[etuple].edge_attr = torch.from_numpy(ea_out)
+        else:
+            batch[etuple].edge_index = torch.empty((2, 0), dtype=torch.long)
+            if attr_dim > 0:
+                batch[etuple].edge_attr = torch.empty((0, attr_dim), dtype=torch.float32)
+
+    # 3. Pre-allocated contiguous ActionTree tensors (indices remain graph-local; actor adds ptr[batch])
     if total_a > 0:
-        batch["action"].x = torch.from_numpy(
-            np.concatenate([obs["action_x"] for obs in obs_list], axis=0).astype(
-                np.float32, copy=False
-            )
-        )
-        batch["action"].action_type_id = torch.from_numpy(
-            np.concatenate([obs["action_type"] for obs in obs_list], axis=0).astype(
-                np.int64, copy=False
-            )
-        )
-        batch["action"].parent_idx = torch.from_numpy(
-            np.concatenate([obs["parent_idx"] for obs in obs_list], axis=0).astype(
-                np.int64, copy=False
-            )
-        )
-        batch["action"].next_parent_idx = torch.from_numpy(
-            np.concatenate([obs["next_parent"] for obs in obs_list], axis=0).astype(
-                np.int64, copy=False
-            )
-        )
-        batch["action"].source_unit_idx = torch.from_numpy(
-            np.concatenate([obs["source_unit_idx"] for obs in obs_list], axis=0).astype(
-                np.int64, copy=False
-            )
-        )
-        batch["action"].target_node_idx = torch.from_numpy(
-            np.concatenate([obs["target_node_idx"] for obs in obs_list], axis=0).astype(
-                np.int64, copy=False
-            )
-        )
-        batch["action"].target_node_kind = torch.from_numpy(
-            np.concatenate([obs["target_node_kind"] for obs in obs_list], axis=0).astype(
-                np.int64, copy=False
-            )
-        )
-        batch["action"].target_weapon_idx = torch.from_numpy(
-            np.concatenate([obs["target_weapon_idx"] for obs in obs_list], axis=0).astype(
-                np.int64, copy=False
-            )
-        )
-        batch["action"].weapon_heat_delta = torch.from_numpy(
-            np.concatenate([obs["weapon_heat_delta"] for obs in obs_list], axis=0).astype(
-                np.float32, copy=False
-            )
-        )
-        batch["action"].is_last_primary_slot = torch.from_numpy(
-            np.concatenate([obs["is_last_primary_slot"] for obs in obs_list], axis=0).astype(
-                np.bool_, copy=False
-            )
-        )
-        batch["action"].hits_primary_target = torch.from_numpy(
-            np.concatenate([obs["hits_primary_target"] for obs in obs_list], axis=0).astype(
-                np.bool_, copy=False
-            )
-        )
+        act_dim = int(obs_list[0]["action_x"].shape[1])
+        act_x_out = np.empty((total_a, act_dim), dtype=np.float32)
+        act_type_out = np.empty(total_a, dtype=np.int64)
+        p_idx_out = np.empty(total_a, dtype=np.int64)
+        np_idx_out = np.empty(total_a, dtype=np.int64)
+        sui_out = np.empty(total_a, dtype=np.int64)
+        tni_out = np.empty(total_a, dtype=np.int64)
+        tnk_out = np.empty(total_a, dtype=np.int64)
+        twi_out = np.empty(total_a, dtype=np.int64)
+        whd_out = np.empty(total_a, dtype=np.float32)
+        lps_out = np.empty(total_a, dtype=np.bool_)
+        hpt_out = np.empty(total_a, dtype=np.bool_)
+        for i, obs in enumerate(obs_list):
+            s = int(act_ptr[i])
+            e = int(act_ptr[i + 1])
+            if e <= s:
+                continue
+            act_x_out[s:e] = obs["action_x"]
+            act_type_out[s:e] = obs["action_type"]
+            p_idx_out[s:e] = obs["parent_idx"]
+            np_idx_out[s:e] = obs["next_parent"]
+            sui_out[s:e] = obs["source_unit_idx"]
+            tni_out[s:e] = obs["target_node_idx"]
+            tnk_out[s:e] = obs["target_node_kind"]
+            twi_out[s:e] = obs["target_weapon_idx"]
+            whd_out[s:e] = obs["weapon_heat_delta"]
+            lps_out[s:e] = obs["is_last_primary_slot"]
+            hpt_out[s:e] = obs["hits_primary_target"]
+
+        batch["action"].x = torch.from_numpy(act_x_out)
+        batch["action"].action_type_id = torch.from_numpy(act_type_out)
+        batch["action"].parent_idx = torch.from_numpy(p_idx_out)
+        batch["action"].next_parent_idx = torch.from_numpy(np_idx_out)
+        batch["action"].source_unit_idx = torch.from_numpy(sui_out)
+        batch["action"].target_node_idx = torch.from_numpy(tni_out)
+        batch["action"].target_node_kind = torch.from_numpy(tnk_out)
+        batch["action"].target_weapon_idx = torch.from_numpy(twi_out)
+        batch["action"].weapon_heat_delta = torch.from_numpy(whd_out)
+        batch["action"].is_last_primary_slot = torch.from_numpy(lps_out)
+        batch["action"].hits_primary_target = torch.from_numpy(hpt_out)
     else:
         batch["action"].x = torch.empty((0, 18), dtype=torch.float32)
         for attr in (

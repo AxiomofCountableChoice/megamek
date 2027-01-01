@@ -550,3 +550,326 @@ pub fn sample_asymmetric_lances_with_skills(
         (best_t0, best_t1, best_sk0, best_sk1, arch)
     }
 }
+
+/// Sample one completely free-form BV2-balanced matchup (`n0, n1 in 1..=6` independently across
+/// all unit classes and optional TechManual p. 315 pilot skills) within `<= 5%` skill-adjusted BV2.
+///
+/// Honors proportional Quad Mek scaling and mixed-class availability (Meks, Tracked/Wheeled/Hover
+/// Vehicles, Conventional Infantry) so `1v3`, `2v5`, `3v4`, `4v6`, `5v5`, `6v6`, pure-Mek,
+/// pure-armor, and arbitrary combined-arms battles all emerge naturally without scripted templates.
+/// Includes a 50% random `(team0, sk0) <-> (team1, sk1)` swap inside `rng` for exact antithetic
+/// paired-mirror symmetry.
+pub fn sample_freeform_bv2_lances(
+    mechs: &[Arc<(UnitTemplate, String, f32)>],
+    is_2sheet: bool,
+    skill_diversity: bool,
+    rng: &mut FastRng,
+) -> (Vec<usize>, Vec<usize>, Vec<(u8, u8)>, Vec<(u8, u8)>) {
+    let n_total = mechs.len();
+    if n_total == 0 {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let mut min_bv = f32::INFINITY;
+    let mut max_bv = 0.0f32;
+    let mut biped_pool = Vec::new();
+    let mut quad_pool = Vec::new();
+    let mut veh_pool = Vec::new();
+    let mut inf_pool = Vec::new();
+    let mut all_sorted: Vec<(usize, f32)> = Vec::with_capacity(n_total);
+
+    for (idx, entry) in mechs.iter().enumerate() {
+        let bv = entry.2.max(1.0);
+        min_bv = min_bv.min(bv);
+        max_bv = max_bv.max(bv);
+        all_sorted.push((idx, bv));
+        match &entry.0 {
+            UnitTemplate::Mek(m) => {
+                if m.is_quad {
+                    quad_pool.push(idx);
+                } else {
+                    biped_pool.push(idx);
+                }
+            }
+            UnitTemplate::Vehicle(_) => veh_pool.push(idx),
+            UnitTemplate::Infantry(_) => inf_pool.push(idx),
+        }
+    }
+    all_sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let min_mult = if skill_diversity { 0.86f32 } else { 1.0f32 };
+    let max_mult = if skill_diversity { 1.68f32 } else { 1.0f32 };
+
+    // Target BV budget: 1500..5500 on 1-sheet (16x17), 2500..7000 on 2-sheet (32x17)
+    let raw_budget = if is_2sheet {
+        2500.0 + (rng.random_int(4501) as f32)
+    } else {
+        1500.0 + (rng.random_int(4001) as f32)
+    };
+    let lo_feas = (min_bv * 1.05).max(100.0);
+    let hi_feas = (max_bv * 5.2 * max_mult).max(lo_feas + 100.0);
+    let target_budget = raw_budget.clamp(lo_feas, hi_feas);
+
+    // Feasible unit counts in 1..=6 that can realistically hit `budget`
+    let feasible_counts = |budget: f32| -> Vec<usize> {
+        let mut counts = Vec::with_capacity(6);
+        for k in 1..=6usize {
+            let k_f = k as f32;
+            let lo = k_f * min_bv * min_mult * 0.90;
+            let hi = k_f * max_bv * max_mult * 1.05;
+            if budget >= lo && budget <= hi {
+                counts.push(k);
+            }
+        }
+        if counts.is_empty() {
+            // Fallback to closest feasible count
+            let est = (budget / ((min_bv + max_bv) * 0.5).max(1.0)).round() as usize;
+            counts.push(est.clamp(1, 6));
+        }
+        counts
+    };
+
+    let draw_side_skills = |k: usize, rng: &mut FastRng| -> Vec<(u8, u8)> {
+        if !skill_diversity || rng.random_int(100) < 30 {
+            return vec![(4, 5); k];
+        }
+        if rng.random_int(2) == 0 {
+            (0..k).map(|_| draw_unit_skill(rng)).collect()
+        } else {
+            let s = draw_unit_skill(rng);
+            vec![s; k]
+        }
+    };
+
+    // Proportional Quad scaling inside Mek pool
+    let n_meks = biped_pool.len() + quad_pool.len();
+    let quad_pct: u32 = if n_meks <= 30 {
+        20
+    } else {
+        ((quad_pool.len() * 250) / n_meks.max(1)).clamp(3, 20) as u32
+    };
+
+    // Budget-guided randomized force builder so arbitrary `n in 1..=6` matches `goal_bv` cleanly
+    // while preserving high chassis, class, and skill entropy across the entire roster.
+    let draw_force_for_budget = |k: usize, goal_bv: f32, rng: &mut FastRng| -> (Vec<usize>, Vec<(u8, u8)>, f32) {
+        let sk = draw_side_skills(k, rng);
+        let mut idxs = Vec::with_capacity(k);
+        let mut used_bv = 0.0f32;
+        let allow_dups = n_total < k || rng.random_int(5) == 0;
+        // 50% pure roster-wide budget-guided, 50% class-tilted (mild floor on Vehicles/Infantry)
+        let class_tilt = rng.random_int(2) == 0 && (!veh_pool.is_empty() || !inf_pool.is_empty());
+
+        for slot in 0..k {
+            let rem_slots = (k - slot) as f32;
+            let (g, p) = sk[slot];
+            let rem_bv = (goal_bv - used_bv).max(min_bv * 0.5);
+            let want_adj = rem_bv / rem_slots;
+            let approx_mult = bv_skill_multiplier(g, p, false).max(0.5);
+            let want_base = want_adj / approx_mult;
+
+            // Final slot narrows window to close the BV2 gap cleanly; earlier slots stay wide for entropy
+            let jitter_lo = if slot + 1 == k { 0.80 } else { 0.45 };
+            let jitter_hi = if slot + 1 == k { 1.22 } else { 1.65 };
+            let lo_b = want_base * jitter_lo;
+            let hi_b = want_base * jitter_hi;
+
+            // Optionally bias one draw toward a class sub-pool (honoring Quad scaling & Infantry floor)
+            let chosen_idx = if class_tilt && slot + 1 < k {
+                let roll = rng.random_int(100);
+                let pool_opt: Option<&[usize]> = if roll < 10 && !inf_pool.is_empty() {
+                    Some(&inf_pool)
+                } else if roll < 38 && !veh_pool.is_empty() {
+                    Some(&veh_pool)
+                } else if !quad_pool.is_empty() && !biped_pool.is_empty() && rng.random_int(100) < quad_pct {
+                    Some(&quad_pool)
+                } else {
+                    None
+                };
+                if let Some(pool) = pool_opt {
+                    // Pick random member from pool whose BV sits in [lo_b, hi_b], else random from pool
+                    let mut cands_in = Vec::new();
+                    for &mi in pool {
+                        if (allow_dups || !idxs.contains(&mi)) && mechs[mi].2 >= lo_b && mechs[mi].2 <= hi_b {
+                            cands_in.push(mi);
+                        }
+                    }
+                    if !cands_in.is_empty() {
+                        Some(cands_in[rng.random_int(cands_in.len() as u32) as usize])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let pick = if let Some(ci) = chosen_idx {
+                ci
+            } else {
+                // Binary search `all_sorted` for `[lo_b, hi_b]`
+                let lo_pos = all_sorted.partition_point(|&(_, b)| b < lo_b);
+                let hi_pos = all_sorted.partition_point(|&(_, b)| b <= hi_b);
+                if hi_pos > lo_pos {
+                    let span = hi_pos - lo_pos;
+                    let mut m = all_sorted[lo_pos + (rng.random_int(span as u32) as usize)].0;
+                    if !allow_dups {
+                        for _ in 0..8 {
+                            if !idxs.contains(&m) {
+                                break;
+                            }
+                            m = all_sorted[lo_pos + (rng.random_int(span as u32) as usize)].0;
+                        }
+                    }
+                    m
+                } else {
+                    // Closest unit in `all_sorted` to `want_base`
+                    let pos = all_sorted
+                        .partition_point(|&(_, b)| b < want_base)
+                        .min(n_total - 1);
+                    let win_lo = pos.saturating_sub(4);
+                    let win_hi = (pos + 5).min(n_total);
+                    all_sorted[win_lo + (rng.random_int((win_hi - win_lo) as u32) as usize)].0
+                }
+            };
+
+            let is_inf = matches!(mechs[pick].0, UnitTemplate::Infantry(_));
+            used_bv += mechs[pick].2 * bv_skill_multiplier(g, p, is_inf);
+            idxs.push(pick);
+        }
+
+        (idxs, sk, used_bv)
+    };
+
+    // 1. Sample Side 0 independently
+    let counts0 = feasible_counts(target_budget);
+    let n0 = counts0[rng.random_int(counts0.len() as u32) as usize];
+    let mut best_t0 = Vec::new();
+    let mut best_sk0 = Vec::new();
+    let mut best_bv0 = 0.0f32;
+    let mut best_err0 = f32::INFINITY;
+    for _ in 0..32 {
+        let (t, sk, bv) = draw_force_for_budget(n0, target_budget, rng);
+        let err = (bv - target_budget).abs() / target_budget.max(1.0);
+        if err < best_err0 {
+            best_err0 = err;
+            best_t0 = t;
+            best_sk0 = sk;
+            best_bv0 = bv;
+            if best_err0 <= 0.06 {
+                break;
+            }
+        }
+    }
+    let bv0 = best_bv0.max(1.0);
+
+    // 2. Sample Side 1 independently (n1 in feasible_counts(bv0)), matching bv0 within <= 5%
+    let counts1 = feasible_counts(bv0);
+    let mut best_t1 = best_t0.clone();
+    let mut best_sk1 = best_sk0.clone();
+    let mut best_rel = f32::INFINITY;
+
+    'outer_ff: for attempt in 0..4 {
+        let n1 = if attempt == 0 {
+            counts1[rng.random_int(counts1.len() as u32) as usize]
+        } else {
+            counts1[(attempt + rng.random_int(counts1.len() as u32) as usize) % counts1.len()]
+        };
+        for _ in 0..64 {
+            let (t, sk, bv1) = draw_force_for_budget(n1, bv0, rng);
+            let rel = (bv1 - bv0).abs() / bv0;
+            if rel < best_rel {
+                best_rel = rel;
+                best_t1 = t;
+                best_sk1 = sk;
+                if best_rel <= 0.05 {
+                    break 'outer_ff;
+                }
+            }
+        }
+    }
+
+    // 50% side swap inside `setup_rng` so paired-mirror pairs `(2k, 2k+1)` play antithetic opposite sides
+    if rng.random_int(2) == 1 {
+        (best_t1, best_t0, best_sk1, best_sk0)
+    } else {
+        (best_t0, best_t1, best_sk0, best_sk1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blk::load_unit_template;
+
+    #[test]
+    fn test_b25_freeform_bv2_balance_and_diversity() {
+        let base = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mm-data/data/mekfiles/"
+        );
+        let paths = [
+            "meks/3039u/Awesome AWS-8Q.mtf",
+            "meks/3039u/Catapult CPLT-C1.mtf",
+            "meks/3039u/Hunchback HBK-4G.mtf",
+            "meks/3039u/Wolverine WVR-6R.mtf",
+            "meks/3039u/Locust LCT-1V.mtf",
+            "meks/3039u/Commando COM-2D.mtf",
+            "meks/3039u/Scorpion SCP-1N.mtf",
+            "vehicles/3039u/Demolisher Heavy Tank (Standard MK. II).blk",
+            "vehicles/3039u/Manticore Heavy Tank.blk",
+            "vehicles/3039u/Pegasus Scout Hover Tank.blk",
+            "vehicles/3039u/Scorpion Light Tank.blk",
+            "infantry/TW/IS Platoons/Foot Platoon (Rifle).blk",
+        ];
+        let mut mechs = Vec::new();
+        for rel in paths {
+            let full = format!("{base}{rel}");
+            if std::path::Path::new(&full).exists() {
+                if let Ok(tpl) = load_unit_template(&full) {
+                    let bv = tpl.initial_bv().max(1) as f32;
+                    mechs.push(Arc::new((tpl, full, bv)));
+                }
+            }
+        }
+        if mechs.len() < 8 {
+            return;
+        }
+        let mut rng = FastRng::from_seed(252525);
+        let mut uneven_cnt = 0usize;
+        let mut within_5pct = 0usize;
+        let mut n_set = std::collections::HashSet::new();
+        for i in 0..100 {
+            let is_2sheet = i % 2 == 0;
+            let (t0, t1, sk0, sk1) = sample_freeform_bv2_lances(&mechs, is_2sheet, true, &mut rng);
+            assert!((1..=6).contains(&t0.len()) && (1..=6).contains(&t1.len()));
+            assert_eq!(t0.len(), sk0.len());
+            assert_eq!(t1.len(), sk1.len());
+            n_set.insert(t0.len());
+            n_set.insert(t1.len());
+            if t0.len() != t1.len() {
+                uneven_cnt += 1;
+            }
+            let bv0 = adjusted_bv_sum(&mechs, &t0, &sk0);
+            let bv1 = adjusted_bv_sum(&mechs, &t1, &sk1);
+            let rel = (bv1 - bv0).abs() / bv0.max(1.0);
+            if rel <= 0.055 {
+                within_5pct += 1;
+            }
+        }
+        assert!(
+            within_5pct >= 95,
+            "Expected >= 95/100 free-form draws within 5.5% skill-adjusted BV2, got {within_5pct}/100"
+        );
+        assert!(
+            uneven_cnt >= 40,
+            "Expected >= 40/100 uneven unit-count battles, got {uneven_cnt}/100"
+        );
+        assert!(
+            n_set.len() >= 4,
+            "Expected >= 4 distinct team sizes in 1..=6, got {:?}",
+            n_set
+        );
+    }
+}
