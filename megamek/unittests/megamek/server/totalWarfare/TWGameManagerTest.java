@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2024-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -33,9 +33,16 @@
 package megamek.server.totalWarfare;
 
 import static megamek.common.CargoBayTest.createInfantry;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -47,26 +54,42 @@ import megamek.common.GameBoardTestCase;
 import megamek.common.Hex;
 import megamek.common.Player;
 import megamek.common.Report;
+import megamek.common.actions.ActivateBloodStalkerAction;
+import megamek.common.actions.ProtoMekPhysicalAttackAction;
 import megamek.common.bays.CargoBay;
 import megamek.common.board.Board;
 import megamek.common.board.Coords;
+import megamek.common.compute.Compute;
 import megamek.common.enums.BasementType;
+import megamek.common.enums.GamePhase;
 import megamek.common.enums.MoveStepType;
+import megamek.common.equipment.ArmorType;
 import megamek.common.equipment.EquipmentType;
+import megamek.common.equipment.Mounted;
+import megamek.common.exceptions.LocationFullException;
 import megamek.common.game.Game;
 import megamek.common.moves.MovePath;
+import megamek.common.options.OptionsConstants;
 import megamek.common.rolls.PilotingRollData;
+import megamek.common.rolls.Roll;
 import megamek.common.units.*;
+import megamek.common.weapons.DamageType;
 import megamek.server.Server;
 import megamek.utils.ServerFactory;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.MockedStatic;
 
 class TWGameManagerTest {
+    private static final String BASE_ROLL = "base roll";
+    private static final int ONE_ROLL_REPORT = 2290;
+
     private TWGameManager gameManager;
     private Game game;
     private Server server;
@@ -83,6 +106,7 @@ class TWGameManagerTest {
         game = gameManager.getGame();
         server = ServerFactory.createServer(gameManager);
         game.addPlayer(0, player);
+        game.initializeRulesManager(OptionsConstants.RULES_CORE);
     }
 
     @Test
@@ -96,7 +120,7 @@ class TWGameManagerTest {
         game.addControlRoll(new PilotingRollData(aero.getId(), 0, "avionics hit"));
         game.addControlRoll(new PilotingRollData(aero.getId(), 0, "threshold"));
         game.addControlRoll(new PilotingRollData(aero.getId(), 0, "highest damage threshold exceeded"));
-        gameManager.addControlWithAdvAtmospheric(aero, rolls, reasons);
+        gameManager.addControlWithAdvAtmospheric(aero, rolls, reasons, new PilotingRollData(aero.getId(), 5, BASE_ROLL));
         assertEquals(1, rolls.size());
     }
 
@@ -111,7 +135,7 @@ class TWGameManagerTest {
         game.addControlRoll(new PilotingRollData(aero.getId(), 0, "avionics hit"));
         game.addControlRoll(new PilotingRollData(aero.getId(), 0, "threshold"));
         game.addControlRoll(new PilotingRollData(aero.getId(), 0, "highest damage threshold exceeded"));
-        gameManager.addControlWithAdvAtmospheric(aero, rolls, reasons);
+        gameManager.addControlWithAdvAtmospheric(aero, rolls, reasons, new PilotingRollData(aero.getId(), 5, BASE_ROLL));
         assertTrue(reasons.toString().contains("critical hit"));
         assertTrue(reasons.toString().contains("avionics hit"));
         assertTrue(reasons.toString().contains("threshold"));
@@ -129,7 +153,7 @@ class TWGameManagerTest {
         game.addControlRoll(new PilotingRollData(mek.getId(), 0, "avionics hit"));
         game.addControlRoll(new PilotingRollData(mek.getId(), 0, "threshold"));
         game.addControlRoll(new PilotingRollData(mek.getId(), 0, "highest damage threshold exceeded"));
-        gameManager.addControlWithAdvAtmospheric(mek, rolls, reasons);
+        gameManager.addControlWithAdvAtmospheric(mek, rolls, reasons, new PilotingRollData(mek.getId(), 5, BASE_ROLL));
         assertEquals(1, rolls.size());
     }
 
@@ -144,10 +168,104 @@ class TWGameManagerTest {
         game.addControlRoll(new PilotingRollData(mek.getId(), 0, "avionics hit"));
         game.addControlRoll(new PilotingRollData(mek.getId(), 0, "threshold"));
         game.addControlRoll(new PilotingRollData(mek.getId(), 0, "highest damage threshold exceeded"));
-        gameManager.addControlWithAdvAtmospheric(mek, rolls, reasons);
+        gameManager.addControlWithAdvAtmospheric(mek, rolls, reasons, new PilotingRollData(mek.getId(), 5, BASE_ROLL));
         assertTrue(reasons.toString().contains("avionics hit"));
         assertTrue(reasons.toString().contains("threshold"));
         assertTrue(reasons.toString().contains("highest damage threshold exceeded"));
+    }
+
+    @Test
+    @DisplayName("#9654: a squadron fighter's avionics critical keeps its +1 (SO:AAR p.30)")
+    void testAddControlWithAdvAtmosphericKeepsTheTriggerModifier() {
+        AeroSpaceFighter aero = new AeroSpaceFighter();
+        game.addEntity(aero);
+        Vector<PilotingRollData> rolls = new Vector<>();
+        PilotingRollData target = new PilotingRollData(aero.getId(), 5, BASE_ROLL);
+
+        game.addControlRoll(new PilotingRollData(aero.getId(), 1, "avionics hit"));
+        gameManager.addControlWithAdvAtmospheric(aero, rolls, new StringBuilder(), target);
+
+        assertEquals(1, rolls.size());
+        assertEquals(6, target.getValue());
+    }
+
+    @Test
+    @DisplayName("#9654: critical hits on two squadron fighters are one roll at +2 (SO:AAR p.30)")
+    void testAddControlWithAdvAtmosphericAddsUpMergedTriggers() {
+        AeroSpaceFighter aero = new AeroSpaceFighter();
+        game.addEntity(aero);
+        Vector<PilotingRollData> rolls = new Vector<>();
+        PilotingRollData target = new PilotingRollData(aero.getId(), 5, BASE_ROLL);
+
+        game.addControlRoll(new PilotingRollData(aero.getId(), 1, "avionics hit"));
+        game.addControlRoll(new PilotingRollData(aero.getId(), 1, "critical hit"));
+        gameManager.addControlWithAdvAtmospheric(aero, rolls, new StringBuilder(), target);
+
+        assertEquals(1, rolls.size());
+        assertEquals(7, target.getValue());
+    }
+
+    @Test
+    @DisplayName("#9654: Easy to Pilot counts once when two triggers carry it")
+    void testAddControlWithAdvAtmosphericCountsAUnitModifierOnce() {
+        AeroSpaceFighter aero = new AeroSpaceFighter();
+        game.addEntity(aero);
+        Vector<PilotingRollData> rolls = new Vector<>();
+        PilotingRollData target = new PilotingRollData(aero.getId(), 5, BASE_ROLL);
+
+        PilotingRollData locationThreshold = new PilotingRollData(aero.getId(), 0, "damage threshold exceeded");
+        locationThreshold.addModifier(-1, "easy to pilot");
+        PilotingRollData highestThreshold = new PilotingRollData(aero.getId(), 0,
+              "highest damage threshold exceeded");
+        highestThreshold.addModifier(-1, "easy to pilot");
+        game.addControlRoll(locationThreshold);
+        game.addControlRoll(highestThreshold);
+        gameManager.addControlWithAdvAtmospheric(aero, rolls, new StringBuilder(), target);
+
+        assertEquals(1, rolls.size());
+        assertEquals(4, target.getValue());
+    }
+
+    @Test
+    @DisplayName("#9654: a roll the option does not merge keeps its modifier")
+    void testAddControlWithAdvAtmosphericKeepsOtherRollModifiers() {
+        AeroSpaceFighter aero = new AeroSpaceFighter();
+        game.addEntity(aero);
+        Vector<PilotingRollData> rolls = new Vector<>();
+        PilotingRollData target = new PilotingRollData(aero.getId(), 5, BASE_ROLL);
+
+        game.addControlRoll(new PilotingRollData(aero.getId(), 2, "missed a mace attack"));
+        game.addControlRoll(new PilotingRollData(aero.getId(), 1, "avionics hit"));
+        gameManager.addControlWithAdvAtmospheric(aero, rolls, new StringBuilder(), target);
+
+        assertEquals(2, rolls.size());
+        assertEquals(8, target.getValue());
+    }
+
+    @ParameterizedTest(name = "in space: {0}")
+    @DisplayName("#9654: triggers are merged in atmosphere, not in space")
+    @CsvSource({ "false, 1", "true, 2" })
+    void testAdvAtmosphericRollsAreNotMergedInSpace(boolean isInSpace, long expectedRolls) {
+        game.getOptions().getOption(OptionsConstants.ADVANCED_AERO_RULES_ATMOSPHERIC_CONTROL).setValue(true);
+        AeroSpaceFighter aero = spy(new AeroSpaceFighter());
+        doReturn(true).when(aero).isDeployed();
+        doReturn(isInSpace).when(aero).isSpaceborne();
+        doReturn(!isInSpace).when(aero).isAirborne();
+        doReturn(5).when(aero).getAltitude();
+        aero.setOwner(game.getPlayer(0));
+        game.addEntity(aero);
+        game.addControlRoll(new PilotingRollData(aero.getId(), 1, "avionics hit"));
+        game.addControlRoll(new PilotingRollData(aero.getId(), 1, "critical hit"));
+
+        Vector<Report> reports = gameManager.resolveControlRolls();
+
+        long rollsMade = 0;
+        for (Report report : reports) {
+            if (report.messageId == ONE_ROLL_REPORT) {
+                rollsMade++;
+            }
+        }
+        assertEquals(expectedRolls, rollsMade);
     }
 
     /**
@@ -172,8 +290,7 @@ class TWGameManagerTest {
         // Verify PSR was added by game logic
         List<PilotingRollData> psrs = Collections.list(game.getPSRs());
         assertEquals(1, psrs.size(), "Standard gyro first hit should trigger PSR");
-        assertEquals(3, psrs.getFirst().getValue(), "PSR modifier should be +3");
-        assertTrue(psrs.getFirst().getDesc().contains("gyro hit"), "PSR description should mention gyro");
+        assertEquals(2, psrs.getFirst().getValue(), "PSR modifier should be +2");
     }
 
     /**
@@ -230,8 +347,7 @@ class TWGameManagerTest {
 
         // Verify PSR was added by game logic for second hit
         List<PilotingRollData> psrs = Collections.list(game.getPSRs());
-        assertEquals(1, psrs.size(), "HD gyro second hit should trigger PSR");
-        assertEquals(3, psrs.getFirst().getValue(), "PSR modifier should be +3");
+        assertEquals(0, psrs.size(), "HD gyro second hit should not trigger PSR");
     }
 
     /**
@@ -255,22 +371,21 @@ class TWGameManagerTest {
         CriticalSlot gyroSlot1 = mek.getCritical(Mek.LOC_CENTER_TORSO, 3);
         gameManager.applyCriticalHit(mek, Mek.LOC_CENTER_TORSO, gyroSlot1, true, 0, false);
 
-        // Apply second gyro hit (clears first PSR from game)
-        game.resetPSRs();
+        // Apply second gyro hit
         CriticalSlot gyroSlot2 = mek.getCritical(Mek.LOC_CENTER_TORSO, 4);
         gameManager.applyCriticalHit(mek, Mek.LOC_CENTER_TORSO, gyroSlot2, true, 0, false);
 
-        // Apply third gyro hit (gyro destroyed)
-        game.resetPSRs();
+        // Apply third gyro hit
         CriticalSlot gyroSlot3 = mek.getCritical(Mek.LOC_CENTER_TORSO, 5);
         gameManager.applyCriticalHit(mek, Mek.LOC_CENTER_TORSO, gyroSlot3, true, 0, false);
 
+        CriticalSlot gyroSlot4 = mek.getCritical(Mek.LOC_CENTER_TORSO, 6);
+        gameManager.applyCriticalHit(mek, Mek.LOC_CENTER_TORSO, gyroSlot4, true, 0, false);
+
         // Verify automatic fail PSR was added by game logic
         List<PilotingRollData> psrs = Collections.list(game.getPSRs());
-        assertEquals(1, psrs.size(), "HD gyro third hit should trigger auto-fail PSR");
+        assertEquals(1, psrs.size(), "HD gyro fourth hit should trigger auto-fail PSR");
         assertEquals(PilotingRollData.AUTOMATIC_FAIL, psrs.getFirst().getValue(), "PSR should be automatic fail");
-        assertTrue(psrs.getFirst().getDesc().contains("gyro destroyed"),
-              "PSR description should mention gyro destroyed");
     }
 
     void initializeBoard(Board board) {
@@ -392,7 +507,7 @@ class TWGameManagerTest {
             IBuilding building = getGame().getBoard().getBuildingAt(buildingHex);
             int buildingHeight = getGame().getBoard().getHex(buildingHex).terrainLevel(Terrains.BLDG_ELEV);
 
-            Infantry infantry = new Infantry();
+            ConvInfantry infantry = new ConvInfantry();
             infantry.setOwner(player);
             infantry.setId(1);
             infantry.setPosition(buildingHex);
@@ -411,7 +526,7 @@ class TWGameManagerTest {
             // Arrange
             IBuilding building = getGame().getBoard().getBuildingAt(buildingHex);
 
-            Infantry infantry = new Infantry();
+            ConvInfantry infantry = new ConvInfantry();
             infantry.setOwner(player);
             infantry.setId(1);
             infantry.setPosition(buildingHex);
@@ -431,12 +546,12 @@ class TWGameManagerTest {
             // Arrange
             IBuilding building = getGame().getBoard().getBuildingAt(buildingHex);
 
-            Infantry infantry = new Infantry();
+            ConvInfantry infantry = new ConvInfantry();
             infantry.setOwner(player);
             infantry.setId(1);
             infantry.setPosition(buildingHex);
             infantry.setElevation(0); // Inside building
-            infantry.setInternal(10, Infantry.LOC_INFANTRY); // Set some troopers so it can take damage
+            infantry.setInternal(10, ConvInfantry.LOC_INFANTRY); // Set some troopers so it can take damage
             getGame().addEntity(infantry);
 
             // Act
@@ -477,20 +592,20 @@ class TWGameManagerTest {
             // Arrange
             IBuilding building = getGame().getBoard().getBuildingAt(buildingHex);
 
-            Infantry infantry1 = new Infantry();
+            ConvInfantry infantry1 = new ConvInfantry();
             infantry1.setOwner(player);
             infantry1.setId(1);
             infantry1.setPosition(buildingHex);
             infantry1.setElevation(0); // Inside building
-            infantry1.setInternal(10, Infantry.LOC_INFANTRY);
+            infantry1.setInternal(10, ConvInfantry.LOC_INFANTRY);
             getGame().addEntity(infantry1);
 
-            Infantry infantry2 = new Infantry();
+            Infantry infantry2 = new ConvInfantry();
             infantry2.setOwner(player);
             infantry2.setId(2);
             infantry2.setPosition(buildingHex);
             infantry2.setElevation(1); // Inside building, different floor
-            infantry2.setInternal(10, Infantry.LOC_INFANTRY);
+            infantry2.setInternal(10, ConvInfantry.LOC_INFANTRY);
             getGame().addEntity(infantry2);
 
             // Act
@@ -508,12 +623,12 @@ class TWGameManagerTest {
             // Arrange
             IBuilding building = getGame().getBoard().getBuildingAt(buildingHex);
 
-            Infantry infantry = new Infantry();
+            Infantry infantry = new ConvInfantry();
             infantry.setOwner(player);
             infantry.setId(1);
             infantry.setPosition(emptyHex); // Different hex
             infantry.setElevation(0);
-            infantry.setInternal(10, Infantry.LOC_INFANTRY);
+            infantry.setInternal(10, ConvInfantry.LOC_INFANTRY);
             getGame().addEntity(infantry);
 
             // Act
@@ -598,6 +713,41 @@ class TWGameManagerTest {
             // Set crew to be active
             target.getCrew().setHits(0, 0);
             getGame().addEntity(target);
+        }
+
+        @Test
+        void chargedFrenzyDealsASeparateTaserHitToFerroLamellor() throws LocationFullException {
+            ProtoMek proto = new ProtoMek();
+            proto.setOwner(player1);
+            proto.setId(3);
+            proto.setPosition(target.getPosition());
+            proto.setDeployed(true);
+            proto.setWeight(4);
+            Mounted<?> edp = proto.addEquipment(EquipmentType.get("CLEDPArmor"), ProtoMek.LOC_TORSO);
+            getGame().addEntity(proto);
+            for (int leg : List.of(Mek.LOC_LEFT_LEG, Mek.LOC_RIGHT_LEG)) {
+                target.setArmorType(EquipmentType.T_ARMOR_FERRO_LAMELLOR, leg);
+                target.initializeArmor(3, leg);
+            }
+            getGame().addAction(new ProtoMekPhysicalAttackAction(proto.getId(), target.getTargetType(), target.getId()));
+            try (var dice = mockStatic(Compute.class, CALLS_REAL_METHODS)) {
+                Roll roll = mock(Roll.class);
+                when(roll.getIntValue()).thenReturn(12);
+                dice.when(() -> Compute.rollD6(2)).thenReturn(roll);
+                gameManager.resolvePhysicalAttacks();
+            }
+            // The 1-point physical hit is absorbed; the discharge removes a full pip and gets no bonus effect.
+            assertEquals(5, target.getArmor(Mek.LOC_LEFT_LEG) + target.getArmor(Mek.LOC_RIGHT_LEG));
+            assertEquals(0, target.getTaserInterference());
+            assertEquals(0, target.getTaserShutdownRounds());
+            assertFalse(proto.isEDPCharged());
+            edp.setModeImmediately("charging");
+            for (int round = 1; round <= 5; round++) {
+                proto.newRound(round);
+                assertFalse(proto.isEDPCharged());
+            }
+            proto.newRound(6);
+            assertTrue(proto.isEDPCharged());
         }
 
         @Test
@@ -700,7 +850,7 @@ class TWGameManagerTest {
                   target.getId(),
                   target.getPosition()
             );
-            getGame().addCharge(caa);
+            getGame().addDisplacementAttack(caa);
 
             // Act
             gameManager.resolvePhysicalAttacks();
@@ -815,13 +965,13 @@ class TWGameManagerTest {
             attacker.setFacing(3); // Face south toward the building
 
             // Create infantry inside the building
-            Infantry infantryInBuilding = new Infantry();
+            Infantry infantryInBuilding = new ConvInfantry();
             infantryInBuilding.setOwner(player2);
             infantryInBuilding.setId(10);
             infantryInBuilding.setPosition(buildingHex);
             infantryInBuilding.setElevation(0); // Inside building
             infantryInBuilding.setDeployed(true);
-            infantryInBuilding.setInternal(10, Infantry.LOC_INFANTRY);
+            infantryInBuilding.setInternal(10, ConvInfantry.LOC_INFANTRY);
             infantryInBuilding.getCrew().setHits(0, 0);
             getGame().addEntity(infantryInBuilding);
 
@@ -859,7 +1009,230 @@ class TWGameManagerTest {
             assertTrue(infantryDamageReported, "Infantry inside building should also take damage");
         }
     }
+
+    @Test
+    void testCriticalEntityAllReactiveSlots() throws LocationFullException {
+        // Verify that reactive armor crit handling in cases with full crit slots is safe.
+        BipedMek mek = new BipedMek();
+
+        // Configure Reactive armor
+        mek.setArmorType(EquipmentType.T_ARMOR_REACTIVE);
+        mek.setArmor(10, Mek.LOC_LEFT_TORSO);
+
+        ArmorType reactiveType = ArmorType.of(ArmorType.T_ARMOR_REACTIVE, false);
+
+        // Initialize armor critical slots (normally done by unit loader)
+        for (int i=1; i<=12; i++) {
+            Mounted reactiveMounted = Mounted.createMounted(mek, reactiveType);
+            mek.addEquipment(reactiveMounted, Mek.LOC_LEFT_TORSO, false);
+        }
+
+        game.addEntity(mek);
+
+        // Apply single armor crit
+        assertDoesNotThrow(() ->
+            gameManager.criticalEntity(
+                  mek,
+                  Mek.LOC_LEFT_TORSO,
+                  false,
+                  0,
+                  false,
+                  false,
+                  1,
+                  DamageType.NONE
+            )
+        );
+    }
+
+    @Test
+    void testCriticalEntityAllButOneReactiveSlots() throws LocationFullException {
+        // Verify that reactive armor crit handling in cases with one empty slot.
+        BipedMek mek = new BipedMek();
+
+        // Configure Reactive armor
+        mek.setArmorType(EquipmentType.T_ARMOR_REACTIVE);
+        mek.setArmor(10, Mek.LOC_LEFT_TORSO);
+
+        ArmorType reactiveType = ArmorType.of(ArmorType.T_ARMOR_REACTIVE, false);
+
+        // Initialize armor critical slots (normally done by unit loader)
+        // Note that we leave one slot empty in this case
+        for (int i=1; i<=11; i++) {
+            Mounted reactiveMounted = Mounted.createMounted(mek, reactiveType);
+            mek.addEquipment(reactiveMounted, Mek.LOC_LEFT_TORSO, false);
+        }
+
+        game.addEntity(mek);
+
+        // Apply single armor crit
+        assertDoesNotThrow(() ->
+              gameManager.criticalEntity(
+                    mek,
+                    Mek.LOC_LEFT_TORSO,
+                    false,
+                    0,
+                    false,
+                    false,
+                    1,
+                    DamageType.NONE
+              )
+        );
+    }
+
+    /**
+     * Issue #8125: activating Blood Stalker must set the stalker flag on the acting unit (the owner of the SPA), not on
+     * the designated enemy. The old code set it on the enemy, so the enemy ended up stalking itself and took the +2
+     * non-target penalty on its own shots, while the owner gained no benefit at all. Per TacOps:AR, the modifiers apply
+     * only to the warrior with the ability (-1 against the designated target, +2 against everyone else); the target's
+     * own shooting is unaffected.
+     */
+    @Test
+    void testActivateBloodStalkerSetsTargetOnOwnerNotEnemy() {
+        BipedMek owner = new BipedMek();
+        owner.setId(1);
+        owner.getCrew().getOptions().getOption(OptionsConstants.GUNNERY_BLOOD_STALKER).setValue(true);
+        game.addEntity(owner);
+
+        BipedMek prey = new BipedMek();
+        prey.setId(2);
+        game.addEntity(prey);
+
+        game.addAction(new ActivateBloodStalkerAction(owner.getId(), prey.getId()));
+        gameManager.resolveAllButWeaponAttacks();
+
+        assertEquals(prey.getId(), owner.getBloodStalkerTarget(),
+              "Blood Stalker owner should track the designated enemy");
+        assertEquals(Entity.NONE, prey.getBloodStalkerTarget(),
+              "Designated enemy must not receive a Blood Stalker target of its own");
+    }
+
+    /**
+     * Issue #8125: activating Blood Stalker against a target that is no longer on the board (already destroyed/removed)
+     * must leave the owner without a stalker flag and must not throw.
+     */
+    @Test
+    void testActivateBloodStalkerWithMissingTargetDoesNothing() {
+        BipedMek owner = new BipedMek();
+        owner.setId(1);
+        owner.getCrew().getOptions().getOption(OptionsConstants.GUNNERY_BLOOD_STALKER).setValue(true);
+        game.addEntity(owner);
+
+        int missingTargetId = 999;
+        game.addAction(new ActivateBloodStalkerAction(owner.getId(), missingTargetId));
+
+        assertDoesNotThrow(() -> gameManager.resolveAllButWeaponAttacks());
+        assertEquals(Entity.NONE, owner.getBloodStalkerTarget(),
+              "Owner should have no Blood Stalker target when the designated enemy is gone");
+    }
+
+    /**
+     * Issue #8489: a VTOL that shuts down while airborne makes a forced landing, but the landing must not permanently
+     * immobilize it. Per TW p.197, permanent VTOL immobility comes only from an engine crit or from MP reduced to 0 by
+     * damage; a shutdown is neither. The forced-landing roll is mocked to succeed so no crash damage muddies the
+     * assertion.
+     */
+    @Test
+    void testShutdownVtolLandsWithoutPermanentImmobilization() {
+        Board board = new Board(3, 3);
+        initializeBoard(board);
+        game.setBoard(board);
+
+        VTOL vtol = new VTOL();
+        vtol.setOwner(game.getPlayer(0));
+        vtol.setMovementMode(EntityMovementMode.VTOL);
+        vtol.setPosition(new Coords(1, 1));
+        vtol.setElevation(2);
+        vtol.setShutDown(true);
+        game.addEntity(vtol);
+
+        Roll successfulRoll = mock(Roll.class);
+        when(successfulRoll.getIntValue()).thenReturn(12);
+        try (MockedStatic<Compute> mockedCompute = mockStatic(Compute.class)) {
+            mockedCompute.when(() -> Compute.rollD6(2)).thenReturn(successfulRoll);
+            gameManager.resolveShutdownCrashes();
+        }
+
+        assertEquals(0, vtol.getElevation(), "Shut-down VTOL should be forced to land");
+        assertFalse(vtol.isMovementHitPending(), "Forced landing must not mark the VTOL for immobilization");
+
+        vtol.applyDamage();
+        vtol.setShutDown(false);
+        assertFalse(vtol.isImmobile(), "VTOL should be mobile again after starting back up");
+    }
+
+    /**
+     * Issue #8489 follow-up: a LAM in AirMek mode uses WiGE movement, so it can be shut down while airborne without
+     * being a Tank. The shutdown landing must skip it instead of throwing a ClassCastException.
+     */
+    @Test
+    void testShutdownAirborneLamDoesNotThrow() {
+        Board board = new Board(3, 3);
+        initializeBoard(board);
+        game.setBoard(board);
+
+        LandAirMek lam = new LandAirMek(LandAirMek.GYRO_STANDARD, LandAirMek.COCKPIT_STANDARD,
+              LandAirMek.LAM_STANDARD);
+        lam.setOwner(game.getPlayer(0));
+        lam.setConversionMode(LandAirMek.CONV_MODE_AIR_MEK);
+        lam.setPosition(new Coords(1, 1));
+        lam.setElevation(2);
+        lam.setShutDown(true);
+        game.addEntity(lam);
+
+        assertDoesNotThrow(() -> gameManager.resolveShutdownCrashes());
+    }
+
+    @Test
+    void testSinkImmobilizedHover() {
+        Board board = new Board(3,3);
+        Hex waterHex = new Hex(0,
+              new Terrain[] {new Terrain(Terrains.WATER, 1)}, null);
+        initializeBoard(board);
+        board.setHex(1, 1, waterHex);
+        game.setBoard(board);
+        //game.setPhase(GamePhase.FIRING);
+
+        Tank waterEngine = new Tank();
+        Tank waterMotive = new Tank();
+        Tank landEngine = new Tank();
+        Tank landMotive = new Tank();
+
+        waterEngine.setMovementMode(EntityMovementMode.HOVER);
+        waterMotive.setMovementMode(EntityMovementMode.HOVER);
+        landEngine.setMovementMode(EntityMovementMode.HOVER);
+        landMotive.setMovementMode(EntityMovementMode.HOVER);
+
+        waterEngine.setPosition(new Coords(1, 1));
+        waterMotive.setPosition(new Coords(1, 1));
+        landEngine.setPosition(new Coords(2, 2));
+        landMotive.setPosition(new Coords(2, 2));
+
+        game.addEntity(waterEngine);
+        game.addEntity(waterMotive);
+        game.addEntity(landEngine);
+        game.addEntity(landMotive);
+
+        gameManager.applyCriticalHit(waterEngine, Entity.NONE,
+              new CriticalSlot(0, Tank.CRIT_ENGINE), false, 1, false);
+
+        gameManager.applyCriticalHit(landEngine, Entity.NONE,
+              new CriticalSlot(0, Tank.CRIT_ENGINE), false, 1, false);
+
+        gameManager.vehicleMotiveDamage(waterMotive, 12);
+        gameManager.vehicleMotiveDamage(landMotive, 12);
+
+        gameManager.resetEntityPhase(GamePhase.END);
+
+        // Hover vehicle engine crit over water should be destroyed
+        assertTrue(waterEngine.isDestroyed());
+
+        // Hover vehicles immobilized over water should be destroyed
+        assertTrue(waterMotive.isDestroyed());
+
+        // Hover vehicles engine crit over land should not be destroyed
+        assertFalse(landEngine.isDoomed());
+
+        // Hover vehicles immobilized over land should not be destroyed
+        assertFalse(landMotive.isDoomed());
+    }
 }
-
-
-

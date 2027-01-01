@@ -1098,12 +1098,12 @@ public final class RLTensorBuilder {
         if (ss > 0) {
             return ss;
         }
-        return Math.max(0, inf.getInternal(Infantry.LOC_INFANTRY));
+        return Math.max(0, inf.getInternal(megamek.common.units.ConvInfantry.LOC_INFANTRY));
     }
 
     public static float weaponMaxDamage(Entity owner, WeaponType wt) {
-        if (owner instanceof Infantry inf && wt instanceof InfantryWeapon) {
-            return (float) (inf.getDamagePerTrooper() * infantryShootingStrength(inf));
+        if (owner instanceof megamek.common.units.ConvInfantry ci && wt instanceof InfantryWeapon) {
+            return (float) (ci.getDamagePerTrooper() * infantryShootingStrength(ci));
         }
         if (isClusterWeapon(wt)) {
             int rack = Math.max(1, wt.getRackSize());
@@ -2150,9 +2150,9 @@ public final class RLTensorBuilder {
                             wData.is_srm = !isInfWpn && isSrmWeapon(wt);
                             wData.rack_size = rack;
                             wData.is_infantry_weapon = isInfWpn;
-                            if (isInfWpn && shooter instanceof Infantry inf) {
-                                wData.infantry_shooters = infantryShootingStrength(inf);
-                                wData.infantry_dmg_per_trooper = (float) inf.getDamagePerTrooper();
+                            if (isInfWpn && shooter instanceof megamek.common.units.ConvInfantry ci) {
+                                wData.infantry_shooters = infantryShootingStrength(ci);
+                                wData.infantry_dmg_per_trooper = (float) ci.getDamagePerTrooper();
                             } else {
                                 wData.infantry_shooters = 0;
                                 wData.infantry_dmg_per_trooper = 0.0f;

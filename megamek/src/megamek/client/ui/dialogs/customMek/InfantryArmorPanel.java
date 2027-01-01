@@ -49,14 +49,17 @@ import megamek.codeUtilities.MathUtility;
 import megamek.common.SimpleTechLevel;
 import megamek.common.equipment.EquipmentType;
 import megamek.common.equipment.MiscType;
+import megamek.common.equipment.WeaponType;
 import megamek.common.equipment.enums.MiscTypeFlag;
+import megamek.common.game.Game;
+import megamek.common.options.GameOptions;
 import megamek.common.options.OptionsConstants;
-import megamek.common.units.Entity;
-import megamek.common.units.Infantry;
+import megamek.common.units.ConvInfantry;
+import megamek.common.weapons.infantry.InfantryWeapon;
 
 public class InfantryArmorPanel {
 
-    final private Infantry infantry;
+    final private ConvInfantry infantry;
     private final JComboBox<String> cbArmorKit = new JComboBox<>();
     private final JTextField fldDivisor = new JTextField(3);
 
@@ -66,12 +69,16 @@ public class InfantryArmorPanel {
     private final JCheckBox chSneakCamo = new JCheckBox(Messages.getString("CustomMekDialog.labSneakCamo"));
     private final JCheckBox chSneakIR = new JCheckBox(Messages.getString("CustomMekDialog.labSneakIR"));
     private final JCheckBox chSneakECM = new JCheckBox(Messages.getString("CustomMekDialog.labSneakECM"));
-    private final List<JCheckBox> chSpecs = new ArrayList<>(Infantry.NUM_SPECIALIZATIONS);
+    private final List<JCheckBox> chSpecs = new ArrayList<>(ConvInfantry.NUM_SPECIALIZATIONS);
 
     private final List<EquipmentType> armorKits = new ArrayList<>();
 
-    public InfantryArmorPanel(Entity entity, JPanel parentPanel, GBC2 gbc) {
-        infantry = (Infantry) entity;
+    private final JComboBox<String> cbDisposableWeapon = new JComboBox<>();
+    private final List<InfantryWeapon> disposableWeapons = new ArrayList<>();
+    private boolean disposableWeaponConfigurable = false;
+
+    public InfantryArmorPanel(ConvInfantry entity, JPanel parentPanel, GBC2 gbc) {
+        infantry = entity;
 
         JComponent armorTitle = new EquipChoicePanel.SectionTitleLabel(Messages.getString("CustomMekDialog.infArmorSection"));
         parentPanel.add(armorTitle, gbc.fullLine());
@@ -144,19 +151,62 @@ public class InfantryArmorPanel {
         JComponent specTitle = new EquipChoicePanel.SectionTitleLabel(Messages.getString("CustomMekDialog.infSpecSection"));
         parentPanel.add(specTitle, gbc.fullLine());
 
-        for (int i = 0; i < Infantry.NUM_SPECIALIZATIONS; i++) {
+        for (int i = 0; i < ConvInfantry.NUM_SPECIALIZATIONS; i++) {
             int spec = 1 << i;
-            JCheckBox newSpec = new JCheckBox(Infantry.getSpecializationName(spec));
-            newSpec.setToolTipText(Infantry.getSpecializationTooltip(spec));
+            JCheckBox newSpec = new JCheckBox(ConvInfantry.getSpecializationName(spec));
+            newSpec.setToolTipText(ConvInfantry.getSpecializationTooltip(spec));
             chSpecs.add(newSpec);
             parentPanel.add(new JLabel(), gbc.oneColumn());
             parentPanel.add(newSpec, gbc.eol());
         }
 
-        for (int i = 0; i < Infantry.NUM_SPECIALIZATIONS; i++) {
+        for (int i = 0; i < ConvInfantry.NUM_SPECIALIZATIONS; i++) {
             int spec = 1 << i;
             chSpecs.get(i).setSelected(infantry.hasSpecialization(spec));
         }
+
+        // Disposable Weapon (TO:AuE p.116, Corrected Sixth Printing) - only configurable when the advanced rule is
+        // enabled
+        if (entity.getGame().getOptions()
+              .booleanOption(OptionsConstants.ADVANCED_COMBAT_DISPOSABLE_INFANTRY_WEAPONS)) {
+            disposableWeaponConfigurable = true;
+            addDisposableWeaponSection(parentPanel, gbc);
+        }
+    }
+
+    /**
+     * Builds the Disposable Weapon (TO:AuE p.116, Corrected Sixth Printing) chooser: a "None" option plus every legal
+     * {@code (1-D)} infantry weapon, pre-selecting the platoon's current Disposable Weapon.
+     *
+     * @param parentPanel the panel the controls are added to
+     * @param gbc         the shared layout constraints
+     */
+    private void addDisposableWeaponSection(JPanel parentPanel, GBC2 gbc) {
+        JComponent disposableTitle = new EquipChoicePanel.SectionTitleLabel(
+              Messages.getString("CustomMekDialog.infDisposableSection"));
+        parentPanel.add(disposableTitle, gbc.fullLine());
+
+        Game game = infantry.getGame();
+        GameOptions gameOptions = game.getOptions();
+        int year = gameOptions.intOption(OptionsConstants.ALLOWED_YEAR);
+        SimpleTechLevel legalLevel = SimpleTechLevel.getGameTechLevel(game);
+        boolean showExtinct = gameOptions.booleanOption(OptionsConstants.ALLOWED_SHOW_EXTINCT);
+        for (EquipmentType equipmentType : EquipmentType.allTypes()) {
+            if ((equipmentType instanceof InfantryWeapon infantryWeapon)
+                  && infantryWeapon.hasFlag(WeaponType.F_INF_DISPOSABLE)
+                  && equipmentType.isLegal(year, legalLevel, infantry.isClan(), infantry.isMixedTech(), showExtinct)) {
+                disposableWeapons.add(infantryWeapon);
+            }
+        }
+        disposableWeapons.sort(Comparator.comparing(EquipmentType::getName));
+
+        cbDisposableWeapon.addItem(Messages.getString("CustomMekDialog.infDisposableNone"));
+        disposableWeapons.forEach(weapon -> cbDisposableWeapon.addItem(weapon.getName()));
+        InfantryWeapon current = infantry.getDisposableWeapon();
+        cbDisposableWeapon.setSelectedIndex((current == null) ? 0 : disposableWeapons.indexOf(current) + 1);
+
+        parentPanel.add(new JLabel(Messages.getString("CustomMekDialog.labDisposableWeapon")), gbc.forLabel());
+        parentPanel.add(cbDisposableWeapon, gbc.eol());
     }
 
     public void armorStateChanged() {
@@ -198,12 +248,18 @@ public class InfantryArmorPanel {
             }
         }
         int spec = 0;
-        for (int i = 0; i < Infantry.NUM_SPECIALIZATIONS; i++) {
+        for (int i = 0; i < ConvInfantry.NUM_SPECIALIZATIONS; i++) {
             if (chSpecs.get(i).isSelected()) {
                 spec |= 1 << i;
             }
         }
         infantry.setSpecializations(spec);
+
+        if (disposableWeaponConfigurable) {
+            int selectedIndex = cbDisposableWeapon.getSelectedIndex();
+            InfantryWeapon selectedDisposable = (selectedIndex > 0) ? disposableWeapons.get(selectedIndex - 1) : null;
+            infantry.equipDisposableWeapon(selectedDisposable);
+        }
     }
 
     public void setEnabled(boolean enabled) {
@@ -222,5 +278,6 @@ public class InfantryArmorPanel {
         for (JCheckBox spec : chSpecs) {
             spec.setEnabled(enabled);
         }
+        cbDisposableWeapon.setEnabled(enabled && disposableWeaponConfigurable);
     }
 }

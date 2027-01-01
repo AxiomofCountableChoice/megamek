@@ -55,6 +55,7 @@ import megamek.common.game.Game;
 import megamek.common.loaders.MekFileParser;
 import megamek.common.moves.MovePath;
 import megamek.common.net.packets.Packet;
+import megamek.common.options.OptionsConstants;
 import megamek.common.pathfinder.ShortestPathFinder;
 import megamek.common.rolls.TargetRoll;
 import megamek.common.units.BipedMek;
@@ -116,6 +117,11 @@ public class RLParityOracle {
             }
             atomicGm = new HeadlessTWGameManager();
             dummyServer = new Server(null, port, atomicGm, false, "", null, true);
+            Game ag = atomicGm.getGame();
+            if (ag != null) {
+                ag.getOptions().getOption(OptionsConstants.RULES_SYSTEM).setValue(OptionsConstants.RULES_TW);
+                ag.initializeRulesManager(OptionsConstants.RULES_TW);
+            }
         }
         return atomicGm;
     }
@@ -160,6 +166,10 @@ public class RLParityOracle {
         System.setOut(System.err);
 
         EquipmentType.initializeTypes();
+        // MegaMek 0.51.02.4 defaults Game.rulesManager to 2026 Core Rules; pin Total Warfare for Classic BT parity.
+        Game initGame = new Game();
+        initGame.getOptions().getOption(OptionsConstants.RULES_SYSTEM).setValue(OptionsConstants.RULES_TW);
+        initGame.initializeRulesManager(OptionsConstants.RULES_TW);
 
         RLParityOracle oracle = new RLParityOracle();
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
@@ -265,7 +275,7 @@ public class RLParityOracle {
         res.put("is_infantry", e instanceof Infantry);
         res.put("move_mode", e.getMovementMode() != null ? e.getMovementMode().name() : "NONE");
         res.put("has_turret", (e instanceof Tank tk) && !tk.hasNoTurret());
-        if (e instanceof Infantry inf) {
+        if (e instanceof megamek.common.units.ConvInfantry inf) {
             res.put("infantry_damage_per_trooper", inf.getDamagePerTrooper());
             res.put("infantry_shooting_strength", inf.getShootingStrength());
             InfantryWeapon pw = inf.getPrimaryWeapon();
@@ -440,6 +450,8 @@ public class RLParityOracle {
     @SuppressWarnings("unchecked")
     private Game buildHydratedGame(Map<String, Object> req) throws Exception {
         Game game = new Game();
+        game.getOptions().getOption(OptionsConstants.RULES_SYSTEM).setValue(OptionsConstants.RULES_TW);
+        game.initializeRulesManager(OptionsConstants.RULES_TW);
         String boardPath = (String) req.get("board_path");
         if (boardPath != null && !boardPath.isEmpty()) {
             game.setBoard(loadBoardCached(boardPath));
@@ -601,7 +613,7 @@ public class RLParityOracle {
                             if (e instanceof Tank && loc == Tank.LOC_BODY) {
                                 continue;
                             }
-                            if (e instanceof Infantry && loc != Infantry.LOC_INFANTRY) {
+                            if (e instanceof megamek.common.units.ConvInfantry && loc != megamek.common.units.ConvInfantry.LOC_INFANTRY) {
                                 continue;
                             }
                             e.destroyLocation(loc);

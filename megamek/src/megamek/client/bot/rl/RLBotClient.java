@@ -65,6 +65,9 @@ public class RLBotClient extends BotClient {
     }
 
     @Override
+    public void setBehaviorSettings(megamek.client.bot.princess.BehaviorSettings behaviorSettings) {}
+
+    @Override
     protected void initMovement() {}
 
     @Override
@@ -79,7 +82,6 @@ public class RLBotClient extends BotClient {
         sendDone(true);
     }
 
-    @Override
     protected void calculateInfantryVsInfantryCombatTurn() {
         Entity entity = game.getFirstEntity(getMyTurn());
         if (entity != null) {
@@ -370,7 +372,8 @@ public class RLBotClient extends BotClient {
                                                     RLTensorBuilder.ensureWeaponLoadedFromPool(actualShooter, wm);
                                             if (switchedBin != null) {
                                                 sendAmmoChange(actualShooter.getId(), localWeaponId,
-                                                        actualShooter.getEquipmentNum(switchedBin), 0);
+                                                        actualShooter.getEquipmentNum(switchedBin),
+                                                        actualShooter.getId(), 0);
                                             }
                                             if (wm.getType().hasFlag(megamek.common.equipment.WeaponType.F_ARTILLERY) ||
                                                 (wm.getType() instanceof megamek.common.weapons.capitalWeapons.CapitalMissileWeapon &&

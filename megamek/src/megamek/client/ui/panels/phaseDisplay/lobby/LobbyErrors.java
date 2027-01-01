@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2021-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -33,6 +33,7 @@
 package megamek.client.ui.panels.phaseDisplay.lobby;
 
 import java.text.MessageFormat;
+import java.util.List;
 import javax.swing.JFrame;
 import javax.swing.JOptionPane;
 
@@ -47,6 +48,8 @@ public final class LobbyErrors {
     private static final String SINGLE_UNIT = "Cannot {0} for more than one unit at a time.";
     private static final String SINGLE_UNIT_OR_FORCE = "Please select a single unit or a single force.";
     private static final String TEN_UNITS = "Please select fewer than 10 units.";
+    private static final String NO_DETACH_OFF_BOARD = "An off board train cannot be uncoupled. "
+          + "There is no board position to leave a trailer at.";
     private static final String HEAT_TRACKING = "Cannot apply a heat setting to units that do not track heat.";
     private static final String ONLY_MEKS = "This setting can only be applied to Meks.";
     private static final String ONLY_C3M = "Only units with a C3M can be set to be Company Masters.";
@@ -68,6 +71,12 @@ public final class LobbyErrors {
           "A converted force must conform to the rules given in Interstellar Operations. Conversion " +
           "will typically work with companies created in the Force Generator.";
     private static final String NO_DUAL_TOW = "Both units must have an open appropriate tow hitch.";
+    private static final String ONLY_TRAIN_MEMBERS = "Select one tractor and the trailers to hitch behind it. "
+          + "Units that are already part of a train must be detached first.";
+    private static final String SINGLE_TRACTOR_REQUIRED = "Select exactly one tractor to head the train. "
+          + "Every other selected unit must be a trailer.";
+    private static final String EDIT_DAMAGE = "The Game Master edits the damage of every unit. "
+          + "When there is no Game Master, you may edit the damage of your own units.";
 
     public static void showOnlyOwnBot(JFrame owner) {
         JOptionPane.showMessageDialog(owner, ONLY_OWN_BOT);
@@ -83,6 +92,10 @@ public final class LobbyErrors {
 
     public static void showForceNoAttachSubForce(JFrame owner) {
         JOptionPane.showMessageDialog(owner, FORCE_ATTACH_TO_SUB_FORCE);
+    }
+
+    public static void showNoDetachOffBoard(JFrame owner) {
+        JOptionPane.showMessageDialog(owner, NO_DETACH_OFF_BOARD);
     }
 
     public static void showOnlyTeam(JFrame owner) {
@@ -101,12 +114,42 @@ public final class LobbyErrors {
         JOptionPane.showMessageDialog(owner, NO_DUAL_TOW);
     }
 
+    public static void showOnlyTrainMembers(JFrame owner) {
+        JOptionPane.showMessageDialog(owner, ONLY_TRAIN_MEMBERS);
+    }
+
+    public static void showSingleTractorRequired(JFrame owner) {
+        JOptionPane.showMessageDialog(owner, SINGLE_TRACTOR_REQUIRED);
+    }
+
     public static void showNoSuchBay(JFrame owner) {
         JOptionPane.showMessageDialog(owner, NO_BAY);
     }
 
     public static void showSquadronTooMany(JFrame owner) {
         JOptionPane.showMessageDialog(owner, Messages.getString("FighterSquadron.toomany"));
+    }
+
+    public static void showSquadronMixedKinds(JFrame owner) {
+        JOptionPane.showMessageDialog(owner, Messages.getString("FighterSquadron.mixedKinds"));
+    }
+
+    /**
+     * Warns that some fighters have no partner of the same type (SO:AAR p.25) and asks whether to form the squadron
+     * anyway.
+     *
+     * @param owner         the parent frame
+     * @param unpairedTypes the fighter types left without a partner
+     *
+     * @return {@code true} if the player chose to form the squadron anyway
+     */
+    public static boolean confirmSquadronUnpaired(JFrame owner, List<String> unpairedTypes) {
+        int choice = JOptionPane.showConfirmDialog(owner,
+              Messages.getString("FighterSquadron.unpaired", String.join(", ", unpairedTypes)),
+              Messages.getString("FighterSquadron.unpairedTitle"),
+              JOptionPane.YES_NO_OPTION,
+              JOptionPane.WARNING_MESSAGE);
+        return choice == JOptionPane.YES_OPTION;
     }
 
     public static void showOnlyFighter(JFrame owner) {
@@ -131,6 +174,10 @@ public final class LobbyErrors {
 
     public static void showCannotViewHidden(JFrame owner) {
         JOptionPane.showMessageDialog(owner, VIEW_HIDDEN);
+    }
+
+    public static void showCannotEditDamage(JFrame owner) {
+        JOptionPane.showMessageDialog(owner, EDIT_DAMAGE);
     }
 
     public static void showSingleUnit(JFrame owner, String action) {

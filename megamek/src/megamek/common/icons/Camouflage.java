@@ -42,10 +42,14 @@ import java.io.PrintWriter;
 import java.io.Serial;
 import java.util.Objects;
 
+import jakarta.annotation.Nullable;
 import megamek.client.ui.tileset.MMStaticDirectoryManager;
 import megamek.client.ui.util.PlayerColour;
-import megamek.common.annotations.Nullable;
+import megamek.codeUtilities.MathUtility;
+import megamek.common.battlefieldSupport.OverlayStyle;
+import megamek.common.battlefieldSupport.StripeDirection;
 import megamek.logging.MMLogger;
+import megamek.utilities.xml.MMXMLUtility;
 import org.w3c.dom.Node;
 
 /**
@@ -64,6 +68,14 @@ public class Camouflage extends AbstractIcon {
     public static final String NO_CAMOUFLAGE = "-- No Camo --";
     public static final String COLOUR_CAMOUFLAGE = "-- Colour Camo --";
     public static final String XML_TAG = "camouflage";
+    private static final String XML_ROTATION = "rotation";
+    private static final String XML_SCALE = "scale";
+    private static final String XML_OVERLAY_STYLE = "overlayStyle";
+    private static final String XML_OVERLAY_DIRECTION = "overlayDirection";
+    private static final String XML_OVERLAY_COLOR = "overlayColor";
+
+    /** The default marker-overlay color (a caution-tape yellow) drawn on a Battlefield Support Asset's sprite. */
+    public static final Color DEFAULT_ASSET_OVERLAY_COLOR = new Color(0xFF, 0xCC, 0x00);
 
     // Rotation and scaling are stored as integers to avoid the usual rounding
     // problems with doubles (e.g.
@@ -77,15 +89,20 @@ public class Camouflage extends AbstractIcon {
      */
     protected int scale = 10;
 
+    // Battlefield Support Asset marker-overlay settings. Carried on the camo (not the entity) so a unit that uses the
+    // player/force camo also inherits its overlay, and changing the player camo updates those units automatically. Only
+    // assets actually render the overlay; for other units these values are simply ignored.
+    private Color overlayColor = DEFAULT_ASSET_OVERLAY_COLOR;
+    private StripeDirection overlayDirection = StripeDirection.DIAGONAL;
+    private OverlayStyle overlayStyle = OverlayStyle.BAND;
+
     // region Constructors
     public Camouflage() {
         super(NO_CAMOUFLAGE);
     }
 
     /**
-     * Constructs a new camo of the "category" (directory, ending with "/") and filename. Can only be used for camos of
-     * the directories that are parsed automatically, i.e. the MM-internal camo dir, the user dir and the story arcs
-     * directory.
+     * Constructs a camo from a category and filename in the installed or user camouflage directory.
      *
      * @param category the directory, e.g. "Clans/Wolf/Alpha Galaxy/"
      * @param filename the filename, e.g. "Alpha Galaxy.jpg"
@@ -95,11 +112,7 @@ public class Camouflage extends AbstractIcon {
     }
 
     /**
-     * Constructs a new camo with the given file. Even though a file is accepted, this can only be used for camos of the
-     * directories that are parsed automatically, i.e. the MM-internal camo dir, the user dir and the story arcs
-     * directory! This method tries to parse the filename to find the camo. This requires replacing Windows backslashes
-     * with normal slashes in order to find the file in the way camos are stored (see
-     * {@link megamek.common.util.fileUtils.AbstractDirectory})
+     * Constructs a camo from a file in the installed or user camouflage directory.
      *
      * @param file The File, such as a file of "Clans/Wolf/Alpha Galaxy/Alpha Galaxy.jpg"
      */
@@ -171,6 +184,57 @@ public class Camouflage extends AbstractIcon {
         writeToXML(pw, indent, XML_TAG);
     }
 
+    @Override
+    protected void writeBodyToXML(final PrintWriter pw, final int indent) {
+        super.writeBodyToXML(pw, indent);
+
+        if (rotationAngle != 0) {
+            MMXMLUtility.writeSimpleXMLTag(pw, indent, XML_ROTATION, rotationAngle);
+        }
+
+        if (scale != 10) {
+            MMXMLUtility.writeSimpleXMLTag(pw, indent, XML_SCALE, scale);
+        }
+
+        if (!hasDefaultOverlay()) {
+            MMXMLUtility.writeSimpleXMLTag(pw, indent, XML_OVERLAY_STYLE, getOverlayStyle().name());
+            MMXMLUtility.writeSimpleXMLTag(pw, indent, XML_OVERLAY_DIRECTION, getOverlayDirection().name());
+            MMXMLUtility.writeSimpleXMLTag(pw, indent, XML_OVERLAY_COLOR,
+                  String.format("%06X", getOverlayColor().getRGB() & 0xFFFFFF));
+        }
+    }
+
+    @Override
+    protected void parseNode(final Node workingNode) {
+        final String text = workingNode.getTextContent().trim();
+        switch (workingNode.getNodeName()) {
+            case XML_ROTATION -> setRotationAngle(MathUtility.parseInt(text, 0));
+            case XML_SCALE -> setScale(MathUtility.parseInt(text, 10));
+            case XML_OVERLAY_STYLE -> {
+                try {
+                    setOverlayStyle(OverlayStyle.valueOf(text));
+                } catch (IllegalArgumentException ex) {
+                    LOGGER.warn("Unknown camouflage overlay style {}, using default", text);
+                }
+            }
+            case XML_OVERLAY_DIRECTION -> {
+                try {
+                    setOverlayDirection(StripeDirection.valueOf(text));
+                } catch (IllegalArgumentException ex) {
+                    LOGGER.warn("Unknown camouflage overlay direction {}, using default", text);
+                }
+            }
+            case XML_OVERLAY_COLOR -> {
+                try {
+                    setOverlayColor(new Color(Integer.parseInt(text, 16)));
+                } catch (NumberFormatException ex) {
+                    LOGGER.warn("Invalid camouflage overlay color {}, using default", text);
+                }
+            }
+            default -> super.parseNode(workingNode);
+        }
+    }
+
     public static Camouflage parseFromXML(final Node wn) {
         final Camouflage icon = new Camouflage();
         try {
@@ -188,7 +252,46 @@ public class Camouflage extends AbstractIcon {
         Camouflage newCamo = new Camouflage(getCategory(), getFilename());
         newCamo.setRotationAngle(rotationAngle);
         newCamo.setScale(scale);
+        newCamo.overlayColor = getOverlayColor();
+        newCamo.overlayDirection = getOverlayDirection();
+        newCamo.overlayStyle = getOverlayStyle();
         return newCamo;
+    }
+
+    /** @return the Battlefield Support Asset marker-overlay color (defaults to {@link #DEFAULT_ASSET_OVERLAY_COLOR}). */
+    public Color getOverlayColor() {
+        return (overlayColor != null) ? overlayColor : DEFAULT_ASSET_OVERLAY_COLOR;
+    }
+
+    public void setOverlayColor(Color overlayColor) {
+        this.overlayColor = (overlayColor != null) ? overlayColor : DEFAULT_ASSET_OVERLAY_COLOR;
+    }
+
+    /** @return the marker-overlay stripe direction. */
+    public StripeDirection getOverlayDirection() {
+        return (overlayDirection != null) ? overlayDirection : StripeDirection.DIAGONAL;
+    }
+
+    public void setOverlayDirection(StripeDirection overlayDirection) {
+        this.overlayDirection = (overlayDirection != null) ? overlayDirection : StripeDirection.DIAGONAL;
+    }
+
+    /** @return the marker-overlay style (none, single band or repeating hazard stripes). */
+    public OverlayStyle getOverlayStyle() {
+        return (overlayStyle != null) ? overlayStyle : OverlayStyle.BAND;
+    }
+
+    public void setOverlayStyle(OverlayStyle overlayStyle) {
+        this.overlayStyle = (overlayStyle != null) ? overlayStyle : OverlayStyle.BAND;
+    }
+
+    /**
+     * @return {@code true} if the marker-overlay settings are all at their defaults (single band, diagonal, default
+     *       color), i.e. there is nothing worth persisting.
+     */
+    public boolean hasDefaultOverlay() {
+        return (getOverlayStyle() == OverlayStyle.BAND) && (getOverlayDirection() == StripeDirection.DIAGONAL)
+              && DEFAULT_ASSET_OVERLAY_COLOR.equals(getOverlayColor());
     }
 
     public void setRotationAngle(int rotationAngle) {
@@ -235,7 +338,10 @@ public class Camouflage extends AbstractIcon {
     @Override
     public boolean equals(Object other) {
         if (super.equals(other) && other instanceof Camouflage otherCamo) {
-            return (otherCamo.rotationAngle == rotationAngle) && (otherCamo.scale == scale);
+            return (otherCamo.rotationAngle == rotationAngle) && (otherCamo.scale == scale)
+                  && (otherCamo.getOverlayStyle() == getOverlayStyle())
+                  && (otherCamo.getOverlayDirection() == getOverlayDirection())
+                  && Objects.equals(otherCamo.getOverlayColor(), getOverlayColor());
         } else {
             return false;
         }
@@ -243,7 +349,8 @@ public class Camouflage extends AbstractIcon {
 
     @Override
     public int hashCode() {
-        return Objects.hash(getFilename(), getCategory(), rotationAngle, scale);
+        return Objects.hash(getFilename(), getCategory(), rotationAngle, scale, getOverlayStyle(),
+              getOverlayDirection(), getOverlayColor());
     }
 
     public static String getDirectory(File file) {

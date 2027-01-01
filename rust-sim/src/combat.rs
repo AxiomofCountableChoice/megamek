@@ -440,13 +440,19 @@ pub fn calc_weapon_to_hit(
         res.add_mod(tw, "target in woods");
     }
 
-    // 11. Partial cover hit table (from hill cover OR standing in depth-1 water: ComputeTerrainMods.java:173-198)
-    let water_partial = target_in_partial_water && target_water == 1 && target_top == 0 && target.height() > 0;
+    // 11. Partial cover hit table & TW p.102 +1 water cover mod (ComputeTerrainMods.java:256-296)
+    let water_partial = target.unit_class.is_mek()
+        && target_in_partial_water
+        && target_water == 1
+        && target_top == 0
+        && target.height() > 0;
     if has_los_cover || water_partial {
         res.partial_cover = true;
         res.hit_table = HitTable::PartialCover;
         if weapon_underwater && water_partial {
             res.upper_cover = true;
+        } else if water_partial && !has_los_cover {
+            res.add_mod(1, "target has partial cover (water)");
         }
     }
 

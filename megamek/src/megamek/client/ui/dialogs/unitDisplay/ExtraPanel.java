@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2015-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -32,7 +32,15 @@
  */
 package megamek.client.ui.dialogs.unitDisplay;
 
-import java.awt.*;
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Component;
+import java.awt.Dimension;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.Image;
+import java.awt.Insets;
+import java.awt.Rectangle;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.ItemEvent;
@@ -57,6 +65,9 @@ import megamek.common.Player;
 import megamek.common.battleArmor.BattleArmor;
 import megamek.common.board.Coords;
 import megamek.common.compute.ComputeECM;
+import megamek.common.compute.VirtualRealityPilotingPod;
+import megamek.common.compute.VirtualRealityPilotingPod.Interference;
+import megamek.common.compute.VirtualRealityPilotingPod.InterferenceState;
 import megamek.common.enums.GamePhase;
 import megamek.common.equipment.ICarryable;
 import megamek.common.equipment.INarcPod;
@@ -267,7 +278,7 @@ class ExtraPanel extends PicMap implements ActionListener, ItemListener {
 
         c.weightx = 1;
         c.weighty = 1;
-        panelMain.add(new Label(" "), c);
+        panelMain.add(new JLabel(" "), c);
 
         setLayout(new BorderLayout());
         add(panelMain, BorderLayout.NORTH);
@@ -385,14 +396,14 @@ class ExtraPanel extends PicMap implements ActionListener, ItemListener {
                 if (en.isNarcedBy(team) && !player.isObserver()) {
                     buff = new StringBuilder(Messages.getString("MekDisplay.NARCedBy"));
                     buff.append(player.getName())
-                          .append(" [").append(Player.TEAM_NAMES[team]).append(']');
+                          .append(" [").append(player.getTeamName()).append(']');
                     ((DefaultListModel<String>) narcList.getModel()).addElement(buff.toString());
                 }
 
                 if (en.isINarcedBy(team) && !player.isObserver()) {
                     buff = new StringBuilder(Messages.getString("MekDisplay.INarcHoming"));
                     buff.append(player.getName()).append(" [")
-                          .append(Player.TEAM_NAMES[team]).append("] ")
+                          .append(player.getTeamName()).append("] ")
                           .append(Messages.getString("MekDisplay.attached"))
                           .append('.');
                     ((DefaultListModel<String>) narcList.getModel()).addElement(buff.toString());
@@ -440,6 +451,18 @@ class ExtraPanel extends PicMap implements ActionListener, ItemListener {
             } else if (ComputeECM.isAffectedByECM(en, pos, pos)) {
                 ((DefaultListModel<String>) narcList.getModel())
                       .addElement(Messages.getString("MekDisplay.InEnemyECMField"));
+            }
+
+            // Virtual Reality Piloting Pod under hostile interference (IO:AE p.63)
+            if (en instanceof Mek mek && mek.hasVirtualRealityPilotingPod()) {
+                Interference podInterference = VirtualRealityPilotingPod.getInterference(mek);
+                if (podInterference.isBlinded()) {
+                    ((DefaultListModel<String>) narcList.getModel())
+                          .addElement(Messages.getString("MekDisplay.VrppBlinded", podInterference.source()));
+                } else if (podInterference.state() == InterferenceState.DEGRADED) {
+                    ((DefaultListModel<String>) narcList.getModel())
+                          .addElement(Messages.getString("MekDisplay.VrppDegraded", podInterference.source()));
+                }
             }
 
             // Active Stealth Armor? If yes, we're under ECM
@@ -603,7 +626,7 @@ class ExtraPanel extends PicMap implements ActionListener, ItemListener {
 
             refreshSensorChoices(en);
 
-            if (null != en.getActiveSensor()) {
+            if (en.getActiveSensor() != null) {
                 String sensorDesc = "";
                 if (gameOptions.booleanOption(OptionsConstants.ADVANCED_TAC_OPS_SENSORS)
                       || (gameOptions.booleanOption(OptionsConstants.ADVANCED_AERO_RULES_STRATOPS_ADVANCED_SENSORS))
@@ -664,6 +687,8 @@ class ExtraPanel extends PicMap implements ActionListener, ItemListener {
             if (entity != null) {
                 Sensor sensor = entity.getSensors().elementAt(sensorIdx);
                 entity.setNextSensor(sensor);
+                // The player picked this themselves, so their sensor preference must not override it later
+                entity.setCustomSensorChoice(true);
                 refreshSensorChoices(entity);
                 String sensorMsg = Messages.getString("MekDisplay.willSwitchAtEnd",
                       "Active Sensors",

@@ -320,6 +320,9 @@ public class GoldenTraceRecorder {
         }
 
         @Override
+        public void setBehaviorSettings(megamek.client.bot.princess.BehaviorSettings behaviorSettings) {}
+
+        @Override
         protected void calculateDeployment() {
             sendDone(true);
         }
@@ -333,7 +336,6 @@ public class GoldenTraceRecorder {
             sendDone(true);
         }
 
-        @Override
         protected void calculateInfantryVsInfantryCombatTurn() {
             int eid = game.getFirstEntityNum(getMyTurn());
             if (eid != Entity.NONE) {
@@ -747,6 +749,8 @@ public class GoldenTraceRecorder {
         player2.setTeam(2);
 
         game.setBoard(board);
+        game.getOptions().getOption(OptionsConstants.RULES_SYSTEM).setValue(OptionsConstants.RULES_TW);
+        game.initializeRulesManager(OptionsConstants.RULES_TW);
         game.getOptions().getOption(OptionsConstants.VICTORY_USE_GAME_TURN_LIMIT).setValue(true);
         game.getOptions().getOption(OptionsConstants.VICTORY_GAME_TURN_LIMIT).setValue(maxRounds);
         game.getOptions().getOption(OptionsConstants.BASE_MAX_NUMBER_ROUND_SAVES).setValue(0);
@@ -786,6 +790,7 @@ public class GoldenTraceRecorder {
             game.getForces().addEntity(ent, forceId);
         }
 
+        gm.send(new Packet(PacketCommand.SENDING_GAME_SETTINGS, game.getOptions()));
         gm.send(gm.createFullEntitiesPacket());
         gm.send(new Packet(PacketCommand.SENDING_BOARD, new HashMap<>(game.getBoards())));
         Thread.sleep(300);

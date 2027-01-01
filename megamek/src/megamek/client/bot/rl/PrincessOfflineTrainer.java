@@ -57,6 +57,7 @@ public class PrincessOfflineTrainer {
         String p2Meks = "";
         String princessProfile = "DEFAULT";
         String princessDials = "";
+        String botEngine = "princess";
         int p2Gunnery = -1;
         int p2Piloting = -1;
         int randomBVTarget = 0;
@@ -102,6 +103,8 @@ public class PrincessOfflineTrainer {
                 princessProfile = args[++i];
             } else if (args[i].equalsIgnoreCase("-princessDials")) {
                 princessDials = args[++i];
+            } else if (args[i].equalsIgnoreCase("-botEngine")) {
+                botEngine = args[++i].trim().toLowerCase();
             } else if (args[i].equalsIgnoreCase("-p2Skill")) {
                 String[] sp = args[++i].trim().split("/");
                 if (sp.length == 2) {
@@ -278,12 +281,18 @@ public class PrincessOfflineTrainer {
                 p2 = new RLBotClient(targetP2Name, "localhost", resolver.port, resolver.port + 1001);
             } else if (autoGen && !bcDataGen) {
                 p1 = new RLBotClient(targetP1Name, "localhost", resolver.port, resolver.port + 1000);
-                // Pass listenPort = 0 so P2 Princess does not stall 30s waiting on an unused BC socket
-                RLDataCollectionPrincess p2Bot = new RLDataCollectionPrincess(targetP2Name, "localhost", resolver.port, 0);
+                Princess p2Bot;
+                if ("caspar".equals(botEngine)) {
+                    p2Bot = new megamek.client.bot.caspar.Caspar(targetP2Name, "localhost", resolver.port);
+                } else {
+                    // Pass listenPort = 0 so P2 Princess does not stall 30s waiting on an unused BC socket
+                    p2Bot = new RLDataCollectionPrincess(targetP2Name, "localhost", resolver.port, 0);
+                }
                 megamek.client.bot.princess.BehaviorSettings bs = buildPrincessBehavior(princessProfile, princessDials);
                 p2Bot.setBehaviorSettings(bs);
                 System.out.println(String.format(
-                        "Configured Princess P2 profile=%s (agg=%d pres=%d fall=%d herd=%d brav=%d anti=%d tmm=%d exp=%s pirate=%s autoFlee=%s forcedWithdrawal=%s skill=%s)",
+                        "Configured %s P2 profile=%s (agg=%d pres=%d fall=%d herd=%d brav=%d anti=%d tmm=%d exp=%s pirate=%s autoFlee=%s forcedWithdrawal=%s skill=%s)",
+                        ("caspar".equals(botEngine) ? "Caspar" : "Princess"),
                         bs.getDescription(),
                         bs.getHyperAggressionIndex(),
                         bs.getSelfPreservationIndex(),
@@ -341,6 +350,11 @@ public class PrincessOfflineTrainer {
                     logger.info("Random map generated.");
                 }
                 
+                // Pin Classic BattleTech Total Warfare rules (MegaMek 0.51.02.4 defaults to 2026 Core Rules)
+                game.getOptions().getOption(megamek.common.options.OptionsConstants.RULES_SYSTEM)
+                        .setValue(megamek.common.options.OptionsConstants.RULES_TW);
+                game.initializeRulesManager(megamek.common.options.OptionsConstants.RULES_TW);
+
                 // Enforce a hard Round/Turn limit so offline bots don't stalemate infinitely
                 game.getOptions().getOption(megamek.common.options.OptionsConstants.VICTORY_USE_GAME_TURN_LIMIT).setValue(true);
                 game.getOptions().getOption(megamek.common.options.OptionsConstants.VICTORY_GAME_TURN_LIMIT).setValue(maxRounds);
@@ -571,6 +585,7 @@ public class PrincessOfflineTrainer {
                     // Broadcast the newly added entities to the clients.
                     try {
                         megamek.server.totalWarfare.TWGameManager twm = (megamek.server.totalWarfare.TWGameManager) server.getGameManager();
+                        twm.send(new megamek.common.net.packets.Packet(megamek.common.net.enums.PacketCommand.SENDING_GAME_SETTINGS, game.getOptions()));
                         twm.send(twm.createFullEntitiesPacket());
                         
                         twm.send(new megamek.common.net.packets.Packet(megamek.common.net.enums.PacketCommand.SENDING_BOARD, new java.util.HashMap<>(game.getBoards())));

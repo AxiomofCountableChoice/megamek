@@ -43,10 +43,10 @@ import java.util.Set;
 import com.fasterxml.jackson.annotation.JsonRootName;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import jakarta.annotation.Nullable;
 import megamek.client.ui.clientGUI.calculationReport.CalculationReport;
 import megamek.client.ui.clientGUI.calculationReport.DummyCalculationReport;
 import megamek.common.Player;
-import megamek.common.annotations.Nullable;
 import megamek.common.force.Force;
 import megamek.common.interfaces.ForceAssignable;
 import megamek.common.jacksonAdapters.ASElementDeserializer;
@@ -94,6 +94,7 @@ public class AlphaStrikeElement implements Serializable, ASCardDisplayable, ASSp
     private String chassis;
     private String model = "";
     private int mulId = -1;
+    private String mul2Id = "";
     private int pointValue;
     private int basePointValue;
     private transient CalculationReport conversionReport = new DummyCalculationReport();
@@ -314,6 +315,11 @@ public class AlphaStrikeElement implements Serializable, ASCardDisplayable, ASSp
     @Override
     public int getMulId() {
         return mulId;
+    }
+
+    @Override
+    public String getMul2Id() {
+        return Objects.requireNonNullElse(mul2Id, "");
     }
 
     /**
@@ -591,6 +597,10 @@ public class AlphaStrikeElement implements Serializable, ASCardDisplayable, ASSp
      */
     public void setMulId(int mulId) {
         this.mulId = mulId;
+    }
+
+    public void setMul2Id(String mul2Id) {
+        this.mul2Id = mul2Id;
     }
 
     /**

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2007 - Jay Lawson
- * Copyright (C) 2008-2023-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2008-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -282,10 +282,11 @@ public class FighterSquadron extends AeroSpaceFighter {
     }
 
     @Override
-    public int doBattleValueCalculation(boolean ignoreC3, boolean ignoreSkill, CalculationReport calculationReport) {
+    public int doBattleValueCalculation(boolean ignoreC3, boolean ignoreSkill, boolean ignoreTAG,
+          CalculationReport calculationReport) {
         int bv = 0;
         for (Entity fighter : getActiveSubEntities()) {
-            bv += fighter.calculateBattleValue(ignoreC3, ignoreSkill);
+            bv += fighter.calculateBattleValue(ignoreC3, ignoreSkill, ignoreTAG);
         }
         return bv;
     }
@@ -399,7 +400,7 @@ public class FighterSquadron extends AeroSpaceFighter {
                     loc = LandAirMek.getAeroLocation(loc);
                 }
                 String key = mounted.getType().getInternalName() + ":" + loc;
-                if (null == groups.get(key)) {
+                if (groups.get(key) == null) {
                     groups.put(key, mounted.getNWeapons());
                 } else if (!mounted.getType().hasFlag(WeaponType.F_SPACE_BOMB)) {
                     groups.put(key, groups.get(key) + mounted.getNWeapons());
@@ -410,7 +411,7 @@ public class FighterSquadron extends AeroSpaceFighter {
         // equipment or add new ones if there is none
         Set<String> newSet = groups.keySet();
         for (String key : newSet) {
-            if (null != weaponGroups.get(key) && null != getEquipment(weaponGroups.get(key))) {
+            if (weaponGroups.get(key) != null && getEquipment(weaponGroups.get(key)) != null) {
                 // then this equipment is already loaded, so we just need to
                 // correctly update the number of weapons
                 getEquipment(weaponGroups.get(key)).setNWeapons(groups.get(key));
@@ -618,7 +619,7 @@ public class FighterSquadron extends AeroSpaceFighter {
                     // Add weapon if bomb type requires one
                     if (requiresWeapon(bombType)) {
                         try {
-                            EquipmentType weaponType = EquipmentType.get(bombType.getWeaponName());
+                            EquipmentType weaponType = EquipmentType.get(bombType.getWeaponName(), getTechBase());
                             if (weaponType != null) {
                                 addBomb(weaponType, LOC_NOSE);
                             }
@@ -723,24 +724,22 @@ public class FighterSquadron extends AeroSpaceFighter {
      * @return The maximum fighter count of a fighter squadron. This depends on game options ("Large Squadrons").
      */
     public int getMaxSize() {
-        return gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_ALLOW_LARGE_SQUADRONS)
-              ? ALTERNATE_MAX_SIZE
-              : MAX_SIZE;
+        return FighterSquadronRules.maxSize(gameOptions());
     }
 
+    /**
+     * A squadron can load a friendly fighter, or merge in another friendly squadron that has fighters, when the result
+     * is a legal squadron: within the size limit and all one kind of fighter (see {@link FighterSquadronRules}).
+     */
     @Override
     public boolean canLoad(Entity unit, boolean checkFalse) {
-        if (!unit.isEnemyOf(this) && unit.isFighter() && (fighters.size() < getMaxSize())) {
-            return true;
+        if (unit.isEnemyOf(this) || (getId() == unit.getId())) {
+            return false;
         }
-        // fighter squadrons can also load other fighter squadrons provided there is
-        // enough space
-        // and the loaded is not empty
-        return (unit instanceof FighterSquadron)
-              && !unit.isEnemyOf(this)
-              && (getId() != unit.getId())
-              && !((FighterSquadron) unit).fighters.isEmpty()
-              && ((fighters.size() + ((FighterSquadron) unit).fighters.size()) <= getMaxSize());
+        if ((unit instanceof FighterSquadron joiningSquadron) && joiningSquadron.fighters.isEmpty()) {
+            return false;
+        }
+        return FighterSquadronRules.checkJoin(this, unit, getMaxSize()) == FighterSquadronRules.Refusal.NONE;
     }
 
     @Override
@@ -750,14 +749,17 @@ public class FighterSquadron extends AeroSpaceFighter {
         }
         // if this is a fighter squadron then we actually need to load the individual
         // units
-        if (unit instanceof FighterSquadron) {
-            fighters.addAll(((FighterSquadron) unit).fighters);
+        if (unit instanceof FighterSquadron joiningSquadron) {
+            // The joining squadron's fighters now belong to this squadron
+            for (Entity fighter : joiningSquadron.getSubEntities()) {
+                fighter.setTransportId(id);
+            }
+            fighters.addAll(joiningSquadron.fighters);
         } else {
             // Add the unit to our squadron.
             fighters.add(unit.getId());
+            unit.setTransportId(id);
         }
-        // FighterSquadrons should handle this collectively
-        unit.setTransportId(id);
 
         if (!getGame().getPhase().isLounge()) {
             computeSquadronBombLoadout(); // this calls updateWeaponGroups() and loadAllWeapons()
@@ -886,25 +888,15 @@ public class FighterSquadron extends AeroSpaceFighter {
     }
 
     /**
-     * Override of Entity method. This needs to be set, or we can't do a reverse lookup from a Capital Fighter to its
-     * Squadron.
-     *
-     * @param transportId - the <code>int</code> ID of our transport. The ID is
-     *                    <b>not</b> validated. This value should be
-     *                    <code>Entity.NONE</code> if this unit has been unloaded.
-     */
-    @Override
-    public void setTransportId(int transportId) {
-        fighters.stream().map(fid -> game.getEntity(fid)).filter(Objects::nonNull)
-              .forEach(f -> f.setTransportId(transportId));
-    }
-
-    /**
      * Damage a capital fighter's weapons. WeaponGroups are damaged by critical hits. This matches up the individual
      * fighter's weapons and critical slots and damages those for MHQ resolution
      *
      * @param loc - Int corresponding to the location struck
+     *
+     * @deprecated A weapon critical hit damages only the fighter that took it, not every fighter in the squadron
+     *       (SO:AAR p.31). The server now applies it to that one fighter; no replacement is needed.
      */
+    @Deprecated(since = "0.51.02", forRemoval = true)
     public void damageCapFighterWeapons(int loc) {
         for (int fid : fighters) {
             Entity fighter = game.getEntity(fid);
@@ -914,4 +906,8 @@ public class FighterSquadron extends AeroSpaceFighter {
         }
     }
 
+    @Override
+    public boolean isChassisFamiliarityEligible() {
+        return false;
+    }
 }

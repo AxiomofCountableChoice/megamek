@@ -134,6 +134,7 @@ class MatchSpec:
     princess_profile: str = "DEFAULT"
     princess_skill: Optional[str] = None
     use_deployment: bool = False
+    bot_engine: str = "princess"
 
 
 @dataclass
@@ -264,6 +265,7 @@ def build_match_schedule(
     map_pool: str = "core10",
     mirror_rosters: bool = False,
     unit_pool: str = "core32",
+    bot_engine: str = "princess",
 ) -> List[MatchSpec]:
     """Build mirrored, BV-balanced official (`16x17` / `32x17`) board match schedules for `1v1..6v6` (pure-Mech or Combined Arms)."""
     boards, mechs = default_training_assets(
@@ -404,6 +406,7 @@ def build_match_schedule(
                 princess_profile=profile,
                 princess_skill=princess_skill,
                 use_deployment=bool(use_deployment),
+                bot_engine=str(bot_engine or "princess").lower(),
             )
         )
     return schedule
@@ -744,6 +747,8 @@ class MegaMekSocketBackend:
             ",".join(spec.p2_mechs),
             "-princessProfile",
             spec.princess_profile,
+            "-botEngine",
+            str(spec.bot_engine or "princess").lower(),
             "-maxRounds",
             str(self.max_rounds),
         ]
@@ -909,11 +914,12 @@ class MegaMekSocketBackend:
             winner = 0 if won else 1
 
         profile = slot.spec.princess_profile if slot.spec is not None else "DEFAULT"
+        engine = (slot.spec.bot_engine if slot.spec is not None else "princess") or "princess"
         outcome = EpisodeOutcome(
             env_idx=slot.slot_idx,
             won=won,
             policy_side=0,
-            opponent_name=f"megamek_princess_{profile}",
+            opponent_name=f"megamek_{engine.lower()}_{profile}",
             rounds=slot.rounds_played,
             final_bv_ratio_p1=r_p1,
             final_bv_ratio_p2=r_p2,

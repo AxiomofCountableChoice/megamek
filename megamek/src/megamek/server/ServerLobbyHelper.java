@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2021-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -40,7 +40,9 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 
+import jakarta.annotation.Nullable;
 import megamek.common.Player;
 import megamek.common.force.Force;
 import megamek.common.force.Forces;
@@ -51,7 +53,9 @@ import megamek.common.net.packets.InvalidPacketDataException;
 import megamek.common.net.packets.Packet;
 import megamek.common.options.OptionsConstants;
 import megamek.common.units.Entity;
+import megamek.common.units.FighterSquadronRules;
 import megamek.logging.MMLogger;
+import megamek.server.UnitOwnershipRules.OwnershipVerdict;
 import megamek.server.totalWarfare.TWGameManager;
 
 public class ServerLobbyHelper {
@@ -93,6 +97,27 @@ public class ServerLobbyHelper {
             result.append(" has been customized.");
         }
         return result.toString();
+    }
+
+    /**
+     * Checks a Form Squadron request against {@link FighterSquadronRules}, so the server refuses what the lobby would
+     * refuse. An id that matches no unit refuses the request.
+     *
+     * @param game       the game
+     * @param fighterIds the ids of the fighters that would form the squadron
+     *
+     * @return why the squadron may not be formed, or {@link FighterSquadronRules.Refusal#NONE}
+     */
+    public static FighterSquadronRules.Refusal checkSquadronFormation(Game game, List<Integer> fighterIds) {
+        List<Entity> fighters = new ArrayList<>();
+        for (int fighterId : fighterIds) {
+            Entity fighter = game.getEntity(fighterId);
+            if (fighter == null) {
+                return FighterSquadronRules.Refusal.NOT_A_FIGHTER;
+            }
+            fighters.add(fighter);
+        }
+        return FighterSquadronRules.checkNewSquadron(fighters, FighterSquadronRules.maxSize(game.getOptions()));
     }
 
     /**
@@ -266,7 +291,32 @@ public class ServerLobbyHelper {
         // Get the local (server) entities
         var serverEntities = new HashSet<Entity>();
         entityList.stream().map(e -> game.getEntity(e.getId())).forEach(serverEntities::add);
+
+        // The owner arrives in the payload, so it is checked here rather than trusted (issue #8860). Each unit is
+        // judged on its own: a sender may own some of a mixed selection and not the rest.
+        Player sender = game.getPlayer(connId);
+        List<Entity> permitted = new ArrayList<>();
         for (Entity entity : serverEntities) {
+            if (entity == null) {
+                continue;
+            }
+            OwnershipVerdict verdict = UnitOwnershipRules.verdictFor(sender, newOwner);
+            if (verdict.isAllowed() && !mayActFor(sender, entity.getOwner())) {
+                // Handing over someone else's unit is a different question from who may receive it.
+                verdict = OwnershipVerdict.NOT_PERMITTED;
+            }
+            UnitOwnershipRules.logDecision("reassign", verdict, sender, newOwner, entity.getShortNameRaw());
+            if (verdict.isAllowed()) {
+                permitted.add(entity);
+            } else {
+                gameManager.sendServerChat(
+                      UnitOwnershipRules.refusalMessage("reassign", sender, newOwner, entity.getShortNameRaw()));
+            }
+        }
+        if (permitted.isEmpty()) {
+            return;
+        }
+        for (Entity entity : permitted) {
             entity.setOwner(newOwner);
         }
         game.getForces().correct();
@@ -279,6 +329,37 @@ public class ServerLobbyHelper {
      * Handles a force assign full packet, changing the owner of forces and everything in them. This method is intended
      * for use in the lobby!
      */
+    /**
+     * Whether the sender may act for a unit's current owner: their own unit, one of their bots, or anything at all if
+     * they hold Gamemaster. Giving a unit away is a separate question from who may receive it, so both are checked.
+     *
+     * @param sender       the player on the sending connection, or {@code null}
+     * @param currentOwner the unit's owner before the change, or {@code null}
+     *
+     * @return {@code true} if the sender may hand this unit over
+     */
+    private static boolean mayActFor(@Nullable Player sender, @Nullable Player currentOwner) {
+        return UnitOwnershipRules.verdictFor(sender, currentOwner).isAllowed();
+    }
+
+    /**
+     * Whether the sender may act for every unit in a force. A force moves whole, so one unit they may not give is
+     * enough to refuse it.
+     *
+     * @param sender   the player on the sending connection, or {@code null}
+     * @param entities the units in the force
+     *
+     * @return {@code true} if every unit is the sender's to hand over
+     */
+    private static boolean mayActForAll(@Nullable Player sender, Collection<Entity> entities) {
+        for (Entity entity : entities) {
+            if (!mayActFor(sender, entity.getOwner())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static void receiveForceAssignFull(
           Packet packet, int connId, Game game, TWGameManager gameManager
     ) throws InvalidPacketDataException {
@@ -299,8 +380,23 @@ public class ServerLobbyHelper {
         serverForces.stream().map(forces::getFullSubForces).forEach(allSubForces::addAll);
         serverForces.removeIf(allSubForces::contains);
 
+        Player forceSender = game.getPlayer(connId);
         for (Force force : serverForces) {
             Collection<Entity> entities = ForceAssignable.filterToEntityList(forces.getFullEntities(force));
+
+            // Same rule as a unit reassignment (issue #8860). A force moves whole or not at all, so if any unit in
+            // it is not the sender's to give, the force is refused rather than partly moved.
+            OwnershipVerdict verdict = UnitOwnershipRules.verdictFor(forceSender, newOwner);
+            if (verdict.isAllowed() && !mayActForAll(forceSender, entities)) {
+                verdict = OwnershipVerdict.NOT_PERMITTED;
+            }
+            UnitOwnershipRules.logDecision("reassign force", verdict, forceSender, newOwner, force.getName());
+            if (!verdict.isAllowed()) {
+                gameManager.sendServerChat(
+                      UnitOwnershipRules.refusalMessage("reassign force", forceSender, newOwner, force.getName()));
+                continue;
+            }
+
             forces.assignFullForces(force, newOwner);
             for (Entity entity : entities) {
                 entity.setOwner(newOwner);
@@ -329,10 +425,34 @@ public class ServerLobbyHelper {
         }
         if (forcesClone.isValid()) {
             game.setForces(forcesClone);
+            List<String> forceNames = new ArrayList<>();
+            for (Force force : forceList) {
+                forceNames.add(force.getName());
+            }
+            LOGGER.info("[ForceOrder] Server accepted update of {}", forceNames);
+            logTopLevelOrder(forceList, forcesClone);
             gameManager.send(createForceUpdatePacket(forceList));
         } else {
             LOGGER.warn("Invalid forces update received.");
             gameManager.send(gameManager.createFullEntitiesPacket());
+        }
+    }
+
+    /**
+     * Logs the server's top-level order for each owner whose top-level forces came in an accepted force update, so a
+     * lobby move can be checked from the log (issue #9321). Updates that touch only sub forces log nothing.
+     */
+    private static void logTopLevelOrder(Collection<Force> updatedForces, Forces forces) {
+        // Sorted, so the lines come out in the same order every time
+        Set<Integer> ownerIds = new TreeSet<>();
+        for (Force force : updatedForces) {
+            if (force.isTopLevel()) {
+                ownerIds.add(force.getOwnerId());
+            }
+        }
+        for (int ownerId : ownerIds) {
+            LOGGER.info("[ForceOrder] Server accepted update; top-level order of player {} is now {}", ownerId,
+                  forces.topLevelOrderDescription(ownerId));
         }
     }
 
@@ -365,9 +485,9 @@ public class ServerLobbyHelper {
         correctC3Connections(game);
 
         gameManager.send(gameManager.createFullEntitiesPacket());
-        for (Player player : serverPlayers) {
-            gameManager.transmitPlayerUpdate(player);
-        }
+        // team changes alter who may see whose victory hex designations - re-send everyone so each
+        // client gets the data its new relations allow
+        gameManager.transmitAllPlayerUpdates();
     }
 
     /**
@@ -380,6 +500,33 @@ public class ServerLobbyHelper {
             lobbyDisembarkEnemy(game, entity);
             for (Entity carriedUnit : entity.getLoadedUnits()) {
                 lobbyDisembarkEnemy(game, carriedUnit);
+            }
+        }
+        correctTowLinks(game);
+    }
+
+    /**
+     * For all game units, unhitches trailers whose train has ended up split between opposing players.
+     * <p>
+     * This is the tow counterpart of the disembarking done above. Reassigning one unit of a train to an enemy would
+     * otherwise leave the two hitched together, moving as one train across opposing sides.
+     * </p>
+     * <p>
+     * NOTE: This is intended for use in the lobby phase!
+     * </p>
+     */
+    public static void correctTowLinks(Game game) {
+        // Copy the list: disconnecting a trailer drops every trailer behind it, changing the train as we walk it.
+        for (Entity entity : new ArrayList<>(game.getEntitiesVector())) {
+            if (entity.getTractor() == Entity.NONE) {
+                continue;
+            }
+
+            Entity tractor = game.getEntity(entity.getTractor());
+            if ((tractor != null) && tractor.getOwner().isEnemyOf(entity.getOwner())) {
+                LOGGER.info("[Train] {} and {} are no longer on the same side; unhitching",
+                      tractor.getDisplayName(), entity.getDisplayName());
+                tractor.disconnectUnit(entity.getId());
             }
         }
     }

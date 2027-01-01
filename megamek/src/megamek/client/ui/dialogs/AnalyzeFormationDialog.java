@@ -32,10 +32,7 @@
  */
 package megamek.client.ui.dialogs;
 
-import java.awt.BorderLayout;
-import java.awt.GridBagConstraints;
-import java.awt.GridBagLayout;
-import java.awt.Insets;
+import java.awt.*;
 import java.io.Serial;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -111,7 +108,11 @@ public class AnalyzeFormationDialog extends JDialog {
         gbc.gridwidth = 3;
         gbc.weightx = 0;
         gbc.weighty = 0;
-        panAvailable.add(new JLabel(Messages.getString("AnalyzeFormationDialog.formation") + ft.getName()), gbc);
+        JLabel formationLabel = new JLabel(Messages.getString("AnalyzeFormationDialog.formation") + ft.getName());
+        if (Messages.keyExists(ft.getTooltipKey())) {
+            formationLabel.setToolTipText(Messages.getString(ft.getTooltipKey()));
+        }
+        panAvailable.add(formationLabel, gbc);
 
         gbc.gridy++;
         StringBuilder sb = new StringBuilder(Messages.getString("AnalyzeFormationDialog.weightClassRange"));
@@ -360,7 +361,7 @@ public class AnalyzeFormationDialog extends JDialog {
                     return sb.toString();
                 case COL_ROLE:
                     ModelRecord mr = RATGenerator.getInstance().getModelRecord(ms.getName());
-                    if (null == mr) {
+                    if (mr == null) {
                         return UnitRole.UNDETERMINED.toString();
                     } else {
                         return mr.getMekSummary().getRole().toString();

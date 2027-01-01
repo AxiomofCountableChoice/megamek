@@ -111,3 +111,7 @@ python-rl/generated_maps/
 .pytest_cache/
 rust-sim/target/
 golden_traces/*.replay_report.json
+
+# Local design / issue notes (working docs, not part of the repo)
+/docs/issues/
+/docs/Princess/

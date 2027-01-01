@@ -32,11 +32,7 @@
  */
 package megamek.client.ui.dialogs.MMDialogs;
 
-import java.awt.BorderLayout;
-import java.awt.Container;
-import java.awt.Dimension;
-import java.awt.FlowLayout;
-import java.awt.Image;
+import java.awt.*;
 import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
 import java.awt.image.BufferedImage;
@@ -52,9 +48,8 @@ import megamek.common.util.ImageUtil;
 import megamek.server.scriptedEvents.NarrativeDisplayProvider;
 
 /**
- * This is the base class for MM dialogs that have a similar look to Story Arc dialogs. Instead of the StoryArc object
- * they use the generalized NarrativeDisplayProvider interface. StoryArc objects could eventually be adapted to use the
- * same interface. Inheriting classes must call initialize() in their constructors and override getMainPanel()
+ * Base dialog for messages supplied by a {@link NarrativeDisplayProvider}. Subclasses must call {@link #initialize()}
+ * in their constructors and override {@link #getMainPanel()}.
  */
 public abstract class MMStoryDialog extends JDialog {
 
@@ -136,7 +131,7 @@ public abstract class MMStoryDialog extends JDialog {
             img = storyPoint.portrait();
         }
 
-        if (null != img) {
+        if (img != null) {
 
             ImageIcon icon = new ImageIcon(img);
             imgWidth = icon.getIconWidth();

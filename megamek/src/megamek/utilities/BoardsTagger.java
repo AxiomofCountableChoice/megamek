@@ -33,7 +33,6 @@
 
 package megamek.utilities;
 
-import static java.util.stream.Collectors.toSet;
 import static megamek.common.units.Terrains.*;
 
 import java.io.BufferedReader;
@@ -48,11 +47,9 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -82,7 +79,7 @@ public class BoardsTagger {
      * deleting tags that no longer apply to a board or that got renamed. If the suffix is changed, this tool will not
      * remove tags with the old suffix before applying new ones, so those must be handled manually.
      */
-    private static final String AUTO_SUFFIX = " (Auto)";
+    public static final String AUTO_SUFFIX = " (Auto)";
 
     public enum Tags {
         TAG_LIGHT_FOREST("LightForest"),
@@ -123,6 +120,7 @@ public class BoardsTagger {
         TAG_ARMORED_BUILDING("ArmoredBuilding"),
         TAG_IMPASSABLE("Impassable"),
         TAG_ELEVATOR("Elevator"),
+        TAG_INDUSTRIAL_ELEVATOR("IndustrialElevator"),
         TAG_MULTIPLE_THEME("MultipleTheme"),
         TAG_UNDERWATER_BRIDGE("UnderWaterBridge"),
         TAG_METAL_CONTENT("MetalContent"),
@@ -200,6 +198,7 @@ public class BoardsTagger {
         int armoredBuilding = 0;
         int impassable = 0;
         int elevator = 0;
+        int industrialElevator = 0;
         int multipleTheme = 0;
         int underWaterBridge = 0;
         int metalContent = 0;
@@ -268,7 +267,8 @@ public class BoardsTagger {
                           0;
                 }
                 impassable += hex.containsTerrain(IMPASSABLE) ? 1 : 0;
-                elevator += hex.containsTerrain(ELEVATOR) ? 1 : 0;
+                elevator += hex.containsTerrain(SOLARIS_ELEVATOR) ? 1 : 0;
+                industrialElevator += hex.containsTerrain(INDUSTRIAL_ELEVATOR) ? 1 : 0;
                 if (hex.containsTerrain(WATER)
                       && hex.containsTerrain(BRIDGE)
                       && (hex.terrainLevel(BRIDGE_ELEV) < hex.terrainLevel(WATER))) {
@@ -336,6 +336,7 @@ public class BoardsTagger {
         matchingTags.put(Tags.TAG_ARMORED_BUILDING, armoredBuilding > 10);
         matchingTags.put(Tags.TAG_IMPASSABLE, impassable > 0);
         matchingTags.put(Tags.TAG_ELEVATOR, elevator > 0);
+        matchingTags.put(Tags.TAG_INDUSTRIAL_ELEVATOR, industrialElevator > 0);
         matchingTags.put(Tags.TAG_METAL_CONTENT, metalContent > normSide / 3);
         matchingTags.put(Tags.TAG_HAZARDOUS_LIQUID, hazardousLiquid > 0);
         matchingTags.put(Tags.TAG_ULTRA_SUBLEVEL, ultraSublevel > 0);
@@ -370,6 +371,11 @@ public class BoardsTagger {
 
             File boardDir = Configuration.boardsDir();
             scanForBoards(boardDir, boardCheckSum);
+            File mmDataBoards = BoardsValidator.mmDataBoardsDir();
+            if (mmDataBoards != null) {
+                logger.info("Also tagging sibling mm-data boards at {}", mmDataBoards);
+                scanForBoards(mmDataBoards, boardCheckSum);
+            }
 
             boardCheckSum.forEach((key, value) -> {
                 if (value.size() > 1) {
@@ -441,36 +447,12 @@ public class BoardsTagger {
             return;
         }
 
-        Set<String> toAdd = new HashSet<>(tagsFor(board));
-
-        // Remove (see below) any auto tags that might be present so that auto tags that
-        // no longer apply
-        // are not left in the board file.
-        Set<String> toRemove = board.getTags().stream().filter(t -> t.contains(AUTO_SUFFIX)).collect(toSet());
-
-        if (DEBUG) {
-            String message = String.format("----- Board: %s", boardFile);
-            logger.debug(message);
-            if (toRemove.equals(toAdd)) {
-                logger.debug("No changes.");
-            } else {
-                toAdd.forEach(logger::debug);
-            }
-        }
-
-        // Now, if there are actual changes in the auto tags, remove the former ones,
-        // add the new ones and save
-        if (!toRemove.equals(toAdd)) {
-            toRemove.forEach(board::removeTag);
-            toAdd.forEach(board::addTag);
-
-            // Re-save the board
-            try (OutputStream os = new FileOutputStream(boardFile)) {
-                board.save(os);
-            } catch (Exception ex) {
-                String message = String.format("Could not save board: %s", boardFile);
-                logger.error(ex, message);
-            }
+        // Re-save the board
+        try (OutputStream os = new FileOutputStream(boardFile)) {
+            board.save(os);
+        } catch (Exception ex) {
+            String message = String.format("Could not save board: %s", boardFile);
+            logger.error(ex, message);
         }
     }
 
@@ -515,6 +497,11 @@ public class BoardsTagger {
         try {
             File boardDir = Configuration.boardsDir();
             scanForBoardsAndUpdateHeaders(boardDir);
+            File mmDataBoards = BoardsValidator.mmDataBoardsDir();
+            if (mmDataBoards != null) {
+                logger.info("Also updating headers for sibling mm-data boards at {}", mmDataBoards);
+                scanForBoardsAndUpdateHeaders(mmDataBoards);
+            }
         } catch (Exception ex) {
             logger.error(ex, "Copyright header updater cannot scan boards");
         }

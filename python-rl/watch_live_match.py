@@ -90,6 +90,12 @@ def main() -> None:
     parser.add_argument("--use-deployment", action="store_true", help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--match-idx", type=int, default=2, help="Match index from mirrored schedule (controls board & lances)")
     parser.add_argument(
+        "--bot-engine",
+        choices=["princess", "caspar"],
+        default="princess",
+        help="Opponent MegaMek bot engine: 'princess' (default) or upstream 'caspar' (MutualSupport)",
+    )
+    parser.add_argument(
         "--princess-profile",
         type=str,
         default="DEFAULT_HARD",
@@ -140,7 +146,7 @@ def main() -> None:
         replay_dir.mkdir(parents=True, exist_ok=True)
         args.export_replay = (
             replay_dir
-            / f"live_{ts_str}_{args.team_size}v{args.team_size}_{args.princess_profile}_{skill_tag}.html"
+            / f"live_{ts_str}_{args.team_size}v{args.team_size}_{args.bot_engine}_{args.princess_profile}_{skill_tag}.html"
         )
 
     if not args.checkpoint.is_file():
@@ -170,6 +176,7 @@ def main() -> None:
         map_pool=args.map_pool,
         mirror_rosters=args.mirror_rosters,
         unit_pool=args.unit_pool,
+        bot_engine=args.bot_engine,
     )
     spec = sched[0]
     p1_names = [Path(p).stem for p in spec.p1_mechs]
@@ -180,7 +187,7 @@ def main() -> None:
     print("=" * 88, flush=True)
     print(
         f"LIVE MEGAMEK EXHIBITION ({args.team_size}v{args.team_size}) | "
-        f"RL_Agent (4/5) vs. Princess {args.princess_profile} (Skill {args.princess_skill})",
+        f"RL_Agent (4/5) vs. {args.bot_engine.upper()} {args.princess_profile} (Skill {args.princess_skill})",
         flush=True,
     )
     print(f"  Checkpoint : {args.checkpoint} (device={device}, beam={args.beam_width})", flush=True)
@@ -204,6 +211,8 @@ def main() -> None:
         ",".join(spec.p2_mechs),
         "-princessProfile",
         args.princess_profile,
+        "-botEngine",
+        args.bot_engine,
     ]
     if args.princess_skill:
         server_cmd.extend(["-p2Skill", args.princess_skill])

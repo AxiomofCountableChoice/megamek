@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2000-2011 Ben Mazur (bmazur@sev.org)
- * Copyright (C) 2014-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2014-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -49,9 +49,30 @@ public interface IHonorUtil {
      * @param targetId The target to be checked.
      * @param playerId The ID of the player owning the target.
      *
-     * @return TRUE if the unit is on the broken units list without being on the honor less enemies list.
+     * @return {@code true} if the unit is crippled or surrendered (manually shut down) and its owner is not on the
+     *       dishonored enemies list.
      */
     boolean isEnemyBroken(int targetId, int playerId, boolean forcedWithdrawal);
+
+    /**
+     * Saves which enemy units are broken right now, as the view to judge this turn's attacks against. Call it when
+     * weapon attacks are about to be declared, and again at the end of each turn so a turn with no firing phase is
+     * judged against how units stood when it began.
+     */
+    void rememberBrokenEnemiesAtDeclaration();
+
+    /**
+     * Indicates whether the identified unit was broken when this turn's attacks were declared. Use this, not
+     * {@link #isEnemyBroken(int, int, boolean)}, to judge an attack made this turn: a unit crippled by fire it
+     * exchanged this turn fired as a healthy unit, though it is broken by the end of the turn (issue #9867).
+     *
+     * @param entityId The unit that attacked.
+     * @param playerId The ID of the player owning the unit.
+     *
+     * @return {@code true} if the unit was crippled or surrendered at the last
+     *       {@link #rememberBrokenEnemiesAtDeclaration()} and its owner is not on the dishonored enemies list.
+     */
+    boolean wasEnemyBrokenWhenAttacking(int entityId, int playerId);
 
     /**
      * Indicates whether the identified player is on the dishonored enemies list.
@@ -70,8 +91,9 @@ public interface IHonorUtil {
     void setEnemyDishonored(int playerId);
 
     /**
-     * Checks the given {@link Targetable} to see if it should be counted as broken:<br> Forced Withdrawal is turned
-     * on<br> Given unit is Crippled<br>
+     * Checks the given {@link Targetable} to see if it should be counted as broken. With Forced Withdrawal turned on, a
+     * crippled unit stays broken for the rest of the game, and a manually shut down unit counts as surrendered (and so
+     * broken) for as long as it stays shut down.
      *
      * @param target           The unit to be checked.
      * @param forcedWithdrawal Set TRUE if the Forced Withdrawal rule is in effect.

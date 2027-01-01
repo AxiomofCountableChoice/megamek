@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2008 - Ben Mazur (bmazur@sev.org).
- * Copyright (C) 2008-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2008-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -38,10 +38,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.ListIterator;
 
+import jakarta.annotation.Nullable;
 import megamek.client.Client;
 import megamek.common.Hex;
 import megamek.common.MPCalculationSetting;
-import megamek.common.annotations.Nullable;
 import megamek.common.board.Board;
 import megamek.common.board.Coords;
 import megamek.common.compute.Compute;
@@ -280,7 +280,7 @@ public class SharedUtility {
             }
 
             // check for leap
-            if (!lastPos.equals(curPos) && (moveType != EntityMovementType.MOVE_JUMP) && (entity instanceof Mek)
+            if (!lastPos.equals(curPos) && moveType != EntityMovementType.MOVE_JUMP && (entity instanceof Mek)
                   && !entity.isAirborne() && (step.getClearance() <= 0) // Don't check airborne LAMs
                   && game.getOptions().booleanOption(OptionsConstants.ADVANCED_GROUND_MOVEMENT_TAC_OPS_LEAPING)) {
                 int leapDistance = (lastElevation + board.getHex(lastPos).getLevel())
@@ -597,8 +597,9 @@ public class SharedUtility {
         }
 
         // running with destroyed hip or gyro needs a check
-        rollTarget = entity.checkRunningWithDamage(overallMoveType);
-        checkNag(rollTarget, nagReport, psrList);
+        for (PilotingRollData runningRoll : entity.checkRunningWithDamage(overallMoveType, md.getHexesMoved())) {
+            checkNag(runningRoll, nagReport, psrList);
+        }
 
         // if we sprinted with MASC or a supercharger, then we need a PSR
         rollTarget = entity.checkSprintingWithMASCXorSupercharger(overallMoveType, md.getMpUsed());
@@ -616,8 +617,9 @@ public class SharedUtility {
         // but the danger isn't over yet! landing from a jump can be risky!
         if ((overallMoveType == EntityMovementType.MOVE_JUMP) && !entity.isMakingDfa()) {
             // check for damaged critical slots
-            rollTarget = entity.checkLandingWithDamage(overallMoveType);
-            checkNag(rollTarget, nagReport, psrList);
+            for (PilotingRollData landingRoll : entity.checkLandingWithDamage(overallMoveType)) {
+                checkNag(landingRoll, nagReport, psrList);
+            }
             // check for landing with prototype JJs
             rollTarget = entity.checkLandingWithPrototypeJJ(overallMoveType);
             checkNag(rollTarget, nagReport, psrList);

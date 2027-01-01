@@ -34,10 +34,7 @@ package megamek.client.ui.panels.phaseDisplay.lobby;
 
 import static megamek.common.bays.Bay.UNSET_BAY;
 
-import java.awt.Color;
-import java.awt.Font;
-import java.awt.FontMetrics;
-import java.awt.Graphics;
+import java.awt.*;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -48,10 +45,10 @@ import java.util.List;
 import java.util.Optional;
 import java.util.StringTokenizer;
 import java.util.stream.Collectors;
-import javax.swing.JFrame;
-import javax.swing.JTable;
+import javax.swing.*;
 import javax.swing.table.AbstractTableModel;
 
+import jakarta.annotation.Nullable;
 import megamek.MMConstants;
 import megamek.client.ui.Messages;
 import megamek.client.ui.clientGUI.GUIPreferences;
@@ -78,6 +75,7 @@ import megamek.common.loaders.MekSummary;
 import megamek.common.options.OptionsConstants;
 import megamek.common.units.Entity;
 import megamek.common.units.FighterSquadron;
+import megamek.common.units.FighterSquadronRules;
 import megamek.common.util.C3Util;
 import megamek.logging.MMLogger;
 
@@ -88,6 +86,8 @@ import megamek.logging.MMLogger;
  */
 public class LobbyUtility {
     private static final MMLogger logger = MMLogger.create(LobbyUtility.class);
+    private static final String ONLY_FIGHTERS_JOIN_SQUADRONS =
+          "Only aerospace and conventional fighters can join squadrons.";
 
     /**
      * Returns true when the starting position of the given player is valid in the given game. This is not the case only
@@ -197,7 +197,7 @@ public class LobbyUtility {
      * Returns a formatted and colored tooltip string warning that a board is invalid.
      */
     static String invalidBoardTip() {
-        return UIUtil.fontHTML(GUIPreferences.getInstance().getWarningColor()) +
+        return UIUtil.fontHTML(GUIPreferences.getInstance().getWarningColorForTheme()) +
               Messages.getString("ChatLounge.map.invalidTip") +
               "</FONT>";
     }
@@ -343,6 +343,31 @@ public class LobbyUtility {
     }
 
     /**
+     * Checks whether these units may join the squadron in the lobby (see {@link FighterSquadronRules}).
+     *
+     * @param squadron the squadron being joined
+     * @param entities the units joining it
+     *
+     * @return the error message to show, or {@code null} if they may join
+     */
+    private static @Nullable String squadronLoadError(FighterSquadron squadron, Collection<Entity> entities) {
+        List<Entity> members = new ArrayList<>();
+        for (Entity entity : entities) {
+            if (entity instanceof FighterSquadron) {
+                return ONLY_FIGHTERS_JOIN_SQUADRONS;
+            }
+            members.add(entity);
+        }
+        members.add(squadron);
+        return switch (FighterSquadronRules.checkFormation(members, squadron.getMaxSize())) {
+            case NOT_A_FIGHTER -> ONLY_FIGHTERS_JOIN_SQUADRONS;
+            case MIXED_KINDS -> Messages.getString("FighterSquadron.mixedKinds");
+            case TOO_MANY -> Messages.getString("FighterSquadron.toomany");
+            case NONE -> null;
+        };
+    }
+
+    /**
      * Returns true when the entities can embark onto loader given the other constraints. If false, the passed errorMsg
      * contains a suitable error message for display.
      */
@@ -359,7 +384,7 @@ public class LobbyUtility {
 
             if (bayNumber != UNSET_BAY) {
                 Bay bay = loader.getBayById(bayNumber);
-                if (null != bay) {
+                if (bay != null) {
                     double loadSize = entities.stream().mapToDouble(bay::spaceForUnit).sum();
                     capacity = bay.getUnused();
                     hasEnoughCargoCapacity = loadSize <= capacity;
@@ -486,10 +511,12 @@ public class LobbyUtility {
                     }
                 }
             }
-            if (loader instanceof FighterSquadron &&
-                  entities.stream().anyMatch(e -> !e.isFighter() || e instanceof FighterSquadron)) {
-                errorMessage = "Only aerospace and conventional fighters can join squadrons.";
-                hasEnoughCargoCapacity = false;
+            if (loader instanceof FighterSquadron squadron) {
+                String squadronError = squadronLoadError(squadron, entities);
+                if (squadronError != null) {
+                    errorMessage = squadronError;
+                    hasEnoughCargoCapacity = false;
+                }
             }
         }
 

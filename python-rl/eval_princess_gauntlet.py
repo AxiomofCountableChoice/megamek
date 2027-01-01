@@ -102,6 +102,7 @@ class MatchResult:
     surviving_bv_ratio_p1: float
     surviving_bv_ratio_p2: float
     princess_profile: str = "DEFAULT"
+    bot_engine: str = "princess"
     latencies_ms: List[float] = field(default_factory=list)
     firing_turns: int = 0
     nonzero_twists: int = 0
@@ -786,6 +787,7 @@ def run_single_megamek_match(
         "-p1meks", ",".join(spec.p1_mechs),
         "-p2meks", ",".join(spec.p2_mechs),
         "-princessProfile", spec.princess_profile,
+        "-botEngine", str(spec.bot_engine or "princess").lower(),
         "-maxRounds", str(max_rounds),
     ]
     if spec.princess_skill:
@@ -1065,6 +1067,7 @@ def run_single_megamek_match(
             surviving_bv_ratio_p1=r_p1,
             surviving_bv_ratio_p2=r_p2,
             princess_profile=spec.princess_profile,
+            bot_engine=str(spec.bot_engine or "princess").lower(),
             latencies_ms=latencies,
             firing_turns=firing_turns,
             nonzero_twists=nonzero_twists,
@@ -1079,6 +1082,7 @@ def run_single_megamek_match(
             replay_bundle = {
                 "board_name": board_name,
                 "princess_profile": spec.princess_profile,
+                "bot_engine": str(spec.bot_engine or "princess").lower(),
                 "width": board_w,
                 "height": board_h,
                 "hex_nodes": topo_payload.get("hex_nodes") or [],
@@ -1111,6 +1115,7 @@ def run_single_megamek_match(
             surviving_bv_ratio_p1=last_gc_bv[0],
             surviving_bv_ratio_p2=last_gc_bv[1],
             princess_profile=spec.princess_profile,
+            bot_engine=str(spec.bot_engine or "princess").lower(),
             latencies_ms=latencies,
             firing_turns=firing_turns,
             nonzero_twists=nonzero_twists,
@@ -1157,6 +1162,12 @@ def main() -> None:
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--stochastic", action="store_true", help="Sample stochastically instead of deterministic decoding")
     parser.add_argument("--beam-width", type=int, default=1, help="Beam search width (1 = greedy recommended under DECLARE_FIRE)")
+    parser.add_argument(
+        "--bot-engine",
+        choices=["princess", "caspar"],
+        default="princess",
+        help="Opponent MegaMek bot engine: 'princess' (default) or upstream 'caspar' (MutualSupportPathRanker + MutualSupportDeployment)",
+    )
     parser.add_argument(
         "--princess-profile",
         type=str,
@@ -1227,6 +1238,7 @@ def main() -> None:
         map_pool=args.map_pool,
         mirror_rosters=args.mirror_rosters,
         unit_pool=args.unit_pool,
+        bot_engine=args.bot_engine,
     )
     if args.princess_suite == "hard4":
         prof_desc = "HARD(4)"
@@ -1237,8 +1249,8 @@ def main() -> None:
     if args.princess_skill:
         prof_desc += f"[skill={args.princess_skill}]"
     print(
-        f"=== Live MegaMek Princess Gauntlet ({args.team_size}v{args.team_size}, {args.matches} matches "
-        f"[idx {args.start_match}..{args.start_match + args.matches - 1}], princess={prof_desc}, preset={args.preset}, "
+        f"=== Live MegaMek {args.bot_engine.upper()} Gauntlet ({args.team_size}v{args.team_size}, {args.matches} matches "
+        f"[idx {args.start_match}..{args.start_match + args.matches - 1}], engine={args.bot_engine}, profile={prof_desc}, preset={args.preset}, "
         f"map={args.map_size}, units={args.unit_pool}, mirror={args.mirror_rosters}, workers={args.workers}, device={device}, det={deterministic}, beam={args.beam_width}, "
         f"max_rounds={args.max_rounds}, verify_parity={args.verify_parity}) ===",
         flush=True,
@@ -1399,6 +1411,7 @@ def main() -> None:
         "checkpoint": str(args.checkpoint),
         "team_size": args.team_size,
         "preset": args.preset,
+        "bot_engine": args.bot_engine,
         "princess_profile": prof_desc,
         "start_match": args.start_match,
         "matches_requested": args.matches,
