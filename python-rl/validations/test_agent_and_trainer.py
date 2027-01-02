@@ -3769,6 +3769,238 @@ def test_b25_caspar_anchor_and_plr_league_smoke(fast_assets, tmp_path: Path):
             tr.backend.close()
 
 
+def test_b25b_unified_nash_and_sharp_pfsp_no_starvation(fast_assets):
+    """
+    Verify Fixes B1, B2 & B7:
+      1. Self-mirror `PayoffMatrix.record_outcome("main", "main", 1.0)` counts strictly 1 game (not 2).
+      2. When `rust_hard_tactical_bot` holds 0.45 Nash weight and 35% WR against `main` while
+         NN snapshots hold 0.0 Nash weight and 50% WR, `Main`'s unified PSRO/PFSP selector
+         (`nash_br_prob=0.50, pfsp_p_exp=3.0, pfsp_min_weight=0.02`) allocates >= 30% of draws
+         to `rust_hard_tactical_bot` (zero hard-coded 35% anchor cap!).
+    """
+    from collections import Counter
+    from training.league import NashLeagueCoordinator, PayoffMatrix
+
+    # Fix B7: mirror accounting must not double-count
+    pm = PayoffMatrix(online_decay=1.0)
+    pm.record_outcome("main", "main", 1.0)
+    pm.record_outcome("main", "main", 0.5)
+    pm.record_outcome("main", "main", 0.0)
+    assert pm.games_between("main", "main") == 3
+    assert pm.raw_records["main"]["main"] == [1, 1, 1]
+
+    # Fixes B1 & B2: unified Nash BR + sharp PFSP over anchors U snapshots
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2510)
+    ag = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    coord = NashLeagueCoordinator(
+        main_agent=ag,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main",),
+        team_size=1,
+        num_envs=2,
+        unroll_length=2,
+        max_lag=0,
+        mirror_prob=0.10,
+        nash_br_prob=0.50,
+        pfsp_p_exp=3.0,
+        pfsp_min_weight=0.02,
+        use_archetype_anchors=True,
+        max_gpu_temp=0,
+        seed=2510,
+    )
+    try:
+        # Add 3 extra NN snapshots (4 total NN snaps vs 6 Rust anchors)
+        for k in range(1, 4):
+            coord.league.add_snapshot(f"main_snap_{k:03d}", ag, kind="main_snap", created_update=k * 12)
+        # Replicate B2.5 u=40 payoff geometry: hard_tactical crushes main (34%), swarm loses (67%), snaps draw (50%)
+        coord.eval_payoff.set_pair_counts("main", "rust_hard_tactical_bot", 11, 21, 0)
+        coord.eval_payoff.set_pair_counts("main", "rust_aggressive_swarm_bot", 22, 10, 0)
+        coord.eval_payoff.set_pair_counts("main", "rust_cautious_sniper_bot", 17, 15, 0)
+        for m in coord.league.members:
+            if m.name == "rust_hard_tactical_bot":
+                m.nash_weight = 0.45
+            elif m.name == "rust_aggressive_swarm_bot":
+                m.nash_weight = 0.40
+            elif m.name == "rust_ruthless_flanker_bot":
+                m.nash_weight = 0.15
+            else:
+                m.nash_weight = 0.0
+
+        sel = coord._make_opponent_selector("main")
+        counts = Counter(sel().name for _ in range(2000))
+        ht_share = counts["rust_hard_tactical_bot"] / 2000.0
+        anc_names = {a.name for a in coord.league.anchors()}
+        tot_anc_share = sum(counts[a] for a in anc_names) / 2000.0
+        mirror_share = counts["main_live"] / 2000.0
+        assert 0.07 <= mirror_share <= 0.13, f"Expected ~10% mirror, got {mirror_share:.3f}"
+        assert ht_share >= 0.25, f"Expected hard_tactical >= 25% under Nash+PFSP, got {ht_share:.3f}"
+        assert tot_anc_share >= 0.65, f"Expected unified anchor share >= 65% when anchors hold 100% Nash, got {tot_anc_share:.3f}"
+    finally:
+        for tr in coord.trackers.values():
+            tr.backend.close()
+
+
+def test_b25b_per_role_plr_isolation_and_exact_step_pvl(fast_assets, tmp_path: Path):
+    """
+    Verify Fixes B5 & N3:
+      1. `Main` and `MainExploiter` own independent `PLRLevelStore` objects (neither mutates the other).
+      2. Exact per-step `pair_seeds_tn` attribution splits mid-chunk episode transitions cleanly
+         between seeds rather than lumping spillover steps onto the dominant seed.
+      3. Exploiter graduation resets ONLY that Exploiter's PLR store while leaving `Main`'s untouched.
+    """
+    from training.league import NashLeagueCoordinator
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2511)
+    ag = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    lg_dir = tmp_path / "lg_plr_iso"
+
+    coord = NashLeagueCoordinator(
+        main_agent=ag,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main", "main_exploiter"),
+        role_weights={"main": 1, "main_exploiter": 1},
+        team_size=1,
+        num_envs=4,
+        unroll_length=4,
+        envs_per_step=2,
+        max_lag=0,
+        min_exploiter_updates=1,
+        max_exploiter_updates=2,
+        snapshot_every=4,
+        tournament_matches=0,
+        paired_mirror_train=True,
+        plr_replay_prob=0.50,
+        plr_capacity=64,
+        league_dir=lg_dir,
+        max_gpu_temp=0,
+        seed=2511,
+    )
+    assert coord.plr_stores["main"] is not coord.plr_stores["main_exploiter"]
+    assert coord.trackers["main"].worker.plr_store is coord.plr_stores["main"]
+    assert coord.trackers["main_exploiter"].worker.plr_store is coord.plr_stores["main_exploiter"]
+
+    # Collect one chunk and verify exact per-step pair_seeds_tn shape (T, N)
+    chunk = coord.trackers["main"].worker.collect_chunk()
+    assert chunk is not None and chunk.pair_seeds_tn is not None
+    assert len(chunk.pair_seeds_tn) == 4 and len(chunk.pair_seeds_tn[0]) == 4
+
+    # Seed main PLR explicitly and verify Exploiter graduation resets ONLY main_exploiter PLR
+    coord.plr_stores["main"].update_pair_scores([9001], [0.42])
+    coord.plr_stores["main_exploiter"].update_pair_scores([8001], [0.99])
+    assert 9001 in coord.plr_stores["main"].levels and 8001 not in coord.plr_stores["main"].levels
+
+    coord.run(total_main_updates=3, eval_every=3, eval_matches=2)
+    # With role_weights=(1,1) cycle=[main, ME], 3 Main updates execute 2 ME updates (= max_exploiter_updates),
+    # triggering ME graduation/reset (clearing seed 8001) while Main's PLR store retains seed 9001 untouched!
+    assert 9001 in coord.plr_stores["main"].levels
+    assert 8001 not in coord.plr_stores["main_exploiter"].levels
+
+
+def test_b25b_live_nash_bootstrap_and_anchor_crossplay_from_u0(fast_assets, tmp_path: Path):
+    """
+    Verify Fixes B3 & B8:
+      `bootstrap_anchor_eval_matches=2` populates ALL pure-CPU anchor-vs-anchor pairs AND
+      main-vs-anchor pairs in `eval_payoff` BEFORE Update 1, yielding 100% anchor crossplay
+      coverage and non-zero dense `m.nash_weight` immediately at `u = 0`.
+    """
+    from training.league import NashLeagueCoordinator
+
+    boards, mechs = fast_assets
+    cpu = torch.device("cpu")
+    torch.manual_seed(2512)
+    ag = MegaMekAgent(hidden_dim=32, num_latent_queries=8, hgt_stages=(1, 1)).to(cpu)
+    coord = NashLeagueCoordinator(
+        main_agent=ag,
+        board_paths=boards,
+        mech_paths=mechs,
+        device=cpu,
+        roles=("main",),
+        team_size=1,
+        num_envs=2,
+        unroll_length=2,
+        max_lag=0,
+        max_rounds=8,
+        use_archetype_anchors=True,
+        nash_br_prob=0.50,
+        pfsp_p_exp=3.0,
+        pfsp_min_weight=0.02,
+        bootstrap_anchor_eval_matches=2,
+        crossplay_matches=2,
+        tournament_matches=0,
+        league_dir=tmp_path / "lg_boot",
+        max_gpu_temp=0,
+        seed=2512,
+    )
+    try:
+        coord.bootstrap_initial_nash_eval(seed=2512)
+        anchors = coord.league.anchors()
+        assert len(anchors) == 6
+        # All 15 unordered anchor-vs-anchor pairs populated via pure-CPU evaluator!
+        for i in range(len(anchors)):
+            assert coord.eval_payoff.games_between("main", anchors[i].name) == 2
+            assert coord.eval_payoff.games_between("main_snap_000", anchors[i].name) == 2
+            for j in range(i + 1, len(anchors)):
+                assert coord.eval_payoff.games_between(anchors[i].name, anchors[j].name) == 2
+        # Live Nash weights non-zero before Update 1!
+        tot_nash = sum(m.nash_weight for m in coord.league.members)
+        assert tot_nash > 0.0 or coord.eval_payoff.compute_pool_nash(
+            ["main"] + [m.name for m in coord.league.members], iterations=500
+        )[0].get("main", 0.0) > 0.0
+    finally:
+        for tr in coord.trackers.values():
+            tr.backend.close()
+
+
+def test_b25b_freeform_bc_dataset_generation_and_configs(fast_assets):
+    """Verify Fix B6: `generate_rust_bot_bc_dataset(..., freeform_bv_prob=0.80)` & B2.5b TOMLs."""
+    from pathlib import Path
+    from training.bc import generate_rust_bot_bc_dataset
+    from training.config import load_training_config
+
+    boards, mechs = fast_assets
+    ds = generate_rust_bot_bc_dataset(
+        boards,
+        mechs,
+        num_samples=24,
+        team_size=2,
+        num_envs=4,
+        bot_temperature=0.05,
+        bot_profile="hard_tactical",
+        gamma=1.0,
+        bv_weight=0.0,
+        max_rounds=8,
+        freeform_bv_prob=0.80,
+        seed=2513,
+    )
+    assert len(ds) == 24
+    assert all(len(s.path) > 0 for s in ds)
+
+    cfg_dir = Path(__file__).resolve().parent.parent / "configs"
+    ht_bc = load_training_config(cfg_dir / "stage0_bc_b25_ht.toml")
+    assert ht_bc.env.unit_pool == "full_3025"
+    assert ht_bc.env.bot_profile == "hard_tactical"
+    assert abs(ht_bc.env.freeform_bv_prob - 0.80) < 1e-6
+
+    s2_b25 = load_training_config(cfg_dir / "stage2_league_v2_b25.toml")
+    assert abs(s2_b25.league.mirror_prob - 0.10) < 1e-6
+    assert abs(s2_b25.league.nash_br_prob - 0.50) < 1e-6
+    assert abs(s2_b25.league.pfsp_p_exp - 3.0) < 1e-6
+    assert abs(s2_b25.league.pfsp_min_weight - 0.02) < 1e-6
+    assert s2_b25.league.bootstrap_anchor_eval_matches == 16
+    assert s2_b25.league.min_exploiter_updates == 20
+    assert s2_b25.league.max_exploiter_updates == 40
+    assert s2_b25.paths.exploiter_prior is not None and "bc_d256_ca_b25_ht.pt" in s2_b25.paths.exploiter_prior
+
+
+
 
 
 

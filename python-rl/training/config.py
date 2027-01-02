@@ -136,6 +136,10 @@ class LeagueConfig:
     role_weights: str = "main=2,main_exploiter=1,league_exploiter=1"
     mirror_prob: float = 0.15
     anchor_prob: float = 0.25
+    nash_br_prob: float = 0.0
+    pfsp_p_exp: float = 2.0
+    pfsp_min_weight: float = 0.10
+    bootstrap_anchor_eval_matches: int = 0
     exploiter_focus_prob: float = 0.15
     exploiter_mirror_prob: float = 0.15
     exploiter_pbrs_warmup_updates: int = 15
@@ -228,6 +232,7 @@ class TrainingConfig:
             f"rnds={self.env.max_rounds}/{self.env.max_rounds_2sheet or max(self.env.max_rounds, 45)} "
             f"asym={self.env.asymmetric_prob:.2f} ff={self.env.freeform_bv_prob:.2f} cc_w={self.env.center_control_weight:.2f} | "
             f"plr={self.league.plr_replay_prob:.2f}(cap={self.league.plr_capacity},stale={self.league.plr_staleness_coef:.2f}) gckpt={self.batch.grad_checkpoint} | "
+            f"nash_br={self.league.nash_br_prob:.2f} pfsp=({self.league.pfsp_p_exp:.1f},{self.league.pfsp_min_weight:.2f}) boot={self.league.bootstrap_anchor_eval_matches} | "
             f"div=({self.league.exploiter_div_h2_coef:.3f},{self.league.exploiter_div_rff_coef:.4f}) "
             f"meta={self.league.exploiter_meta_mode}(g={self.league.exploiter_meta_gamma:.2f},b={self.league.exploiter_meta_ucb_beta:.1f}) | "
             f"max_gpu={self.thermal.max_gpu_temp}C"

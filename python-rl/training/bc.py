@@ -61,6 +61,7 @@ def generate_rust_bot_bc_dataset(
     skill_diversity: bool = False,
     stitch_prob: float = 0.0,
     asymmetric_prob: float = 0.0,
+    freeform_bv_prob: float = 0.0,
     center_control_weight: float = 0.0,
 ) -> List[BCSample]:
     """
@@ -82,6 +83,7 @@ def generate_rust_bot_bc_dataset(
         skill_diversity=bool(skill_diversity),
         stitch_prob=float(stitch_prob),
         asymmetric_prob=float(asymmetric_prob),
+        freeform_bv_prob=float(freeform_bv_prob),
         center_control_weight=float(center_control_weight),
         max_rounds_2sheet=None if max_rounds_2sheet is None else int(max_rounds_2sheet),
     )

@@ -230,6 +230,30 @@ def main() -> None:
     parser.add_argument("--league-dir", type=Path, default=None, help="Directory for persistent snapshots, league_state.json, and league_history.jsonl")
     parser.add_argument("--anchor-prob", type=float, default=0.25)
     parser.add_argument("--mirror-prob", type=float, default=0.15)
+    parser.add_argument(
+        "--nash-br-prob",
+        type=float,
+        default=0.0,
+        help="Probability Main samples directly from unified-pool Empirical Nash BR (0.0=legacy buckets, 0.50=PSRO-first unified pool)",
+    )
+    parser.add_argument(
+        "--pfsp-p-exp",
+        type=float,
+        default=2.0,
+        help="PFSP f_hard exponent p in (1 - win_prob)^p + min_weight (3.0 recommended for sharp prioritization)",
+    )
+    parser.add_argument(
+        "--pfsp-min-weight",
+        type=float,
+        default=0.10,
+        help="PFSP additive floor epsilon in (1 - win_prob)^p + epsilon (0.02 recommended so strong opponents aren't flattened)",
+    )
+    parser.add_argument(
+        "--bootstrap-anchor-eval-matches",
+        type=int,
+        default=0,
+        help="Optional fast u=0 stationary CRN anchor seeding matches per anchor (plus pure-CPU 6x6 anchor crossplay) so Nash is dense before update 1",
+    )
     parser.add_argument("--exploiter-focus-prob", type=float, default=0.15)
     parser.add_argument("--exploiter-mirror-prob", type=float, default=0.15)
     parser.add_argument("--exploiter-pbrs-warmup-updates", type=int, default=15)
@@ -547,6 +571,10 @@ def main() -> None:
             use_archetype_anchors=args.use_archetype_anchors,
             anchor_prob=args.anchor_prob,
             mirror_prob=args.mirror_prob,
+            nash_br_prob=args.nash_br_prob,
+            pfsp_p_exp=args.pfsp_p_exp,
+            pfsp_min_weight=args.pfsp_min_weight,
+            bootstrap_anchor_eval_matches=args.bootstrap_anchor_eval_matches,
             exploiter_focus_prob=args.exploiter_focus_prob,
             exploiter_mirror_prob=args.exploiter_mirror_prob,
             exploiter_pbrs_warmup_updates=args.exploiter_pbrs_warmup_updates,

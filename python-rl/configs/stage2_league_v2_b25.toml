@@ -1,5 +1,5 @@
 name = "stage2_league_v2_b25"
-description = "Track B2.5 Stage 2 AlphaStar League v2 on full_3025 (80% Free-Form BV2 1..6 + 20% exact-mirror, 6 Rust tactical anchors incl. CASPAR Mutual-Support, Zero-Transition PLR 50/50 PVL replay, 1D CARA Risk GP-UCB + RL-Pop H2 + Zero-Mean RFF + Pareto dCH+ Gate, unroll_len=64 slice=1 [13.1 GiB, 52C, 0 thermal pauses], Main strictly pure +1/0/-1)."
+description = "Track B2.5b Stage 2 AlphaStar League v2 on full_3025 (PSRO-first 10% mirror / 50% Unified Nash BR / 40% Sharp Unified PFSP p=3,eps=0.02 + u=0 dense anchor seeding + pure-CPU 6x6 anchor crossplay + per-role isolated PLR + full-roster mobile HardTactical BC Exploiter prior min=20/max=40 ent=1.2e-3 + 1D CARA GP-UCB + RL-Pop H2 + Zero-Mean RFF + Pareto dCH+ Gate, unroll_len=64 slice=1)."
 
 [model]
 hidden_dim = 256
@@ -38,7 +38,7 @@ clip_c_threshold = 1.0
 critic_coef = 1.0
 entropy_coef = 0.0002
 entropy_coef_final = 0.0001
-exploiter_entropy_coef = 0.0005
+exploiter_entropy_coef = 0.0012
 kl_coef = 0.010
 exploiter_kl_coef = 0.0005
 ref_ema_alpha = 0.08
@@ -75,8 +75,12 @@ league_updates = 120
 league_mode = "nash"
 league_roles = "main,main_exploiter,league_exploiter"
 role_weights = "main=3,main_exploiter=2,league_exploiter=2"
-mirror_prob = 0.15
+mirror_prob = 0.10
 anchor_prob = 0.35
+nash_br_prob = 0.50
+pfsp_p_exp = 3.0
+pfsp_min_weight = 0.02
+bootstrap_anchor_eval_matches = 16
 exploiter_focus_prob = 0.15
 exploiter_mirror_prob = 0.15
 exploiter_pbrs_warmup_updates = 0
@@ -85,8 +89,8 @@ exploiter_pbrs_kill = 0.0
 use_archetype_anchors = true
 include_legacy_anchor = false
 snapshot_every = 12
-min_exploiter_updates = 14
-max_exploiter_updates = 24
+min_exploiter_updates = 20
+max_exploiter_updates = 40
 rolling_window = 64
 main_exploiter_threshold = 0.55
 league_exploiter_threshold = 0.60
@@ -109,9 +113,9 @@ eval_5v5 = true
 
 [paths]
 load = "python-rl/model_objects/rl_d256_ca_b25_stage1b_latest.pt"
-exploiter_prior = "python-rl/model_objects/rl_d256_ca_b25_stage1b_latest.pt"
-checkpoint = "python-rl/model_objects/rl_d256_ca_b25_nash.pt"
-league_dir = "python-rl/model_objects/league_d256_ca_b25"
+exploiter_prior = "python-rl/model_objects/bc_d256_ca_b25_ht.pt"
+checkpoint = "python-rl/model_objects/rl_d256_ca_b25b_nash.pt"
+league_dir = "python-rl/model_objects/league_d256_ca_b25b"
 
 [thermal]
 max_gpu_temp = 54

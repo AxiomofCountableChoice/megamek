@@ -151,6 +151,7 @@ class RolloutChunk:
     tactical: TacticalTelemetry = field(default_factory=TacticalTelemetry)
     delta_z: Optional[torch.Tensor] = None  # (T, N, d_emb) full-graph R_180-sym Round-0 displacement (CPU)
     pair_seeds: List[int] = field(default_factory=list)  # [N] dominant deterministic pair_seed per env (0 if PSI)
+    pair_seeds_tn: Optional[List[List[int]]] = None  # [T][N] exact per-step deterministic pair_seed (N3)
 
 
 # ---------------------------------------------------------------------------
@@ -775,14 +776,16 @@ class ImpalaActorWorker:
         has_seed_api = hasattr(self.backend, "current_pair_seeds")
         cur_seeds: List[int] = self.backend.current_pair_seeds() if has_seed_api else [0] * num_envs
         env_seed_counts: List[Dict[int, int]] = [{} for _ in range(num_envs)]
+        traj_seeds_tn: List[List[int]] = []
 
         for _t_idx in range(T):
             if self._stop_event is not None and self._stop_event.is_set():
                 self._obs_list = obs_list
                 self._aborted_outcomes.extend(outcomes)
                 return None
-            for i in range(num_envs):
-                s_i = int(cur_seeds[i])
+            step_seeds_row = [int(cur_seeds[i]) for i in range(num_envs)]
+            traj_seeds_tn.append(step_seeds_row)
+            for i, s_i in enumerate(step_seeds_row):
                 if s_i != 0:
                     env_seed_counts[i][s_i] = env_seed_counts[i].get(s_i, 0) + 1
             paths, mu_lps_cpu, vp_cpu, step_lps, _step_ver = self.replica.act_batch_obs(
@@ -850,6 +853,7 @@ class ImpalaActorWorker:
             weapons_fired=tac_tot.weapons_fired,
             tactical=tac_tot,
             pair_seeds=dom_pair_seeds,
+            pair_seeds_tn=traj_seeds_tn,
         )
 
     def _collect_two_player(self, chunk_version: int) -> Optional[RolloutChunk]:
@@ -879,6 +883,7 @@ class ImpalaActorWorker:
         per_env_vps: List[List[float]] = [[] for _ in range(num_envs)]
         per_env_rews: List[List[float]] = [[] for _ in range(num_envs)]
         per_env_dones: List[List[float]] = [[] for _ in range(num_envs)]
+        per_env_seeds: List[List[int]] = [[] for _ in range(num_envs)]
         boot_obs: List[Optional[Any]] = [None for _ in range(num_envs)]
         frozen: List[bool] = [False for _ in range(num_envs)]
         outcomes: List[EpisodeOutcome] = []
@@ -1008,6 +1013,7 @@ class ImpalaActorWorker:
                     s_i = int(cur_seeds[i])
                     if s_i != 0:
                         env_seed_counts[i][s_i] = env_seed_counts[i].get(s_i, 0) + 1
+                    per_env_seeds[i].append(s_i)
                     self._env_ep_steps[i] += 1
                     r_total = r_main + self._pending_pre_step_rew[i]
                     self._pending_pre_step_rew[i] = 0.0
@@ -1116,6 +1122,7 @@ class ImpalaActorWorker:
             max(cnts.items(), key=lambda kv: kv[1])[0] if cnts else 0
             for cnts in env_seed_counts
         ]
+        seeds_tn = [[per_env_seeds[i][t] for i in range(num_envs)] for t in range(T)]
 
         return RolloutChunk(
             worker_id=self.worker_id,
@@ -1142,6 +1149,7 @@ class ImpalaActorWorker:
             tactical=tac_tot,
             delta_z=delta_z_cpu,
             pair_seeds=dom_pair_seeds,
+            pair_seeds_tn=seeds_tn,
         )
 
     @torch.no_grad()
@@ -1839,6 +1847,9 @@ class ImpalaEngine:
             done_tn = item["done_tn"]
             v_boot_preds = item["v_boot_preds"]
             chunk_pvl = [0.0] * N
+            exact_pvl_seeds: List[int] = []
+            exact_pvl_vals: List[float] = []
+            has_exact_seeds = ch.pair_seeds_tn is not None and len(ch.pair_seeds_tn) == T
 
             chunk_n = N if (self.envs_per_step <= 0 or self.envs_per_step >= N) else self.envs_per_step
             env_order = list(range(N))
@@ -1989,22 +2000,39 @@ class ImpalaEngine:
                     weight_sum += slice_weight
                     slices_done += 1
 
-                    # Zero-cost per-env Positive Value Loss (PVL = mean_t max(0, v_t - V_omega(g_t))) for PLR
-                    pvl_slice = (
+                    # Zero-cost per-env Positive Value Loss (PVL = max(0, v_t - V_omega(g_t))) for PLR.
+                    # Fix N3: when exact per-step `pair_seeds_tn` is present, attribute PVL strictly
+                    # to each step's own `pair_seed` (no cross-episode boundary spillover) while keeping
+                    # equal per-(env, seed) weighting for exact antithetic pair averaging `(2k, 2k+1)`.
+                    pvl_tn_cpu = (
                         torch.clamp(vt["v_targets"].detach() - v_preds_tn.detach(), min=0.0)
-                        .mean(dim=0)
                         .cpu()
-                        .tolist()
+                        .numpy()
                     )
+                    pvl_slice = pvl_tn_cpu.mean(axis=0)
                     for loc_j, eid in enumerate(e_ids):
                         chunk_pvl[eid] = float(pvl_slice[loc_j])
+                        if has_exact_seeds:
+                            assert ch.pair_seeds_tn is not None
+                            per_s_sum: Dict[int, float] = {}
+                            per_s_cnt: Dict[int, int] = {}
+                            for t_i in range(T):
+                                ps_ti = int(ch.pair_seeds_tn[t_i][eid])
+                                if ps_ti != 0:
+                                    per_s_sum[ps_ti] = per_s_sum.get(ps_ti, 0.0) + float(pvl_tn_cpu[t_i, loc_j])
+                                    per_s_cnt[ps_ti] = per_s_cnt.get(ps_ti, 0) + 1
+                            for ps_ti, s_val in per_s_sum.items():
+                                exact_pvl_seeds.append(ps_ti)
+                                exact_pvl_vals.append(s_val / float(per_s_cnt[ps_ti]))
 
                 # Intra-update thermal guardrail outside GPU lock so large-batch M_eff >= 6,144
                 # updates keep GPU core & GDDR7 memory strictly < 60C throughout backward accumulation.
                 if self.max_gpu_temp > 0 and (slices_done % 12 == 0):
                     enforce_gpu_thermal_guard(max_core_temp_c=self.max_gpu_temp)
 
-            if ch.pair_seeds and len(ch.pair_seeds) == N:
+            if exact_pvl_seeds:
+                chunk_pvl_records.append((exact_pvl_seeds, exact_pvl_vals))
+            elif ch.pair_seeds and len(ch.pair_seeds) == N:
                 chunk_pvl_records.append((list(ch.pair_seeds), chunk_pvl))
 
         if self.accum_chunks:

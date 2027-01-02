@@ -339,7 +339,18 @@ class PayoffMatrix:
             rec_ba[1] *= lam
             rec_ba[2] *= lam
 
-        if score_a > 0.75:
+        if player_a == player_b:
+            # Fix B7: self-mirror (`rec_ab is rec_ba`) must increment only once per match.
+            if score_a > 0.75:
+                rec_ab[0] += 1.0
+                raw_ab[0] += 1
+            elif score_a < 0.25:
+                rec_ab[1] += 1.0
+                raw_ab[1] += 1
+            else:
+                rec_ab[2] += 1.0
+                raw_ab[2] += 1
+        elif score_a > 0.75:
             rec_ab[0] += 1.0
             rec_ba[1] += 1.0
             raw_ab[0] += 1
@@ -408,6 +419,31 @@ class PayoffMatrix:
         self.elo_ses.update(ses)
         return elos, ses
 
+    def blended_win_prob(
+        self,
+        player_a: str,
+        player_b: str,
+        eval_payoff: Optional["PayoffMatrix"] = None,
+        eval_weight: float = 0.65,
+    ) -> float:
+        """
+        Blend stationary CRN `eval_payoff` with recency-weighted online `self` win_prob
+        (Fix B2): prevents stochastic T=1.0 rollout noise from masking decisive T=0 deficits
+        while still reacting smoothly to online progress between tournaments.
+        """
+        if player_a == player_b:
+            return 0.5
+        has_eval = eval_payoff is not None and eval_payoff.games_between(player_a, player_b) > 0
+        has_onl = self.games_between(player_a, player_b) > 0
+        if has_eval and has_onl:
+            assert eval_payoff is not None
+            ew = max(0.0, min(1.0, float(eval_weight)))
+            return float(ew * eval_payoff.win_prob(player_a, player_b) + (1.0 - ew) * self.win_prob(player_a, player_b))
+        if has_eval:
+            assert eval_payoff is not None
+            return eval_payoff.win_prob(player_a, player_b)
+        return self.win_prob(player_a, player_b)
+
     def pfsp_weights(
         self,
         player_id: str,
@@ -415,6 +451,7 @@ class PayoffMatrix:
         p_exp: float = 2.0,
         min_weight: float = 0.10,
         mode: str = "hard",
+        eval_payoff: Optional["PayoffMatrix"] = None,
     ) -> List[float]:
         """
         Prioritized Fictitious Self-Play opponent sampling weights (AlphaStar, Nature 2019):
@@ -425,7 +462,7 @@ class PayoffMatrix:
         m = str(mode or "hard").lower()
         weights: List[float] = []
         for opp in candidate_names:
-            p = self.win_prob(player_id, opp)
+            p = self.blended_win_prob(player_id, opp, eval_payoff=eval_payoff)
             if m == "var":
                 w = 4.0 * p * (1.0 - p) + min_weight
             else:
@@ -440,12 +477,15 @@ class PayoffMatrix:
         p_exp: float = 2.0,
         min_weight: float = 0.10,
         mode: str = "hard",
+        eval_payoff: Optional["PayoffMatrix"] = None,
     ) -> Dict[str, float]:
         """Normalized PFSP opponent sampling probability vector `p_PFSP(j | player_id)`."""
         names = list(candidate_names)
         if not names:
             return {}
-        ws = self.pfsp_weights(player_id, names, p_exp=p_exp, min_weight=min_weight, mode=mode)
+        ws = self.pfsp_weights(
+            player_id, names, p_exp=p_exp, min_weight=min_weight, mode=mode, eval_payoff=eval_payoff
+        )
         tot = max(sum(ws), 1e-12)
         return {n: float(w / tot) for n, w in zip(names, ws)}
 
@@ -457,11 +497,17 @@ class PayoffMatrix:
         p_exp: float = 2.0,
         min_weight: float = 0.10,
         mode: str = "hard",
+        eval_payoff: Optional["PayoffMatrix"] = None,
     ) -> LeagueMember:
         if len(candidates) == 1:
             return candidates[0]
         w = self.pfsp_weights(
-            player_id, [c.name for c in candidates], p_exp=p_exp, min_weight=min_weight, mode=mode
+            player_id,
+            [c.name for c in candidates],
+            p_exp=p_exp,
+            min_weight=min_weight,
+            mode=mode,
+            eval_payoff=eval_payoff,
         )
         return rng.choices(list(candidates), weights=w, k=1)[0]
 
@@ -890,6 +936,99 @@ def evaluate_head_to_head_rust(
     }
 
 
+def evaluate_bot_vs_bot_rust(
+    bot_a: LeagueMember,
+    bot_b: LeagueMember,
+    board_paths: Sequence[str],
+    mech_paths: Sequence[str],
+    num_matches: int = 32,
+    team_size: int = 4,
+    team_sizes: Optional[Sequence[int]] = None,
+    seed: int = 19999,
+    max_rounds: int = 30,
+    use_deployment: bool = False,
+    force_mix: str = "uniform",
+    skill_diversity: bool = False,
+    paired_mirror: bool = True,
+    stitch_prob: float = 0.0,
+    asymmetric_prob: float = 0.0,
+    freeform_bv_prob: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Pure-CPU deterministic (`temp=0.0`), 50/50 mirrored CRN evaluation of two Rust bot anchors
+    (Fix B8: fills the missing anchor-vs-anchor submatrix in ~5s total with zero GPU usage so
+    `eval_payoff` achieves 100% crossplay coverage and exact Nash weights from Update 1).
+    """
+    num_envs = min(max(2, int(num_matches)), 32)
+    be = RustSimBackend(
+        num_envs=num_envs,
+        board_paths=board_paths,
+        mech_paths=mech_paths,
+        team_size=team_size,
+        team_sizes=team_sizes,
+        mode="two_player",
+        bot_profile=bot_a.bot_profile,
+        bot_temperature=0.0,
+        bv_weight=0.0,
+        kill_weight=0.0,
+        psi_prob=0.0,
+        seed=seed,
+        max_rounds=max_rounds,
+        use_deployment=use_deployment,
+        force_mix=force_mix,
+        skill_diversity=skill_diversity,
+        paired_mirror=paired_mirror,
+        stitch_prob=stitch_prob,
+        asymmetric_prob=asymmetric_prob,
+        freeform_bv_prob=freeform_bv_prob,
+    )
+    sides = [i % 2 for i in range(num_envs)]
+    wins = losses = draws = completed = 0
+    try:
+        be.reset()
+        while completed < num_matches:
+            wave_target = min(num_envs, num_matches - completed)
+            wave_done = [i >= wave_target for i in range(num_envs)]
+            while not all(wave_done):
+                players = be.active_players()
+                a_idx = [i for i in range(wave_target) if not wave_done[i] and players[i] == sides[i]]
+                b_idx = [i for i in range(wave_target) if not wave_done[i] and players[i] != sides[i]]
+                paths: List[List[int]] = [[] for _ in range(num_envs)]
+                if a_idx:
+                    p_a = be.bot_action_paths(0.0, bot_a.bot_profile)
+                    for ei in a_idx:
+                        paths[ei] = p_a[ei]
+                if b_idx:
+                    p_b = be.bot_action_paths(0.0, bot_b.bot_profile)
+                    for ei in b_idx:
+                        paths[ei] = p_b[ei]
+                res = be.step_two_player(paths)
+                for i in range(wave_target):
+                    if not wave_done[i] and bool(res.dones[i]):
+                        wave_done[i] = True
+                        completed += 1
+                        w = res.winners[i]
+                        if w is None or int(w) not in (0, 1):
+                            draws += 1
+                        elif int(w) == sides[i]:
+                            wins += 1
+                        else:
+                            losses += 1
+            if completed < num_matches:
+                be.reset()
+    finally:
+        be.close()
+
+    return {
+        "matches": completed,
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "win_rate": wins / max(completed, 1),
+        "score_rate": (wins + 0.5 * draws) / max(completed, 1),
+    }
+
+
 # ---------------------------------------------------------------------------
 # EloLeague (Preserved Back-Compatible Lightweight Wrapper Over PayoffMatrix)
 # ---------------------------------------------------------------------------
@@ -1137,6 +1276,10 @@ class NashLeagueCoordinator:
         use_archetype_anchors: bool = True,
         anchor_prob: float = 0.25,
         mirror_prob: float = 0.15,
+        nash_br_prob: float = 0.0,
+        pfsp_p_exp: float = 2.0,
+        pfsp_min_weight: float = 0.10,
+        bootstrap_anchor_eval_matches: int = 0,
         exploiter_focus_prob: float = 0.15,
         exploiter_mirror_prob: float = 0.15,
         exploiter_pbrs_warmup_updates: int = 15,
@@ -1226,6 +1369,10 @@ class NashLeagueCoordinator:
         self.use_archetype_anchors = bool(use_archetype_anchors)
         self.anchor_prob = float(anchor_prob)
         self.mirror_prob = float(mirror_prob)
+        self.nash_br_prob = max(0.0, min(1.0, float(nash_br_prob)))
+        self.pfsp_p_exp = max(0.5, float(pfsp_p_exp))
+        self.pfsp_min_weight = max(1e-4, float(pfsp_min_weight))
+        self.bootstrap_anchor_eval_matches = max(0, int(bootstrap_anchor_eval_matches))
         self.exploiter_focus_prob = max(0.0, float(exploiter_focus_prob))
         self.exploiter_mirror_prob = max(0.0, min(0.5, float(exploiter_mirror_prob)))
         self.exploiter_pbrs_warmup_updates = max(0, int(exploiter_pbrs_warmup_updates))
@@ -1263,17 +1410,19 @@ class NashLeagueCoordinator:
         self.plr_replay_prob = max(0.0, min(1.0, float(plr_replay_prob)))
         self.plr_capacity = max(16, int(plr_capacity))
         self.plr_staleness_coef = max(0.0, min(1.0, float(plr_staleness_coef)))
-        self.plr_store: Optional[PLRLevelStore] = (
-            PLRLevelStore(
-                capacity=self.plr_capacity,
-                replay_prob=self.plr_replay_prob,
-                staleness_coef=self.plr_staleness_coef,
-                seed=int(seed) + 2501,
-            )
-            if self.plr_replay_prob > 0.0
-            else None
-        )
+        # Fix B5: Independent per-role PLRLevelStores so cold-reset CARA Exploiters never
+        # overwrite Main's regret scores or advance Main's staleness clock.
+        self.plr_stores: Dict[str, PLRLevelStore] = {}
+        if self.plr_replay_prob > 0.0:
+            for r_i, r_name in enumerate(self.roles):
+                self.plr_stores[r_name] = PLRLevelStore(
+                    capacity=self.plr_capacity,
+                    replay_prob=self.plr_replay_prob,
+                    staleness_coef=self.plr_staleness_coef,
+                    seed=int(seed) + 2501 + r_i * 17,
+                )
         self._resumed_plr_store: Optional[Dict[str, Any]] = None
+        self._resumed_plr_stores: Dict[str, Dict[str, Any]] = {}
         self.seed = int(seed)
         self.max_rounds = int(max_rounds)
         self.max_rounds_2sheet = None if max_rounds_2sheet is None else int(max_rounds_2sheet)
@@ -1372,16 +1521,24 @@ class NashLeagueCoordinator:
         self._eval_scratch_agent: Optional[MegaMekAgent] = None
         if self.league_dir is not None and (self.league_dir / "league_state.json").is_file():
             self._load_league_state()
-        if self.plr_store is not None and self._resumed_plr_store is not None:
-            self.plr_store = PLRLevelStore.from_dict(self._resumed_plr_store)
-            self.plr_store.capacity = self.plr_capacity
-            self.plr_store.replay_prob = self.plr_replay_prob
-            self.plr_store.staleness_coef = self.plr_staleness_coef
-            print(
-                f"[NashLeague] Resumed PLRLevelStore ({len(self.plr_store)} levels, "
-                f"replay_prob={self.plr_replay_prob:.2f})",
-                flush=True,
-            )
+        if self.plr_stores:
+            for r_name in list(self.plr_stores.keys()):
+                src_dict = self._resumed_plr_stores.get(r_name)
+                if src_dict is None and r_name == "main" and self._resumed_plr_store is not None:
+                    src_dict = self._resumed_plr_store
+                if src_dict is not None:
+                    restored = PLRLevelStore.from_dict(src_dict)
+                    restored.capacity = self.plr_capacity
+                    restored.replay_prob = self.plr_replay_prob
+                    restored.staleness_coef = self.plr_staleness_coef
+                    self.plr_stores[r_name] = restored
+            if any(len(s) > 0 for s in self.plr_stores.values()):
+                summary = ", ".join(f"{r}={len(s)}" for r, s in self.plr_stores.items())
+                print(
+                    f"[NashLeague] Resumed per-role PLRLevelStores ({summary}, "
+                    f"replay_prob={self.plr_replay_prob:.2f})",
+                    flush=True,
+                )
         for r_name, r_meta in self._resumed_role_meta.items():
             if r_name not in self.roles:
                 self._non_active_role_steps += int(r_meta.get("total_env_steps", 0))
@@ -1538,7 +1695,7 @@ class NashLeagueCoordinator:
                 snapshot_cache=self.snapshot_cache,
                 device=device,
                 graph_kernel=self.graph_kernel,
-                plr_store=self.plr_store,
+                plr_store=self.plr_stores.get(role),
                 paired_mirror=self.paired_mirror_train,
             )
             self.trackers[role] = _RoleTracker(
@@ -1561,6 +1718,174 @@ class NashLeagueCoordinator:
         # Restore persisted RFF occupancy buffers & stationary Exploiter diversity snapshots if resuming
         if self.league_dir is not None and (self.league_dir / "rff_state.pt").is_file():
             self._load_rff_state()
+
+    @property
+    def plr_store(self) -> Optional[PLRLevelStore]:
+        """Primary `main` role PLR store (backward-compatible accessor over `self.plr_stores`)."""
+        return self.plr_stores.get("main")
+
+    def _refresh_member_nash_weights(self, use_online_aug: bool = True) -> Dict[str, float]:
+        """
+        Compute live Empirical Nash weights over `["main"] + league.members` and write them
+        onto `m.nash_weight` (Fix B3). Uses exact stationary `eval_payoff` whenever available,
+        smoothly blending recency-weighted online `league.payoff` for moving `"main"` (when
+        `use_online_aug=True` and online games >= 8) and newly created snapshots/exploiters so
+        `m.nash_weight` stays accurate between full tournaments.
+        """
+        with self._league_lock:
+            members = list(self.league.members)
+            names = ["main"] + [m.name for m in members]
+            k = len(names)
+            if k <= 1:
+                return {}
+            mat = np.zeros((k, k), dtype=np.float64)
+            for i in range(k):
+                ni = names[i]
+                for j in range(i + 1, k):
+                    nj = names[j]
+                    has_ev = self.eval_payoff.games_between(ni, nj) > 0
+                    onl_g = self.league.payoff.games_between(ni, nj)
+                    if has_ev:
+                        p = self.eval_payoff.win_prob(ni, nj)
+                        if use_online_aug and (ni == "main" or nj == "main") and onl_g >= 8:
+                            p = 0.60 * p + 0.40 * self.league.payoff.win_prob(ni, nj)
+                    elif onl_g >= 4:
+                        p = self.league.payoff.win_prob(ni, nj)
+                    else:
+                        p = 0.5
+                    val = 2.0 * float(p) - 1.0
+                    mat[i, j] = val
+                    mat[j, i] = -val
+            sigma, _ = solve_symmetric_nash(mat, iterations=2000)
+            nash_w = {names[i]: float(sigma[i]) for i in range(k)}
+            for m in members:
+                m.nash_weight = nash_w.get(m.name, 0.0)
+            return nash_w
+
+    def _populate_anchor_crossplay_eval(self, seed: int = 19999, matches: Optional[int] = None) -> int:
+        """
+        Fill all missing Rust anchor-vs-anchor pairs in `self.eval_payoff` via pure-CPU
+        deterministic CRN evaluation (Fix B8, ~5s total once forever, lifting XPlay -> 100%).
+        """
+        n_m = self.crossplay_matches if matches is None else max(0, int(matches))
+        if n_m <= 0:
+            return 0
+        with self._league_lock:
+            anchors = list(self.league.anchors())
+        pairs_done = 0
+        for i in range(len(anchors)):
+            for j in range(i + 1, len(anchors)):
+                a, b = anchors[i], anchors[j]
+                if self.eval_payoff.games_between(a.name, b.name) >= n_m:
+                    continue
+                res_ab = evaluate_bot_vs_bot_rust(
+                    a,
+                    b,
+                    self.board_paths,
+                    self.mech_paths,
+                    num_matches=n_m,
+                    team_size=self.team_size,
+                    team_sizes=self.team_sizes,
+                    seed=seed + 21000 + i * 101 + j * 19,
+                    max_rounds=self.eval_max_rounds,
+                    use_deployment=self.use_deployment,
+                    force_mix=self.force_mix,
+                    skill_diversity=self.skill_diversity,
+                    paired_mirror=True,
+                    stitch_prob=self.stitch_prob,
+                    asymmetric_prob=self.asymmetric_prob,
+                    freeform_bv_prob=self.freeform_bv_prob,
+                )
+                self.eval_payoff.set_pair_counts(
+                    a.name, b.name, res_ab["wins"], res_ab["losses"], res_ab["draws"]
+                )
+                pairs_done += 1
+        if pairs_done > 0 and self.league_dir is not None:
+            self.save_league_state(save_exploiters=False)
+        return pairs_done
+
+    def bootstrap_initial_nash_eval(self, seed: int = 19999) -> None:
+        """
+        Fast u=0 stationary CRN seeding pass (Fixes B3 & B8): populates the pure-CPU 6x6
+        Rust anchor submatrix (~5s) + `bootstrap_anchor_eval_matches` of `main` vs each
+        Rust anchor (~60-90s) so `eval_payoff`, anchored BT Elos, and dense `m.nash_weight`
+        are 100% live BEFORE Update 1. Skipped automatically on resume if already seeded.
+        """
+        if self.bootstrap_anchor_eval_matches <= 0:
+            return
+        with self._league_lock:
+            anchors = list(self.league.anchors())
+            main_tr = self.trackers["main"]
+            already_seeded = all(
+                self.eval_payoff.games_between("main", a.name) > 0 for a in anchors
+            )
+            has_snap0 = any(m.name == "main_snap_000" for m in self.league.members)
+            is_fresh_main = main_tr.updates_done == 0
+        if already_seeded:
+            self._populate_anchor_crossplay_eval(
+                seed=seed, matches=max(self.bootstrap_anchor_eval_matches, self.crossplay_matches)
+            )
+            self._refresh_member_nash_weights(use_online_aug=False)
+            return
+
+        t0 = time.perf_counter()
+        anc_m = max(self.bootstrap_anchor_eval_matches, self.crossplay_matches)
+        anc_pairs = self._populate_anchor_crossplay_eval(seed=seed, matches=anc_m)
+        t_anc = time.perf_counter() - t0
+
+        main_agent = main_tr.engine.learner_agent
+        wr_str_parts: List[str] = []
+        for idx, anc in enumerate(anchors):
+            h2h = evaluate_head_to_head_rust(
+                main_agent,
+                anc,
+                self.board_paths,
+                self.mech_paths,
+                num_matches=self.bootstrap_anchor_eval_matches,
+                team_size=self.team_size,
+                team_sizes=self.team_sizes,
+                device=self.device,
+                seed=seed + 31000 + idx * 131,
+                max_rounds=self.eval_max_rounds,
+                snapshot_cache=None,
+                infer_lock=self._shared_infer_lock,
+                use_deployment=self.use_deployment,
+                force_mix=self.force_mix,
+                skill_diversity=self.skill_diversity,
+                paired_mirror=True,
+                stitch_prob=self.stitch_prob,
+                asymmetric_prob=self.asymmetric_prob,
+                freeform_bv_prob=self.freeform_bv_prob,
+            )
+            self.eval_payoff.set_pair_counts("main", anc.name, h2h["wins"], h2h["losses"], h2h["draws"])
+            if has_snap0 and is_fresh_main and self.eval_payoff.games_between("main_snap_000", anc.name) == 0:
+                # At u=0, main_snap_000 has bit-identical weights to main — reuse exact anchor row!
+                self.eval_payoff.set_pair_counts("main_snap_000", anc.name, h2h["wins"], h2h["losses"], h2h["draws"])
+            wr_str_parts.append(f"{anc.bot_profile}={h2h['score_rate']:.0%}")
+            if self.max_gpu_temp > 0:
+                enforce_gpu_thermal_guard(self.max_gpu_temp)
+
+        with self._league_lock:
+            eval_entities = ["main"] + [m.name for m in self.league.members if self.eval_payoff.records.get(m.name)]
+            det_elos, _ = self.eval_payoff.compute_bradley_terry(
+                eval_entities, anchor_name=self.league.anchor_name, anchor_elo=1200.0, prior_strength=0.25
+            )
+            for m in self.league.members:
+                if m.name in det_elos:
+                    m.elo = det_elos[m.name]
+        nash_w = self._refresh_member_nash_weights(use_online_aug=False)
+        top_nash = sorted([(k, v) for k, v in nash_w.items() if v > 0.01], key=lambda x: -x[1])
+        nash_desc = ", ".join(f"{k}={v:.0%}" for k, v in top_nash[:5]) or "uniform"
+        dt = time.perf_counter() - t0
+        print(
+            f"[NashLeague u=0 Seed] {anc_pairs} CPU anchor pairs ({t_anc:.1f}s) + "
+            f"{self.bootstrap_anchor_eval_matches}m x {len(anchors)} main-vs-anchor ({dt:.1f}s total) | "
+            f"MainDetElo={det_elos.get('main', 1200.0):.1f} | "
+            f"WR({', '.join(wr_str_parts)}) | NashSupport=[{nash_desc}]",
+            flush=True,
+        )
+        if self.league_dir is not None:
+            self.save_league_state(save_exploiters=False)
 
     def _build_rl_diversity_mixture(
         self, role: str, max_k: int = 4
@@ -1727,18 +2052,30 @@ class NashLeagueCoordinator:
         palette_states: Dict[str, Dict[str, Any]] = {}
 
         def _pick_snapshot(pool_snaps: List[LeagueMember], mode: str = "hard", key: str = "all") -> LeagueMember:
+            p_exp = self.pfsp_p_exp if mode == "hard" else 2.0
+            min_w = self.pfsp_min_weight if mode == "hard" else 0.10
+            ev_pf = self.eval_payoff if (role == "main" and mode == "hard") else None
             if len(pool_snaps) <= 3:
-                return self.league.payoff.sample_pfsp(role, pool_snaps, local_rng, mode=mode)
+                return self.league.payoff.sample_pfsp(
+                    role, pool_snaps, local_rng, p_exp=p_exp, min_weight=min_w, mode=mode, eval_payoff=ev_pf
+                )
             ps = palette_states.setdefault(f"{key}:{mode}", {"snaps": [], "draws_left": 0})
             cur_names = {m.name for m in pool_snaps}
             if ps["draws_left"] <= 0 or not all(m.name in cur_names for m in ps["snaps"]):
                 ps["snaps"] = [
-                    self.league.payoff.sample_pfsp(role, pool_snaps, local_rng, mode=mode)
+                    self.league.payoff.sample_pfsp(
+                        role, pool_snaps, local_rng, p_exp=p_exp, min_weight=min_w, mode=mode, eval_payoff=ev_pf
+                    )
                     for _ in range(3)
                 ]
                 ps["draws_left"] = 16
             ps["draws_left"] -= 1
             return local_rng.choice(ps["snaps"])
+
+        def _member_to_assignment(m: LeagueMember) -> OpponentAssignment:
+            if m.is_rust_bot:
+                return OpponentAssignment(name=m.name, is_rust_bot=True, bot_profile=m.bot_profile)
+            return OpponentAssignment(name=m.name, frozen_state_dict=m.state_dict)
 
         def _select() -> OpponentAssignment:
             with self._league_lock:
@@ -1750,13 +2087,78 @@ class NashLeagueCoordinator:
 
                 if role == "main":
                     u = local_rng.random()
-                    # AlphaStar-adapted Main mixture:
-                    # 15% live mirror, 25% f_hard anchors (5 archetypes), 15% f_hard forgotten + exploiters,
-                    # 45% f_hard all frozen snapshots.
                     if u < self.mirror_prob:
                         return OpponentAssignment(name="main_live", live_replica=main_replica)
+                    # Fixes B1 & B2: Unified PSRO Empirical Nash Best-Response + Sharp Unified-Pool PFSP
+                    # (zero hard-coded 35% anchor cap or NN-only wall!).
+                    if self.nash_br_prob > 0.0:
+                        all_opps = anchors + all_snaps
+                        if not all_opps:
+                            return OpponentAssignment(name="main_live", live_replica=main_replica)
+                        if u < self.mirror_prob + self.nash_br_prob:
+                            nash_cands = [m for m in all_opps if m.nash_weight > 1e-4]
+                            if nash_cands:
+                                pick = local_rng.choices(
+                                    nash_cands, weights=[m.nash_weight for m in nash_cands], k=1
+                                )[0]
+                                return _member_to_assignment(pick)
+                        # Sharp unified-pool f_hard PFSP (exact marginal across anchors U all_snaps,
+                        # preserving GPU batch fusion via `_pick_snapshot` when drawing a snapshot).
+                        anc_w = (
+                            sum(
+                                self.league.payoff.pfsp_weights(
+                                    "main",
+                                    [a.name for a in anchors],
+                                    p_exp=self.pfsp_p_exp,
+                                    min_weight=self.pfsp_min_weight,
+                                    mode="hard",
+                                    eval_payoff=self.eval_payoff,
+                                )
+                            )
+                            if anchors
+                            else 0.0
+                        )
+                        snp_w = (
+                            sum(
+                                self.league.payoff.pfsp_weights(
+                                    "main",
+                                    [s.name for s in all_snaps],
+                                    p_exp=self.pfsp_p_exp,
+                                    min_weight=self.pfsp_min_weight,
+                                    mode="hard",
+                                    eval_payoff=self.eval_payoff,
+                                )
+                            )
+                            if all_snaps
+                            else 0.0
+                        )
+                        if anchors and (not all_snaps or local_rng.random() < anc_w / max(anc_w + snp_w, 1e-12)):
+                            m = self.league.payoff.sample_pfsp(
+                                "main",
+                                anchors,
+                                local_rng,
+                                p_exp=self.pfsp_p_exp,
+                                min_weight=self.pfsp_min_weight,
+                                mode="hard",
+                                eval_payoff=self.eval_payoff,
+                            )
+                            return _member_to_assignment(m)
+                        if all_snaps:
+                            m = _pick_snapshot(all_snaps, mode="hard", key="all")
+                            return _member_to_assignment(m)
+                        return OpponentAssignment(name="main_live", live_replica=main_replica)
+
+                    # Legacy bucketed mixture (preserved when nash_br_prob == 0.0 for B2.1-B2.4 configs)
                     if u < self.mirror_prob + self.anchor_prob and anchors:
-                        m = self.league.payoff.sample_pfsp("main", anchors, local_rng, mode="hard")
+                        m = self.league.payoff.sample_pfsp(
+                            "main",
+                            anchors,
+                            local_rng,
+                            p_exp=self.pfsp_p_exp,
+                            min_weight=self.pfsp_min_weight,
+                            mode="hard",
+                            eval_payoff=self.eval_payoff,
+                        )
                         return OpponentAssignment(name=m.name, is_rust_bot=True, bot_profile=m.bot_profile)
                     if u < self.mirror_prob + self.anchor_prob + self.exploiter_focus_prob and all_snaps:
                         forgotten = [
@@ -1788,9 +2190,9 @@ class NashLeagueCoordinator:
                     m = _pick_snapshot(cand_main, mode="var", key="me_var")
                     return OpponentAssignment(name=m.name, frozen_state_dict=m.state_dict)
 
-                # league_exploiter: 15% self-mirror + 20% Unexploited-Member Nash Focus (targeting
-                # whichever pool member — graduated ME, prior LE, MainSnap, or Anchor like
-                # CautiousSniper — currently holds stationary Nash weight!) + 65% f_hard PFSP.
+                # league_exploiter: 15% self-mirror + 30% Unexploited-Member Nash Focus (targeting
+                # whichever pool member — graduated ME, prior LE, MainSnap, or Anchor — currently
+                # holds stationary Nash weight!) + sharp unified f_hard PFSP.
                 if self.exploiter_mirror_prob > 0.0 and local_rng.random() < self.exploiter_mirror_prob:
                     return OpponentAssignment(
                         name="league_exploiter_live",
@@ -1800,30 +2202,49 @@ class NashLeagueCoordinator:
                 if not pool:
                     return OpponentAssignment(name="main", live_replica=main_replica)
                 nash_cands = [m for m in pool if m.nash_weight > 1e-4]
-                if nash_cands and local_rng.random() < 0.24:
+                if nash_cands and local_rng.random() < 0.30:
                     m = local_rng.choices(
                         nash_cands, weights=[m.nash_weight for m in nash_cands], k=1
                     )[0]
-                    if m.is_rust_bot:
-                        return OpponentAssignment(
-                            name=m.name, is_rust_bot=True, bot_profile=m.bot_profile
-                        )
-                    return OpponentAssignment(name=m.name, frozen_state_dict=m.state_dict)
+                    return _member_to_assignment(m)
                 anc_w = (
-                    sum(self.league.payoff.pfsp_weights("league_exploiter", [a.name for a in anchors], mode="hard"))
+                    sum(
+                        self.league.payoff.pfsp_weights(
+                            "league_exploiter",
+                            [a.name for a in anchors],
+                            p_exp=self.pfsp_p_exp,
+                            min_weight=self.pfsp_min_weight,
+                            mode="hard",
+                        )
+                    )
                     if anchors
                     else 0.0
                 )
                 snp_w = (
-                    sum(self.league.payoff.pfsp_weights("league_exploiter", [s.name for s in all_snaps], mode="hard"))
+                    sum(
+                        self.league.payoff.pfsp_weights(
+                            "league_exploiter",
+                            [s.name for s in all_snaps],
+                            p_exp=self.pfsp_p_exp,
+                            min_weight=self.pfsp_min_weight,
+                            mode="hard",
+                        )
+                    )
                     if all_snaps
                     else 0.0
                 )
                 if anchors and (not all_snaps or local_rng.random() < anc_w / max(anc_w + snp_w, 1e-12)):
-                    m = self.league.payoff.sample_pfsp("league_exploiter", anchors, local_rng, mode="hard")
-                    return OpponentAssignment(name=m.name, is_rust_bot=True, bot_profile=m.bot_profile)
+                    m = self.league.payoff.sample_pfsp(
+                        "league_exploiter",
+                        anchors,
+                        local_rng,
+                        p_exp=self.pfsp_p_exp,
+                        min_weight=self.pfsp_min_weight,
+                        mode="hard",
+                    )
+                    return _member_to_assignment(m)
                 m = _pick_snapshot(all_snaps, mode="hard", key="le_all")
-                return OpponentAssignment(name=m.name, frozen_state_dict=m.state_dict)
+                return _member_to_assignment(m)
 
         return _select
 
@@ -1861,6 +2282,7 @@ class NashLeagueCoordinator:
                 "roles": merged_roles,
                 "meta_samplers": {r: s.to_dict() for r, s in self.meta_samplers.items()},
                 "plr_store": None if self.plr_store is None else self.plr_store.to_dict(),
+                "plr_stores": {r: s.to_dict() for r, s in self.plr_stores.items()},
                 "members": [
                     {
                         "name": m.name,
@@ -1904,6 +2326,7 @@ class NashLeagueCoordinator:
         self._resumed_role_meta = dict(data.get("roles") or {})
         self._resumed_meta_samplers = dict(data.get("meta_samplers") or {})
         self._resumed_plr_store = data.get("plr_store")
+        self._resumed_plr_stores = dict(data.get("plr_stores") or {})
         self._prev_pfsp_dist = {str(k): float(v) for k, v in (data.get("prev_pfsp_dist") or {}).items()}
         self.league.payoff = PayoffMatrix.from_dict(data.get("payoff") or {})
         self.league.payoff.online_decay = self.online_payoff_decay
@@ -2109,9 +2532,10 @@ class NashLeagueCoordinator:
                         enforce_gpu_thermal_guard(self.max_gpu_temp)
 
             # Cached one-time stationary cross-play between frozen snapshots (and non-primary anchors)
-            # so Regret Matching+ Empirical Nash operates on a genuinely dense antisymmetric payoff matrix
-            # capable of detecting non-transitive cycles instead of a star graph full of 0.5 defaults!
+            # PLUS pure-CPU anchor-vs-anchor submatrix (Fix B8) so Regret Matching+ Empirical Nash
+            # operates on a 100% dense antisymmetric payoff matrix!
             if self.crossplay_matches > 0:
+                self._populate_anchor_crossplay_eval(seed=seed, matches=self.crossplay_matches)
                 frozen_snaps = [m for m in crossplay_roster if not m.is_rust_bot and m.state_dict is not None]
                 non_prim_anchors = [
                     m
@@ -2243,7 +2667,13 @@ class NashLeagueCoordinator:
             pfsp_lag_mae = float(sum(lag_diffs) / len(lag_diffs)) if lag_diffs else 0.0
 
             # EWMA variance / turnover diagnostic: TV distance of Main's PFSP distribution
-            cur_pfsp = self.league.payoff.pfsp_distribution("main", all_member_names)
+            cur_pfsp = self.league.payoff.pfsp_distribution(
+                "main",
+                all_member_names,
+                p_exp=self.pfsp_p_exp,
+                min_weight=self.pfsp_min_weight,
+                eval_payoff=self.eval_payoff,
+            )
             if self._prev_pfsp_dist:
                 union_k = set(cur_pfsp.keys()) | set(self._prev_pfsp_dist.keys())
                 pfsp_weight_tv = 0.5 * sum(
@@ -2677,12 +3107,20 @@ class NashLeagueCoordinator:
             self._set_role_shaping(role, self.exploiter_pbrs_bv, self.exploiter_pbrs_kill)
         else:
             self._set_role_shaping(role, self.bv_weight_init, self.kill_weight_init)
-        # Fix 3A: Flush prefetched Gen-g async chunk, clear PSI pool, and reset all 48 envs to Round 0
-        # so Generation (g+1) inherits zero mid-game states or stale outcomes from Generation g.
+        # Fix 3A + Fix B5: Flush prefetched Gen-g async chunk, clear PSI pool, reset this Exploiter's
+        # isolated PLR store for its new generation CARA eta, and reset all envs cleanly to Round 0.
         was_async = tr.pool is not None
         if tr.pool is not None:
             tr.pool.stop(close_backends=False)
             tr.pool = None
+        if role in self.plr_stores:
+            self.plr_stores[role] = PLRLevelStore(
+                capacity=self.plr_capacity,
+                replay_prob=self.plr_replay_prob,
+                staleness_coef=self.plr_staleness_coef,
+                seed=self.seed + 2501 + tr.gen_idx * 997 + (hash(role) % 97),
+            )
+            tr.worker.plr_store = self.plr_stores[role]
         tr.backend.clear_psi_pool()
         tr.worker.reset_backend()
         tr.win_steps.clear()
@@ -2733,6 +3171,10 @@ class NashLeagueCoordinator:
                 T_max=max(1, total_main_updates),
                 eta_min=self.lr * 0.25,
             )
+
+        # Fast u=0 dense stationary seeding pass (Fixes B3 & B8) BEFORE launching async actors
+        if self.bootstrap_anchor_eval_matches > 0:
+            self.bootstrap_initial_nash_eval(seed=19999)
 
         # Start async actor pools if max_lag >= 1
         if self.max_lag >= 1:
@@ -2808,9 +3250,10 @@ class NashLeagueCoordinator:
                     div_rff_coef=cur_div_rff,
                 )
                 self._record_chunk_outcomes(role, res["outcomes"])
-                if self.plr_store is not None:
+                role_plr = self.plr_stores.get(role)
+                if role_plr is not None:
                     for ch_seeds, ch_pvls in res.get("chunk_pvl_records") or []:
-                        self.plr_store.update_pair_scores(ch_seeds, ch_pvls)
+                        role_plr.update_pair_scores(ch_seeds, ch_pvls)
 
                 # Passively stream full-graph Delta_z occupancy into FIFO ring buffers
                 if self.exploiter_div_rff_coef > 0.0:
@@ -2847,6 +3290,9 @@ class NashLeagueCoordinator:
                 cum_main_upd = main_tr.updates_done
                 if main_upd > critic_warmup_updates:
                     main_sched.step()
+                # Fix B3: keep `m.nash_weight` smoothly refreshed between full tournaments (< 1 ms CPU)
+                if cum_main_upd % 4 == 0:
+                    self._refresh_member_nash_weights(use_online_aug=True)
 
                 if cum_main_upd % self.snapshot_every == 0:
                     self._main_snap_counter += 1
@@ -3103,6 +3549,18 @@ class NashLeagueCoordinator:
                     metrics["gamescape_nuclear_norm"] = float(tourn.get("gamescape_nuclear_norm", 0.0))
                     metrics["gamescape_eff_rank"] = float(tourn.get("gamescape_eff_rank", 0.0))
 
+                    with self._league_lock:
+                        raw_main = self.league.payoff.raw_records.get("main", {})
+                        anchor_set = {a.name for a in self.league.anchors()}
+                        tot_mg = sum(sum(v) for v in raw_main.values())
+                        anc_mg = sum(sum(v) for k, v in raw_main.items() if k in anchor_set)
+                        main_opp_share = {
+                            k: round(float(sum(v)) / float(max(tot_mg, 1)), 4)
+                            for k, v in sorted(raw_main.items(), key=lambda kv: -sum(kv[1]))
+                        }
+                        top2_s = ", ".join(f"{k}={v:.0%}" for k, v in list(main_opp_share.items())[:2])
+                        anc_share_s = f" | MainMix(anc={anc_mg / max(tot_mg, 1):.0%}, top=[{top2_s}])" if tot_mg > 0 else ""
+
                     print(
                         f"  >>> NASH LEAGUE EVAL ({int(ev['matches'])}m vs {self.bot_profile}): "
                         f"W={int(ev['wins'])} L={int(ev['losses'])} D={int(ev['draws'])} "
@@ -3112,7 +3570,7 @@ class NashLeagueCoordinator:
                         f"XPlay={tourn.get('crossplay_coverage', 0.0):.0%} "
                         f"GS={tourn.get('gamescape_nuclear_norm', 0.0):.2f}(r={tourn.get('gamescape_eff_rank', 0.0):.1f}) | "
                         f"EpLen(W/L)={mean_win_steps:.1f}/{mean_loss_steps:.1f} "
-                        f"LagMAE={tourn['pfsp_lag_mae']:.3f} TV={tourn['pfsp_weight_tv']:.3f} "
+                        f"LagMAE={tourn['pfsp_lag_mae']:.3f} TV={tourn['pfsp_weight_tv']:.3f}{anc_share_s} "
                         f"[{tourn['tournament_s']:.1f}s]",
                         flush=True,
                     )
@@ -3173,6 +3631,7 @@ class NashLeagueCoordinator:
                             "plr_size": int(metrics["plr_size"]),
                             "plr_replay_frac": round(float(metrics["plr_replay_frac"]), 4),
                             "plr_mean_pvl": round(float(metrics["plr_mean_pvl"]), 5),
+                            "main_opp_share": main_opp_share,
                             "elapsed_s": round(elapsed, 1),
                         }
                     )

@@ -61,6 +61,7 @@ def main() -> None:
     parser.add_argument("--unit-pool", choices=["core32", "full_3025", "full_3025_heldout", "full_3025_all"], default="core32", help="IntroTech 3025/3039 unit roster pool")
     parser.add_argument("--stitch-prob", type=float, default=0.0, help="Probability of on-the-fly horizontal 2-sheet stitching in Rust (mixed/2sheet)")
     parser.add_argument("--asymmetric-prob", type=float, default=0.0, help="Probability of sampling physics-derived 6-archetype asymmetric Combined-Arms matchups")
+    parser.add_argument("--freeform-bv-prob", type=float, default=0.0, help="Probability of sampling free-form independent n0,n1 in {1..6} BV2-balanced matchups")
     parser.add_argument("--center-control-weight", type=float, default=0.0, help="Strictly-terminal zero-sum cumulative center-control tiebreak weight in [0, 1]")
     parser.add_argument("--use-deployment", action="store_true", default=False, help="Enable alternating edge-zone GamePhase.DEPLOYMENT")
     parser.add_argument("--no-use-deployment", dest="use_deployment", action="store_false")
@@ -90,6 +91,7 @@ def main() -> None:
         choices=[
             "princess",
             "hard_tactical",
+            "caspar",
             "princess_varied",
             "aggressive_swarm",
             "ruthless_flanker",
@@ -232,6 +234,7 @@ def main() -> None:
         skill_diversity=args.skill_diversity,
         stitch_prob=args.stitch_prob,
         asymmetric_prob=args.asymmetric_prob,
+        freeform_bv_prob=args.freeform_bv_prob,
         center_control_weight=args.center_control_weight,
     )
     print(f"Generated {len(bc_dataset)} BC samples in {time.perf_counter() - t0:.2f}s.", flush=True)
@@ -304,6 +307,8 @@ def main() -> None:
             force_mix=args.force_mix,
             skill_diversity=args.skill_diversity,
             stitch_prob=args.stitch_prob,
+            asymmetric_prob=args.asymmetric_prob,
+            freeform_bv_prob=args.freeform_bv_prob,
         )
         print(
             f"  >>> Post-BC EVAL vs Rust Bot ({int(ev0['matches'])} matches): "
